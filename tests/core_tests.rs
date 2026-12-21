@@ -535,6 +535,8 @@ fn test_09_dry_run_clean_deletes_zero_files_and_reports_expected_counts() {
         delete_root_dirs: false,
         path_bytes: Vec::new(),
         min_age_hours: 0,
+        opt_in: None,
+        opt_in_labels: Vec::new(),
     };
 
     let mut selected = HashSet::new();

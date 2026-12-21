@@ -143,6 +143,45 @@ fn projected_gain_goes_to_the_drive_of_each_target() {
     assert_eq!(drive_split(&mixed, &[3, 4]), [('C', 3), ('D', 4)]);
 }
 
+#[test]
+fn personal_data_gets_its_own_warning() {
+    let item = |kind: Option<OptInKind>, labels: usize| ScanItem {
+        rule_id: "x".into(),
+        name: "x".into(),
+        tier: 2,
+        category: String::new(),
+        resolver: ResolverKind::GlobPath,
+        paths: Vec::new(),
+        excludes: Vec::new(),
+        bytes: 1,
+        files: 1,
+        dirs: 1,
+        requires_admin: false,
+        process_check: Vec::new(),
+        service_hook: Vec::new(),
+        running_processes: Vec::new(),
+        read_only: false,
+        checked_default: false,
+        status: String::new(),
+        notes: String::new(),
+        skipped_blocked: 0,
+        delete_root_dirs: true,
+        path_bytes: Vec::new(),
+        min_age_hours: 0,
+        opt_in: kind,
+        opt_in_labels: (0..labels).map(|n| format!("entry-{n}")).collect(),
+    };
+    assert_eq!(personal_data_warning(&[item(None, 0)]), None);
+
+    let app = personal_data_warning(&[item(Some(OptInKind::WebViewProfile), 1)]).unwrap();
+    assert!(app.contains("SIGNED OUT") && app.contains("- entry-0"));
+    assert!(!app.contains("CHAT HISTORY"));
+
+    let projects = personal_data_warning(&[item(Some(OptInKind::VsCodeWorkspace), 13)]).unwrap();
+    assert!(projects.contains("CHAT HISTORY") && projects.contains("(+3 more, see the log)"));
+    assert!(!projects.contains("SIGNED OUT"));
+}
+
 /// Test executables have no manifest, so common controls version 6 must be activated here to test
 /// the same control behavior as in `wgd.exe`.
 unsafe fn activate_app_manifest() {

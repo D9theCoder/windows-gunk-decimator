@@ -27,6 +27,7 @@ use crate::core::blocklist::HardBlocklist;
 use crate::core::context::UserContext;
 use crate::core::diagnostics::{inspect_directory_tree, TreeNode};
 use crate::core::engine::format_bytes;
+use crate::core::fs_win32::canonical_path;
 
 const MAX_DEPTH: usize = 3;
 const MAX_CHILDREN: usize = 40;
@@ -132,11 +133,13 @@ impl TreePanel {
         set_text(self.header.get(), &format!("Directory Inspector: {hint}"));
     }
 
-    /// Starts a background inspection. Returns `false` if there is nothing to inspect.
+    /// Starts a background inspection. With `opt_in`, the personal data that a cleanup of this row
+    /// deletes is not shown as blocked. Returns `false` if there is nothing to inspect.
     pub unsafe fn request(
         &self,
         title: &str,
         paths: &[PathBuf],
+        opt_in: bool,
         ctx: &UserContext,
         queue: &WorkerQueue,
     ) -> bool {
@@ -164,11 +167,12 @@ impl TreePanel {
                 if latest.load(Ordering::Relaxed) != req_id {
                     return;
                 }
+                let scoped = opt_in.then(|| blocklist.with_opt_in_root(&canonical_path(target)));
                 roots.extend(inspect_directory_tree(
                     target,
                     MAX_DEPTH,
                     MAX_CHILDREN,
-                    &blocklist,
+                    scoped.as_ref().unwrap_or(&blocklist),
                     Some(deadline),
                 ));
             }

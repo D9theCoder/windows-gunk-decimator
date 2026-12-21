@@ -10,7 +10,8 @@ use windows_gunk_decimator::core::blocklist::{normalize_for_match, HardBlocklist
 use windows_gunk_decimator::core::context::UserContext;
 use windows_gunk_decimator::core::diagnostics::audit_rules_toml;
 use windows_gunk_decimator::core::engine::{
-    clean_selected, clean_selected_with, scan_all, scan_all_with, CleanupReport, ScanReport,
+    apply_ignore_list, clean_selected, clean_selected_with, counted_twice, scan_all, scan_all_with,
+    CleanupReport, ScanItem, ScanReport,
 };
 use windows_gunk_decimator::core::fs_win32::{delete_path, delete_path_with, WalkLimits};
 use windows_gunk_decimator::core::rules::{parse_rules_toml, Rule, EMBEDDED_RULES_TOML};
@@ -88,7 +89,12 @@ fn clean(
     ignored: &HashSet<String>,
 ) -> (ScanReport, CleanupReport) {
     let scan = scan_all(ctx, rules, ignored, |_, _, _| {});
-    let ids = scan.items.iter().map(|i| i.rule_id.clone()).collect();
+    let ids = scan
+        .items
+        .iter()
+        .filter(|i| i.opt_in.is_none())
+        .map(|i| i.rule_id.clone())
+        .collect();
     let services = Services::default();
     let report = clean_selected(
         ctx,
@@ -386,4 +392,152 @@ fn settings_round_trip_and_survive_damage() {
     assert_eq!(UserState::load_settings(&fx.0), settings);
     std::fs::write(fx.0.join("wgd-settings.json"), "{").unwrap();
     assert_eq!(UserState::load_settings(&fx.0), UiSettings::default());
+}
+
+#[test]
+fn cache_inside_a_personal_item_counts_once() {
+    let fx = Fixture::new("twice");
+    let ctx = fx.ctx();
+    fx.file("profile/AppData/Local/App/EBWebView/Local State");
+    fx.file("profile/AppData/Local/App/EBWebView/Default/Cache/x");
+    fx.file("profile/AppData/Local/Other/Cache/x");
+    let pack = "[[rules]]\nid='x'\nname='x'\ntier=1\ntargets=['%LOCALAPPDATA%\\App\\EBWebView\\Default\\Cache', '%LOCALAPPDATA%\\Other\\Cache']\n";
+    let rules = parse_rules_toml(pack).unwrap();
+    let items = scan_all(&ctx, &rules, &HashSet::new(), |_, _, _| {}).items;
+    let twice = counted_twice(items.iter());
+    assert_eq!(twice.len(), 1);
+    assert!(twice[0].0.ends_with(r"App\EBWebView\Default\Cache") && twice[0].1 > 0);
+    assert!(counted_twice(items.iter().filter(|i| i.opt_in.is_none())).is_empty());
+}
+
+/// Scans and cleans only the opt-in items.
+fn clean_opt_in(ctx: &UserContext, dry_run: bool) -> (Vec<ScanItem>, CleanupReport) {
+    let mut items = scan_all(ctx, &[], &HashSet::new(), |_, _, _| {}).items;
+    items.retain(|i| i.opt_in.is_some());
+    let ids = items.iter().map(|i| i.rule_id.clone()).collect();
+    let services = Services::default();
+    let report = clean_selected(
+        ctx,
+        &items,
+        &ids,
+        dry_run,
+        false,
+        &services,
+        None,
+        |_, _, _| {},
+    );
+    (items, report)
+}
+
+#[test]
+fn app_reset_is_opt_in_and_removes_all_or_nothing() {
+    let fx = Fixture::new("reset");
+    let ctx = fx.ctx();
+    let local = "profile/AppData/Local";
+    let files = ["Local State", "Default/Network/Cookies", "Default/Cache/x"]
+        .map(|f| fx.file(&format!("{local}/Vendor/App/EBWebView/{f}")));
+    fx.file(&format!(
+        "{local}/Vendor/App/EBWebView/Default/Service Worker/Database/x"
+    ));
+    // Real browsers and Windows components are never offered.
+    let browser = fx.file(&format!("{local}/Google/Chrome/User Data/Local State"));
+    let shared = fx.file(&format!(
+        "{local}/Microsoft/Windows/SharedWebView/EBWebView/Local State"
+    ));
+
+    let (items, report) = clean_opt_in(&ctx, true);
+    assert_eq!(items.len(), 1);
+    assert_eq!((items[0].tier, items[0].checked_default), (2, false));
+    assert_eq!(items[0].opt_in_labels, [r"Vendor\App"]);
+    assert_eq!(report.total_files_deleted, 4);
+    assert!(files.iter().all(|f| f.exists()), "dry run deleted data");
+
+    // An open file means that the app runs: everything must stay.
+    let open = std::fs::File::open(&files[1]).unwrap();
+    let (_, report) = clean_opt_in(&ctx, false);
+    assert_eq!(report.total_skipped_locked, 1);
+    assert!(files.iter().all(|f| f.exists()), "partial reset");
+    drop(open);
+
+    let (_, report) = clean_opt_in(&ctx, false);
+    assert_eq!(report.total_files_deleted, 4);
+    let app = ctx.local_app_data.join(r"Vendor\App");
+    assert_eq!(std::fs::read_dir(app).unwrap().count(), 0);
+    assert!(browser.exists() && shared.exists());
+}
+
+#[test]
+fn only_workspaces_of_missing_projects_are_offered() {
+    let fx = Fixture::new("workspaces");
+    let ctx = fx.ctx();
+    let storage = "profile/AppData/Roaming/Code/User/workspaceStorage";
+    let uri = |path: &Path| {
+        let path = path.display().to_string().replace('\\', "/");
+        format!("file:///{}", path.replace(':', "%3A"))
+    };
+    let project = fx.0.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let state = |name: &str, folder: Option<String>| {
+        let state = fx.file(&format!("{storage}/{name}/state.vscdb"));
+        if let Some(folder) = folder {
+            let json = format!("{{\"folder\":\"{folder}\"}}");
+            std::fs::write(state.with_file_name("workspace.json"), json).unwrap();
+        }
+        state
+    };
+    let gone_dir = fx.0.join("gone");
+    let gone = state("gone", Some(uri(&gone_dir)));
+    let kept = [
+        state("present", Some(uri(&project))),
+        state(
+            "remote",
+            Some("vscode-remote://wsl%2Bubuntu/home/a".to_string()),
+        ),
+        state("unknown", None),
+    ];
+
+    let scan = scan_all(&ctx, &[], &HashSet::new(), |_, _, _| {});
+    let item = scan.items.iter().find(|i| i.opt_in.is_some()).unwrap();
+    assert_eq!(item.paths, [gone.parent().unwrap()]);
+    let mut ignored_later = item.clone();
+    let ignored = HashSet::from([normalize_for_match(gone.parent().unwrap())]);
+    apply_ignore_list(&mut ignored_later, &ignored);
+    assert!(ignored_later.paths.is_empty() && ignored_later.opt_in_labels.is_empty());
+    let run = |dry_run| {
+        let ids = HashSet::from([item.rule_id.clone()]);
+        let services = Services::default();
+        clean_selected(
+            &ctx,
+            &scan.items,
+            &ids,
+            dry_run,
+            false,
+            &services,
+            None,
+            |_, _, _| {},
+        )
+    };
+    // The project came back after the scan, so its state must stay.
+    std::fs::create_dir_all(&gone_dir).unwrap();
+    run(false);
+    assert!(gone.exists());
+    std::fs::remove_dir(&gone_dir).unwrap();
+    run(false);
+    assert!(!gone.exists() && !gone.parent().unwrap().exists());
+    assert!(kept.iter().all(|f| f.exists()));
+}
+
+#[test]
+fn opt_in_respects_the_ignore_list_and_rule_packs_cannot_use_it() {
+    let fx = Fixture::new("optinignore");
+    let ctx = fx.ctx();
+    let key = fx.file("profile/AppData/Local/App/EBWebView/Local State");
+    let cookies = fx.file("profile/AppData/Local/App/EBWebView/Default/Cookies");
+    let ignored = HashSet::from([normalize_for_match(cookies.parent().unwrap())]);
+    assert!(scan_all(&ctx, &[], &ignored, |_, _, _| {}).items.is_empty());
+
+    let pack = "[[rules]]\nid='x'\nname='x'\ntier=1\ntargets=['%LOCALAPPDATA%\\App\\EBWebView']\n";
+    assert!(audit_rules_toml(&format!("{pack}opt_in='web_view_profile'\n"), &ctx).is_err());
+    clean(&ctx, &parse_rules_toml(pack).unwrap(), &HashSet::new());
+    assert!(key.exists() && cookies.exists());
 }

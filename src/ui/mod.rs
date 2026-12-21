@@ -68,10 +68,11 @@ use crate::core::blocklist::{normalize_for_match, HardBlocklist};
 use crate::core::context::UserContext;
 use crate::core::diagnostics::{query_fixed_drives, DriveSpaceInfo};
 use crate::core::engine::{
-    apply_ignore_list, clean_selected_with, format_bytes, running_hits, scan_all_with,
-    CleanupReport, ScanItem, ScanReport,
+    apply_ignore_list, clean_selected_with, counted_twice, format_bytes, running_hits,
+    scan_all_with, CleanupReport, ScanItem, ScanReport,
 };
 use crate::core::fs_win32::{canonicalize_drive_root, read_dir_nt, strip_extended_prefix};
+use crate::core::opt_in::OptInKind;
 use crate::core::resolvers::{
     scan_large_folder_radar_ex, RadarReport, WslDiskReport, DEFAULT_RADAR_THRESHOLD_BYTES,
 };
@@ -324,12 +325,20 @@ struct SelectionTotals {
     hidden: usize,
 }
 
+fn checked_items(rows: &[UiRow]) -> impl Iterator<Item = &ScanItem> + Clone {
+    rows.iter()
+        .filter(|r| r.checked)
+        .filter_map(|r| r.scan_item.as_ref())
+}
+
 fn selection_totals(rows: &[UiRow], visible: &[usize]) -> SelectionTotals {
     let mut totals = SelectionTotals::default();
     for row in rows.iter().filter(|r| r.checked) {
         totals.bytes = totals.bytes.saturating_add(row.bytes);
         totals.count += 1;
     }
+    let twice: u64 = counted_twice(checked_items(rows)).iter().map(|t| t.1).sum();
+    totals.bytes = totals.bytes.saturating_sub(twice);
     let shown = visible.iter().filter(|&&i| rows[i].checked).count();
     totals.hidden = totals.count - shown;
     totals
@@ -345,6 +354,46 @@ fn drive_letter(path: &Path) -> Option<char> {
         }
         _ => None,
     }
+}
+
+/// `None` if `items` holds no personal data.
+fn personal_data_warning(items: &[ScanItem]) -> Option<String> {
+    const MAX_LISTED: usize = 10;
+    let section = |kind: OptInKind, text: &str| {
+        let labels: Vec<&str> = items
+            .iter()
+            .filter(|i| i.opt_in == Some(kind))
+            .flat_map(|i| i.opt_in_labels.iter().map(String::as_str))
+            .collect();
+        if labels.is_empty() {
+            return String::new();
+        }
+        let mut out = format!("\n\n{text}");
+        for label in labels.iter().take(MAX_LISTED) {
+            out.push_str(&format!("\n- {label}"));
+        }
+        if labels.len() > MAX_LISTED {
+            let more = labels.len() - MAX_LISTED;
+            out.push_str(&format!("\n(+{more} more, see the log)"));
+        }
+        out
+    };
+    let apps = section(
+        OptInKind::WebViewProfile,
+        "You will be SIGNED OUT of the web view in these apps. Its saved logins, cookies, settings, and offline data are lost:",
+    );
+    let projects = section(
+        OptInKind::VsCodeWorkspace,
+        "The VS Code CHAT HISTORY and workspace state of these missing projects are lost. If you only moved or renamed a project, choose No:",
+    );
+    if apps.is_empty() && projects.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "The selection contains PERSONAL DATA, not only caches. There is no backup and no undo.{apps}{projects}\n\n\
+         Close these apps first. An app that is still open is skipped and keeps its data.\n\n\
+         Delete this personal data permanently?"
+    ))
 }
 
 /// Bytes per drive. `path_bytes` holds the measured size of each path.
@@ -363,6 +412,7 @@ fn drive_split(paths: &[PathBuf], path_bytes: &[u64]) -> Vec<(char, u64)> {
 }
 
 fn drive_gauges(drives: &[DriveSpaceInfo], rows: &[UiRow]) -> Vec<DriveGauge> {
+    let twice = counted_twice(checked_items(rows));
     drives
         .iter()
         .map(|drive| {
@@ -373,9 +423,14 @@ fn drive_gauges(drives: &[DriveSpaceInfo], rows: &[UiRow]) -> Vec<DriveGauge> {
                 .flat_map(|r| &r.drive_bytes)
                 .filter(|(l, _)| Some(*l) == letter)
                 .fold(0u64, |acc, (_, bytes)| acc.saturating_add(*bytes));
+            let twice_here: u64 = twice
+                .iter()
+                .filter(|(path, _)| drive_letter(path) == letter)
+                .map(|t| t.1)
+                .sum();
             DriveGauge {
                 drive: drive.clone(),
-                reclaimable,
+                reclaimable: reclaimable.saturating_sub(twice_here),
             }
         })
         .collect()
@@ -1831,12 +1886,13 @@ impl WindowState {
             return;
         }
         let checked = new_image == 2;
-        let (read_only, needs_admin, name) = {
+        let (read_only, needs_admin, personal, name) = {
             let mut rows = self.rows.borrow_mut();
             let row = &mut rows[index];
             row.checked = checked && !row.read_only;
             let needs_admin = row.requires_admin && !self.ctx.is_elevated;
-            (row.read_only, needs_admin, row.name.clone())
+            let personal = row.scan_item.as_ref().is_some_and(|i| i.opt_in.is_some());
+            (row.read_only, needs_admin, personal, row.name.clone())
         };
         if checked && read_only {
             self.updating_list.set(true);
@@ -1846,6 +1902,11 @@ impl WindowState {
         } else if checked && needs_admin {
             self.log(&format!(
                 "Note: \"{name}\" requires Administrator privileges — click [Restart as Admin] to clean it."
+            ));
+        }
+        if checked && personal {
+            self.log(&format!(
+                "WARNING: \"{name}\" contains personal data, not only caches. It cannot be restored after a cleanup."
             ));
         }
         self.update_totals();
@@ -1869,11 +1930,15 @@ impl WindowState {
             self.tree.clear("paused during cleanup");
             return;
         }
-        let (name, paths) = {
+        let (name, paths, opt_in) = {
             let rows = self.rows.borrow();
-            (rows[index].name.clone(), rows[index].paths.clone())
+            let row = &rows[index];
+            let opt_in = row.scan_item.as_ref().is_some_and(|i| i.opt_in.is_some());
+            (row.name.clone(), row.paths.clone(), opt_in)
         };
-        let started = self.tree.request(&name, &paths, &self.ctx, &self.queue());
+        let started = self
+            .tree
+            .request(&name, &paths, opt_in, &self.ctx, &self.queue());
         self.tree_activity
             .replace(started.then(|| format!("Directory Tree: inspecting {name}")));
         self.update_activity();
@@ -2266,7 +2331,7 @@ impl WindowState {
                     .count()
             };
             let hidden = items.len().saturating_sub(shown_remaining);
-            if !self.confirm_delete(&items, hidden) {
+            if !self.confirm_delete(&items, hidden) || !self.confirm_personal_data(&items) {
                 return;
             }
             // Confirmations pump messages, so verify no other operation started meanwhile.
@@ -2364,7 +2429,12 @@ impl WindowState {
     }
 
     unsafe fn confirm_delete(&self, items: &[ScanItem], hidden: usize) -> bool {
-        let total_bytes: u64 = items.iter().map(|i| i.bytes).sum();
+        let twice: u64 = counted_twice(items.iter()).iter().map(|t| t.1).sum();
+        let total_bytes = items
+            .iter()
+            .map(|i| i.bytes)
+            .sum::<u64>()
+            .saturating_sub(twice);
         let mut processes: Vec<&str> = Vec::new();
         for name in items.iter().flat_map(|i| &i.running_processes) {
             if !processes.contains(&name.as_str()) {
@@ -2395,6 +2465,30 @@ impl WindowState {
         ) == IDYES;
         if !confirmed {
             self.log("Clean canceled by user.");
+        }
+        confirmed
+    }
+
+    /// Separate confirmation for opt-in items, because their data cannot be rebuilt.
+    unsafe fn confirm_personal_data(&self, items: &[ScanItem]) -> bool {
+        let Some(warning) = personal_data_warning(items) else {
+            return true;
+        };
+        for item in items.iter().filter(|i| i.opt_in.is_some()) {
+            self.log(&format!(
+                "Personal data selected: {} [{}]",
+                item.name,
+                item.opt_in_labels.join("; ")
+            ));
+        }
+        let confirmed = message_box(
+            self.hwnd.get(),
+            &warning,
+            "Data Loss Warning - Personal Data",
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+        ) == IDYES;
+        if !confirmed {
+            self.log("Clean canceled. Nothing was deleted.");
         }
         confirmed
     }

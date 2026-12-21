@@ -330,6 +330,15 @@ pub struct DriveSpaceDelta {
 
 const DRIVE_FIXED: u32 = 3;
 
+pub fn is_fixed_drive(root: &Path) -> bool {
+    let wide: Vec<u16> = root
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe { GetDriveTypeW(wide.as_ptr()) == DRIVE_FIXED }
+}
+
 /// Reads capacity and free space of every fixed drive. Drives that cannot be queried
 /// (for example BitLocker-locked volumes) are omitted.
 pub fn query_fixed_drives() -> Vec<DriveSpaceInfo> {

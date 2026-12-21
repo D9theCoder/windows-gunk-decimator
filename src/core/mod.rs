@@ -3,6 +3,7 @@ pub mod context;
 pub mod diagnostics;
 pub mod engine;
 pub mod fs_win32;
+pub mod opt_in;
 pub mod resolvers;
 pub mod rules;
 pub mod system;

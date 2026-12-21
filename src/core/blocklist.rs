@@ -493,6 +493,8 @@ pub struct HardBlocklist {
     program_roots: Vec<String>,
     user_profile: String,
     measure_only: bool,
+    /// Folder that the user chose to delete with its personal app data.
+    opt_in_root: Option<String>,
 }
 
 impl HardBlocklist {
@@ -576,6 +578,7 @@ impl HardBlocklist {
             ],
             user_profile: normalize_for_match(&ctx.user_profile),
             measure_only: false,
+            opt_in_root: None,
         }
     }
 
@@ -591,6 +594,16 @@ impl HardBlocklist {
             program_roots: Vec::new(),
             user_profile: String::new(),
             measure_only: true,
+            opt_in_root: None,
+        }
+    }
+
+    /// Copy that permits the browser profile data and the VS Code workspace state inside `root`.
+    /// Every other protection stays active there. Only `opt_in` may use this.
+    pub(crate) fn with_opt_in_root(&self, root: &Path) -> Self {
+        Self {
+            opt_in_root: Some(normalize_for_match(root)),
+            ..self.clone()
         }
     }
 
@@ -778,13 +791,25 @@ impl HardBlocklist {
             (r"backupsql", "Protected SQL backups directory"),
         ];
 
+        let opted_in = self
+            .opt_in_root
+            .as_ref()
+            .is_some_and(|root| is_same_or_descendant(norm, root));
+
         for (seg, reason) in PROTECTED_SEGMENTS {
+            if opted_in && *seg == r"user\workspacestorage" {
+                continue;
+            }
             if contains_segment_seq(norm, seg) {
                 return Some(reason);
             }
         }
 
-        let browser_scope = before_package_tree(norm);
+        let browser_scope = if opted_in {
+            ""
+        } else {
+            before_package_tree(norm)
+        };
         for (seg, reason) in BROWSER_DATA_SEGMENTS {
             if contains_segment_seq(browser_scope, seg) {
                 return Some(reason);
@@ -844,6 +869,9 @@ impl HardBlocklist {
                 r"\onedrive",
                 r"\service worker",
             ] {
+                if opted_in && *parent_tail == r"\service worker" {
+                    continue;
+                }
                 if norm.ends_with(parent_tail) {
                     return Some("Ancestor of protected state directory");
                 }

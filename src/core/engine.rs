@@ -16,6 +16,7 @@ use crate::core::fs_win32::{
     blocked_reason, delete_path_with, get_attributes, measure_path_with, DeleteStats, ScanStats,
     WalkLimits, MAX_ERROR_SAMPLES,
 };
+use crate::core::opt_in::{delete_opt_in, find_opt_in_targets, OptInKind, OptInTarget};
 use crate::core::resolvers::{
     chromium_cache_dirs, discover_signatures, inspect_wsl_vhdx, is_chromium_profile_root,
     resolve_keep_newest, resolve_keep_newest_entries, WslDiskReport,
@@ -51,6 +52,12 @@ pub struct ScanItem {
     pub path_bytes: Vec<u64>,
     #[serde(default)]
     pub min_age_hours: u32,
+    /// Set for personal data that is deleted only after its own confirmation.
+    #[serde(default)]
+    pub opt_in: Option<OptInKind>,
+    /// For opt-in items: the app or the missing project of each entry in `paths`.
+    #[serde(default)]
+    pub opt_in_labels: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -128,10 +135,40 @@ pub fn ignored_inside(paths: &[PathBuf], ignore_list: &HashSet<String>) -> Vec<S
         .collect()
 }
 
+/// Cache folders that are also part of an opt-in item in `items`, with their size. Totals must
+/// subtract them, or the same files count twice.
+pub fn counted_twice<'a>(
+    items: impl Iterator<Item = &'a ScanItem> + Clone,
+) -> Vec<(&'a Path, u64)> {
+    let roots: HashSet<String> = items
+        .clone()
+        .filter(|i| i.opt_in.is_some())
+        .flat_map(|i| &i.paths)
+        .map(|p| normalize_for_match(p))
+        .collect();
+    if roots.is_empty() {
+        return Vec::new();
+    }
+    items
+        .filter(|i| i.opt_in.is_none() && !i.read_only)
+        .flat_map(|i| i.paths.iter().zip(&i.path_bytes))
+        .filter(|(p, _)| is_ignored(&normalize_for_match(p), &roots))
+        .map(|(p, &bytes)| (p.as_path(), bytes))
+        .collect()
+}
+
 /// Applies ignore entries that were added after the scan.
 pub fn apply_ignore_list(item: &mut ScanItem, ignore_list: &HashSet<String>) {
-    item.paths
-        .retain(|p| !is_ignored(&normalize_for_match(p), ignore_list));
+    let keep: Vec<bool> = item
+        .paths
+        .iter()
+        .map(|p| !is_ignored(&normalize_for_match(p), ignore_list))
+        .collect();
+    // Both lists are parallel to `paths`, or empty.
+    let mut flags = keep.iter();
+    item.paths.retain(|_| flags.next() == Some(&true));
+    let mut flags = keep.iter();
+    item.opt_in_labels.retain(|_| flags.next() == Some(&true));
     item.excludes
         .extend(ignored_inside(&item.paths, ignore_list));
 }
@@ -326,6 +363,41 @@ impl ScanEnv<'_> {
         outcome
     }
 
+    /// Personal data: always Tier 2, never checked by default.
+    fn opt_in_items(&self) -> Vec<ScanItem> {
+        let limits = WalkLimits {
+            cancel: Some(self.cancel),
+            ..Default::default()
+        };
+        let targets = find_opt_in_targets(self.ctx, self.ignore_list, &self.blocklist, &limits);
+        let (apps, workspaces): (Vec<_>, Vec<_>) = targets
+            .into_iter()
+            .partition(|t| t.kind == OptInKind::WebViewProfile);
+
+        let mut items: Vec<ScanItem> = apps
+            .into_iter()
+            .map(|target| {
+                let id = format!("opt-in-webview:{}", normalize_for_match(&target.path));
+                let name = format!("Reset App Data: {}", target.label);
+                let notes = "Deletes the logins, cookies, settings, and cache of the web view in this app. You will be signed out.";
+                opt_in_item(id, name, notes, Vec::new(), vec![target])
+            })
+            .collect();
+        if !workspaces.is_empty() {
+            let code = vec!["Code.exe".to_string(), "Code - Insiders.exe".to_string()];
+            let mut item = opt_in_item(
+                "opt-in-vscode-workspaces".to_string(),
+                format!("Old VS Code Workspaces ({} missing)", workspaces.len()),
+                "Deletes the workspace state and chat history of projects whose folder no longer exists.",
+                code,
+                workspaces,
+            );
+            item.running_processes = running_hits(&item.process_check, &self.running);
+            items.push(item);
+        }
+        items
+    }
+
     fn empty_item(&self, rule: &Rule, excludes: Vec<String>) -> ScanItem {
         ScanItem {
             rule_id: rule.id.clone(),
@@ -350,6 +422,8 @@ impl ScanEnv<'_> {
             delete_root_dirs: rule.resolver != ResolverKind::GlobPath,
             path_bytes: Vec::new(),
             min_age_hours: rule.min_age_hours,
+            opt_in: None,
+            opt_in_labels: Vec::new(),
         }
     }
 
@@ -388,6 +462,42 @@ impl ScanEnv<'_> {
             && !rule.requires_admin
             && item.running_processes.is_empty()
             && (item.bytes > 0 || item.files > 0);
+    }
+}
+
+fn opt_in_item(
+    rule_id: String,
+    name: String,
+    notes: &str,
+    process_check: Vec<String>,
+    targets: Vec<OptInTarget>,
+) -> ScanItem {
+    let sum = |value: fn(&ScanStats) -> u64| targets.iter().map(|t| value(&t.stats)).sum();
+    ScanItem {
+        rule_id,
+        name,
+        tier: 2,
+        category: "Personal".to_string(),
+        resolver: ResolverKind::GlobPath,
+        excludes: Vec::new(),
+        bytes: sum(|s| s.bytes),
+        files: sum(|s| s.files),
+        dirs: sum(|s| s.dirs),
+        requires_admin: false,
+        process_check,
+        service_hook: Vec::new(),
+        running_processes: Vec::new(),
+        read_only: false,
+        checked_default: false,
+        status: "PERSONAL DATA".to_string(),
+        notes: notes.to_string(),
+        skipped_blocked: 0,
+        delete_root_dirs: true,
+        path_bytes: targets.iter().map(|t| t.stats.bytes).collect(),
+        min_age_hours: 0,
+        opt_in: targets.first().map(|t| t.kind),
+        opt_in_labels: targets.iter().map(|t| t.label.clone()).collect(),
+        paths: targets.into_iter().map(|t| t.path).collect(),
     }
 }
 
@@ -435,7 +545,8 @@ pub fn scan_all_with(
         .iter()
         .filter(|r| r.enabled || r.resolver != ResolverKind::SignatureDiscovery)
         .partition(|r| r.resolver == ResolverKind::SignatureDiscovery);
-    let total = discovery_rules.len() + path_rules.len();
+    const PERSONAL_DATA_STEP: &str = "Personal app data (opt-in)";
+    let total = discovery_rules.len() + path_rules.len() + 1;
     let mut done = 0;
 
     let (sender, finished) = mpsc::channel::<String>();
@@ -476,6 +587,15 @@ pub fn scan_all_with(
         outcomes.push(env.discover(rule, &mut covered_paths));
         done += 1;
         on_progress(done, total, &rule.name);
+    }
+
+    if !cancel.load(Ordering::Relaxed) {
+        on_progress(done, total, PERSONAL_DATA_STEP);
+        outcomes.push(RuleOutcome {
+            items: env.opt_in_items(),
+            ..Default::default()
+        });
+        on_progress(total, total, PERSONAL_DATA_STEP);
     }
 
     let mut report = ScanReport {
@@ -602,6 +722,21 @@ pub fn clean_selected_with<C: ServiceController>(
         // A service that still runs would write to the folder during the deletion.
         if guard.as_ref().is_none_or(|g| g.errors.is_empty()) {
             for p in &item.paths {
+                if let Some(kind) = item.opt_in {
+                    // A folder that was started is finished, so stop only between folders.
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    agg.merge(delete_opt_in(
+                        kind,
+                        p,
+                        &item.excludes,
+                        ctx,
+                        &blocklist,
+                        dry_run,
+                    ));
+                    continue;
+                }
                 agg.merge(delete_path_with(
                     p,
                     item.delete_root_dirs,

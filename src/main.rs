@@ -6,7 +6,7 @@ use std::time::Duration;
 use windows_gunk_decimator::core::blocklist::HardBlocklist;
 use windows_gunk_decimator::core::context::UserContext;
 use windows_gunk_decimator::core::diagnostics::audit_rules_toml;
-use windows_gunk_decimator::core::engine::{format_bytes, scan_all};
+use windows_gunk_decimator::core::engine::{counted_twice, format_bytes, scan_all};
 use windows_gunk_decimator::core::fs_win32::canonicalize_drive_root;
 use windows_gunk_decimator::core::resolvers::{
     scan_large_folder_radar_ex, DEFAULT_RADAR_THRESHOLD_BYTES,
@@ -296,7 +296,7 @@ fn main() {
         }
         let mark = if item.checked_default { "x" } else { " " };
         println!(
-            "[{mark}] T{} | {:<10} | {:>10} | {:>7} files | {:<12} | {}",
+            "[{mark}] T{} | {:<10} | {:>10} | {:>7} files | {:<13} | {}",
             item.tier,
             item.category,
             format_bytes(item.bytes),
@@ -305,6 +305,9 @@ fn main() {
             item.name
         );
     }
+
+    let twice: u64 = counted_twice(report.items.iter()).iter().map(|t| t.1).sum();
+    tier2_bytes = tier2_bytes.saturating_sub(twice);
 
     if !report.wsl_reports.is_empty() {
         println!("\nWSL Virtual Disks (read-only, never deletable):");

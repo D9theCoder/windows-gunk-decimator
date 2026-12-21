@@ -3,7 +3,7 @@
 A native Windows disk cleaner in one small `.exe` (limit: 5 MB, current build: about 0.8 MB). It is written in **Rust** with the raw Win32 API (`windows-sys`). It has no Electron, Tauri, or WebView.
 
 - **Preview first:** Dry Run is on by default. A real deletion always needs your confirmation.
-- **Hard Blocklist:** protected paths are set in code. No rule, rule pack, or discovery result can delete them.
+- **Hard Blocklist:** protected paths are set in code. No rule, rule pack, or discovery result can delete them. Two Tier 2 options can delete personal app data, but only after their own warning.
 - **Read-only CLI:** the command line can scan and audit, but it cannot delete.
 
 See [BLUEPRINT.md](BLUEPRINT.md) for the architecture, the research, and the full Hard Blocklist.
@@ -98,6 +98,10 @@ A rule with the `id` of an existing rule replaces the full rule. Set `enabled = 
 
 - **Hard Blocklist:** protects system folders, `C:\Windows\Installer`, `pagefile.sys`, `*.vhdx`, browser logins, cookies and bookmarks, app user data, AI tool sessions, and more. It applies during the scan and again before each deletion, and it checks the real location of a target behind short names, junctions, and network shares.
 - **Browser and WebView2 profiles:** rules clean only the cache folders inside a profile.
+- **Personal data (opt-in):** two kinds of Tier 2 items delete more than caches. They are never checked for you, a second warning lists what is lost, and rule packs cannot use them.
+  - **Reset App Data** removes the full WebView2 profile of one app, which signs you out of it. Browsers and shared Windows profiles are not offered.
+  - **Old VS Code Workspaces** removes the state and chat history of projects whose folder no longer exists on a local fixed drive. Remote, WSL, network, and removable-drive projects are kept.
+  - An app that is still open is skipped completely, so its data is never deleted in part.
 - **Links:** `wgd` never follows symbolic links or junctions.
 - **Services:** for the Windows Update cache, it stops `wuauserv` and `bits` only if they run, and starts them again after success or failure.
 - **No background work:** there is no service, no scheduled task, and no automatic deletion.
