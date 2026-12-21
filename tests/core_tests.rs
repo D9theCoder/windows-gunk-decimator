@@ -1485,3 +1485,58 @@ fn test_33_blocklist_rejects_win32_device_namespaces() {
         .is_blocked(Path::new(r"\\?\UNC\server\share\Temp\junk.tmp"))
         .is_none());
 }
+
+#[test]
+fn test_34_blocklist_subtrees_ads_trailing_dots_and_discovery_scope() {
+    let ctx = UserContext::synthetic_for_test(Path::new(r"C:\SyntheticRoot"));
+    let bl = HardBlocklist::from_context(&ctx);
+
+    let blocked = [
+        // System32/SysWOW64/WinSxS and personal user folders must block descendants too.
+        r"C:\Windows\System32\drivers\etc\hosts",
+        r"C:\Windows\SysWOW64\kernel32.dll",
+        r"C:\Windows\WinSxS\manifests\foo.manifest",
+        r"C:\SyntheticRoot\profile\Desktop\notes.txt",
+        r"C:\SyntheticRoot\profile\Documents\taxes\2026.pdf",
+        r"C:\SyntheticRoot\profile\Pictures\family.jpg",
+        r"C:\SyntheticRoot\profile\Videos\clip.mp4",
+        // NTFS Alternate Data Streams (ADS).
+        r"C:\Users\alice\AppData\Local\Google\Chrome\User Data\Default\Cookies:$DATA",
+        r"C:\Users\alice\AppData\Local\Temp\file.txt:hidden",
+        r"C:\Users\alice\ext4.vhdx:stream",
+        // Trailing dots/spaces trying to evade segment matching.
+        r"C:\Windows\Installer.",
+        r"C:\Windows\Installer ",
+        r"C:\Users\alice\AppData\Local\Google\Chrome\User Data\Default\Cookies ",
+    ];
+    for p in blocked {
+        assert!(
+            bl.is_blocked(Path::new(p)).is_some(),
+            "Expected BLOCKED: {p}"
+        );
+    }
+
+    // Sibling folders (`C:\Windows\Temp`, `Downloads`) must stay allowed.
+    assert!(bl
+        .is_blocked_for_recursive_delete(Path::new(r"C:\Windows\Temp"))
+        .is_none());
+    assert!(bl
+        .is_blocked_for_recursive_delete(Path::new(r"C:\SyntheticRoot\profile\Downloads"))
+        .is_none());
+
+    // `signature_discovery` roots outside `%LOCALAPPDATA%` / `%APPDATA%` must be blocked by audit.
+    let bad_discovery = r#"
+[[rules]]
+id = "bad-disc"
+name = "Bad Discovery"
+resolver = "signature_discovery"
+targets = ['C:\', 'C:\Windows', '%USERPROFILE%']
+"#;
+    let report = audit_rules_toml(bad_discovery, &ctx).unwrap();
+    assert_eq!(
+        report.blocked_targets.len(),
+        3,
+        "all 3 out-of-scope discovery roots must be blocked: {:?}",
+        report.blocked_targets
+    );
+}

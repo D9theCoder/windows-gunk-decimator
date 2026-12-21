@@ -449,7 +449,9 @@ unsafe fn pick_file(
 }
 
 fn read_rule_pack(path: &Path) -> Result<String, String> {
-    let size = file_size_exact(path).unwrap_or(0);
+    let size = file_size_exact(path)
+        .or_else(|| std::fs::metadata(path).ok().map(|m| m.len()))
+        .ok_or_else(|| format!("Failed to inspect {}", path.display()))?;
     if size > MAX_RULE_PACK_BYTES {
         return Err(format!(
             "{} is too large for a rule pack ({})",

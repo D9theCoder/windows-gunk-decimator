@@ -134,12 +134,16 @@ pub fn scan_all(
             continue;
         }
 
-        let excludes: Vec<String> = rule
-            .exclude
-            .iter()
-            .filter_map(|e| expand_env(e, ctx))
-            .map(|s| normalize_for_match(Path::new(&s)))
-            .collect();
+        let mut excludes: Vec<String> = Vec::new();
+        for ex in &rule.exclude {
+            if ex.contains('*') || ex.contains('?') {
+                for p in expand_env_and_globs(ex, ctx) {
+                    excludes.push(normalize_for_match(&p));
+                }
+            } else if let Some(s) = expand_env(ex, ctx) {
+                excludes.push(normalize_for_match(Path::new(&s)));
+            }
+        }
 
         let running_hits: Vec<String> = rule
             .process_check

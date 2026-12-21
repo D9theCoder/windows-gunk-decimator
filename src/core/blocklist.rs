@@ -51,8 +51,11 @@ pub fn normalize_str(raw: &str) -> String {
     // Lexically collapse `.` and `..` segments so traversal paths cannot evade prefix checks.
     let out = collapse_dot_segments(&out);
 
+    // Strip trailing ASCII spaces/dots from each path segment (matching Win32 normalization)
+    // so names like `Installer.` or `Cookies ` cannot evade blocklist comparison.
+    let mut out = strip_segment_trailing_dots_spaces(&out);
+
     // Strip trailing backslashes except for drive root `x:\`.
-    let mut out = out;
     while out.len() > 3 && out.ends_with('\\') {
         out.pop();
     }
@@ -63,6 +66,19 @@ pub fn normalize_str(raw: &str) -> String {
     }
 
     out
+}
+
+fn strip_segment_trailing_dots_spaces(norm: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for (idx, seg) in norm.split('\\').enumerate() {
+        if idx == 0 || seg.is_empty() || seg == "." || seg == ".." {
+            parts.push(seg);
+        } else {
+            let trimmed = seg.trim_end_matches([' ', '.']);
+            parts.push(if trimmed.is_empty() { seg } else { trimmed });
+        }
+    }
+    parts.join("\\")
 }
 
 fn collapse_dot_segments(norm: &str) -> String {
@@ -115,6 +131,22 @@ pub fn has_parent_traversal(raw: &str) -> bool {
     raw.replace('/', "\\").split('\\').any(|seg| seg == "..")
 }
 
+/// Detects NTFS Alternate Data Streams (a `:` anywhere outside the drive-letter prefix `X:`).
+pub fn has_alternate_data_stream(raw: &str) -> bool {
+    let s = raw.replace('/', "\\");
+    let stripped = s
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| s.strip_prefix(r"\\?\unc\"))
+        .or_else(|| s.strip_prefix(r"\\?\"))
+        .unwrap_or(&s);
+    let b = stripped.as_bytes();
+    let tail = if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        &stripped[2..]
+    } else {
+        stripped
+    };
+    tail.contains(':')
+}
 /// Detects raw Win32/NT device namespaces (`\\.\...`, `\??\...`, `\\?\GLOBALROOT\...`,
 /// `\\?\Volume{...}\...`) that are not standard extended drive (`\\?\X:\...`) or UNC (`\\?\UNC\...`) paths.
 pub fn is_unsafe_device_namespace(raw: &str) -> bool {
@@ -324,9 +356,6 @@ impl HardBlocklist {
     pub fn from_context(ctx: &UserContext) -> Self {
         let mut exact_only = vec![
             r"c:\windows".to_string(),
-            r"c:\windows\system32".to_string(),
-            r"c:\windows\syswow64".to_string(),
-            r"c:\windows\winsxs".to_string(),
             r"c:\program files".to_string(),
             r"c:\program files (x86)".to_string(),
             r"c:\programdata".to_string(),
@@ -338,22 +367,28 @@ impl HardBlocklist {
             normalize_for_match(&ctx.user_profile),
             normalize_for_match(&ctx.local_app_data),
             normalize_for_match(&ctx.app_data),
-            normalize_for_match(&ctx.user_profile.join("Desktop")),
-            normalize_for_match(&ctx.user_profile.join("Documents")),
-            normalize_for_match(&ctx.user_profile.join("Pictures")),
-            normalize_for_match(&ctx.user_profile.join("Videos")),
         ];
         exact_only.sort();
         exact_only.dedup();
 
         let mut subtree_and_ancestors = vec![
+            r"c:\windows\system32".to_string(),
+            r"c:\windows\syswow64".to_string(),
+            r"c:\windows\winsxs".to_string(),
             r"c:\windows\installer".to_string(),
             r"c:\programdata\package cache".to_string(),
             r"d:\photos\scrapper".to_string(),
             r"d:\photos\p\scrapper\.gather".to_string(),
             r"d:\backupsql".to_string(),
+            normalize_for_match(&ctx.windir.join("System32")),
+            normalize_for_match(&ctx.windir.join("SysWOW64")),
+            normalize_for_match(&ctx.windir.join("WinSxS")),
             normalize_for_match(&ctx.windir.join("Installer")),
             normalize_for_match(&ctx.program_data.join("Package Cache")),
+            normalize_for_match(&ctx.user_profile.join("Desktop")),
+            normalize_for_match(&ctx.user_profile.join("Documents")),
+            normalize_for_match(&ctx.user_profile.join("Pictures")),
+            normalize_for_match(&ctx.user_profile.join("Videos")),
             normalize_for_match(&ctx.local_app_data.join("Microsoft").join("OneDrive").join("ListSync")),
             normalize_for_match(&ctx.user_profile.join(".claude").join("projects")),
             normalize_for_match(&ctx.user_profile.join(".codex").join("sessions")),
@@ -383,6 +418,9 @@ impl HardBlocklist {
         if is_unsafe_device_namespace(&raw) {
             return Some("Win32/NT device namespace path is hard-blocked");
         }
+        if has_alternate_data_stream(&raw) {
+            return Some("NTFS Alternate Data Stream path is hard-blocked");
+        }
         if has_parent_traversal(&raw) {
             return Some("Path traversal ('..') is hard-blocked");
         }
@@ -397,6 +435,9 @@ impl HardBlocklist {
         if is_unsafe_device_namespace(&raw) {
             return Some("Win32/NT device namespace path is hard-blocked");
         }
+        if has_alternate_data_stream(&raw) {
+            return Some("NTFS Alternate Data Stream path is hard-blocked");
+        }
         if has_parent_traversal(&raw) {
             return Some("Path traversal ('..') is hard-blocked");
         }
@@ -409,6 +450,9 @@ impl HardBlocklist {
     pub fn is_blocked_str(&self, raw: &str, recursive: bool) -> Option<&'static str> {
         if is_unsafe_device_namespace(raw) {
             return Some("Win32/NT device namespace path is hard-blocked");
+        }
+        if has_alternate_data_stream(raw) {
+            return Some("NTFS Alternate Data Stream path is hard-blocked");
         }
         if has_parent_traversal(raw) {
             return Some("Path traversal ('..') is hard-blocked");

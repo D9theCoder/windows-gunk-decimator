@@ -289,7 +289,7 @@ pub struct UserState;
 impl UserState {
     pub fn resolve_state_dir(exe_dir: Option<&Path>, ctx: &UserContext) -> PathBuf {
         if let Some(dir) = exe_dir {
-            let probe = dir.join(".wgd-write-probe");
+            let probe = dir.join(format!(".wgd-write-probe-{}", std::process::id()));
             if std::fs::write(&probe, b"").is_ok() {
                 let _ = std::fs::remove_file(&probe);
                 return dir.to_path_buf();
@@ -350,8 +350,15 @@ impl UserState {
         std::fs::create_dir_all(dir)
             .map_err(|e| format!("Failed to create log dir {}: {e}", dir.display()))?;
         let stamp = Self::local_timestamp_compact();
-        let json_path = dir.join(format!("wgd-log-{stamp}.json"));
-        let txt_path = dir.join(format!("wgd-log-{stamp}.txt"));
+        let mut json_path = dir.join(format!("wgd-log-{stamp}.json"));
+        let mut txt_path = dir.join(format!("wgd-log-{stamp}.txt"));
+        for seq in 1u32..1000 {
+            if !json_path.exists() && !txt_path.exists() {
+                break;
+            }
+            json_path = dir.join(format!("wgd-log-{stamp}-{seq}.json"));
+            txt_path = dir.join(format!("wgd-log-{stamp}-{seq}.txt"));
+        }
 
         let json = serde_json::to_string_pretty(report)
             .map_err(|e| format!("Failed to serialize report: {e}"))?;

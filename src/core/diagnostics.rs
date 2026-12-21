@@ -17,7 +17,7 @@ use windows_sys::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
-use crate::core::blocklist::{has_parent_traversal, HardBlocklist};
+use crate::core::blocklist::{has_parent_traversal, normalize_for_match, HardBlocklist};
 use crate::core::context::UserContext;
 use crate::core::engine::{format_bytes, CleanupReport};
 use crate::core::fs_win32::{
@@ -527,7 +527,7 @@ pub fn audit_rules_toml(toml_str: &str, ctx: &UserContext) -> Result<RuleAuditRe
                 continue;
             }
 
-            match audit_target(&expanded, rule.resolver, &blocklist) {
+            match audit_target(&expanded, rule.resolver, ctx, &blocklist) {
                 AuditVerdict::Accepted => report.accepted_targets += 1,
                 AuditVerdict::Blocked(reason) => report.blocked_targets.push(RuleAuditFinding {
                     rule_id: id.clone(),
@@ -546,11 +546,19 @@ enum AuditVerdict {
     Blocked(String),
 }
 
+fn is_under_root(norm: &str, root_norm: &str) -> bool {
+    norm == root_norm
+        || (norm.len() > root_norm.len()
+            && norm.starts_with(root_norm)
+            && norm.as_bytes()[root_norm.len()] == b'\\')
+}
+
 /// Mirrors the engine: a target is refused if it is blocked directly or is an ancestor of a
 /// protected subtree (which `delete_path` also refuses for directory targets).
 fn audit_target(
     expanded: &str,
     resolver: ResolverKind,
+    ctx: &UserContext,
     blocklist: &HardBlocklist,
 ) -> AuditVerdict {
     // A concrete example of what the pattern matches, so protected names after a wildcard
@@ -558,8 +566,17 @@ fn audit_target(
     let sample = PathBuf::from(expanded.replace('*', AUDIT_PROBE).replace('?', "x"));
 
     if resolver == ResolverKind::SignatureDiscovery {
-        // Discovery targets are search roots, never deleted themselves. `%LOCALAPPDATA%` is a
-        // valid root although it is protected, so test an arbitrary child instead.
+        // Discovery targets are search roots, strictly scoped to `%LOCALAPPDATA%` or `%APPDATA%`
+        // so a rule pack cannot run signature discovery over `C:\`, `C:\Windows`, or `%USERPROFILE%`.
+        let sample_norm = normalize_for_match(&sample);
+        let local_norm = normalize_for_match(&ctx.local_app_data);
+        let roaming_norm = normalize_for_match(&ctx.app_data);
+        if !is_under_root(&sample_norm, &local_norm) && !is_under_root(&sample_norm, &roaming_norm)
+        {
+            return AuditVerdict::Blocked(
+                "signature_discovery root must be inside %LOCALAPPDATA% or %APPDATA%".to_string(),
+            );
+        }
         return match blocklist.is_blocked(&sample.join(AUDIT_PROBE)) {
             Some(reason) => AuditVerdict::Blocked(reason.to_string()),
             None => AuditVerdict::Accepted,
