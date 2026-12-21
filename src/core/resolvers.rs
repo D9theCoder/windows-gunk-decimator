@@ -8,8 +8,8 @@ use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
 use crate::core::blocklist::{normalize_for_match, HardBlocklist};
 use crate::core::fs_win32::{
-    file_size_exact, get_attributes, is_reparse_point, measure_path, read_dir_win32,
-    resolve_reparse_target, strip_extended_prefix, DirEntryInfo,
+    canonicalize_drive_root, file_size_exact, get_attributes, is_reparse_point, measure_path,
+    read_dir_win32, resolve_reparse_target, strip_extended_prefix, DirEntryInfo,
 };
 
 pub const DEFAULT_RADAR_THRESHOLD_BYTES: u64 = 500 * 1024 * 1024; // 500 MB
@@ -71,14 +71,19 @@ fn is_pinned_runtime_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower == "current"
         || lower == "codex-primary-runtime"
-        || lower.starts_with("stable-")
         || lower == "stable"
+        || lower.starts_with("stable-")
+        || lower == "nightly"
+        || lower.starts_with("nightly-")
+        || lower == "beta"
+        || lower.starts_with("beta-")
 }
 
 /// Resolves older sibling versions inside `parent_dir`, protecting:
 /// 1. Any sibling targeted by a symlink or junction inside `parent_dir` (e.g. `current` -> `1.2.0`),
 /// 2. The symlink/junction entry itself,
-/// 3. The highest SemVer (or newest mtime) sibling.
+/// 3. Pinned channel names (`stable-*`, `nightly-*`, `beta-*`, `codex-primary-runtime`),
+/// 4. The highest SemVer (or newest mtime) sibling among unpinned candidates.
 pub fn resolve_keep_newest(parent_dir: &Path, blocklist: &HardBlocklist) -> Vec<PathBuf> {
     let Ok(entries) = read_dir_win32(parent_dir) else {
         return Vec::new();
@@ -97,10 +102,11 @@ pub fn resolve_keep_newest(parent_dir: &Path, blocklist: &HardBlocklist) -> Vec<
             if let Some(target) = resolve_reparse_target(&entry.path) {
                 protected_norms.insert(normalize_for_match(&target));
             }
+        } else if is_pinned_runtime_name(&entry.name) {
+            // Pinned channels are always protected and excluded from `candidates` so they never
+            // break SemVer parsing or hijack `newest_idx`.
+            protected_norms.insert(normalize_for_match(&entry.path));
         } else {
-            if is_pinned_runtime_name(&entry.name) {
-                protected_norms.insert(normalize_for_match(&entry.path));
-            }
             candidates.push(entry);
         }
     }
@@ -109,35 +115,53 @@ pub fn resolve_keep_newest(parent_dir: &Path, blocklist: &HardBlocklist) -> Vec<
         return Vec::new();
     }
 
-    // Determine the newest candidate using SemVer first when all candidates parse, else mtime.
-    let parsed_versions: Vec<Option<VersionKey>> = candidates
+    // If at least two candidates parse as SemVer, compare only the SemVer candidates so
+    // non-version metadata files (e.g. `README.txt`, `metadata.json`, `.lock`) neither break
+    // SemVer ordering nor get flagged as old versions.
+    let semver_candidates: Vec<(DirEntryInfo, VersionKey)> = candidates
         .iter()
-        .map(|e| parse_semver_key(&e.name))
+        .filter_map(|e| parse_semver_key(&e.name).map(|v| (e.clone(), v)))
         .collect();
-    let all_semver = parsed_versions.iter().all(|v| v.is_some());
 
-    let mut newest_idx = 0usize;
-    for i in 1..candidates.len() {
-        let is_newer = if all_semver {
-            let cur = parsed_versions[i].as_ref().unwrap();
-            let best = parsed_versions[newest_idx].as_ref().unwrap();
-            match cur.cmp(best) {
+    let effective_candidates: Vec<DirEntryInfo> = if semver_candidates.len() >= 2 {
+        let mut newest_idx = 0usize;
+        for i in 1..semver_candidates.len() {
+            let is_newer = match semver_candidates[i].1.cmp(&semver_candidates[newest_idx].1) {
                 std::cmp::Ordering::Greater => true,
-                std::cmp::Ordering::Equal => candidates[i].mtime > candidates[newest_idx].mtime,
+                std::cmp::Ordering::Equal => {
+                    semver_candidates[i].0.mtime > semver_candidates[newest_idx].0.mtime
+                }
                 std::cmp::Ordering::Less => false,
+            };
+            if is_newer {
+                newest_idx = i;
             }
-        } else {
-            candidates[i].mtime > candidates[newest_idx].mtime
-        };
-        if is_newer {
-            newest_idx = i;
         }
-    }
-
-    protected_norms.insert(normalize_for_match(&candidates[newest_idx].path));
+        protected_norms.insert(normalize_for_match(&semver_candidates[newest_idx].0.path));
+        semver_candidates.into_iter().map(|(e, _)| e).collect()
+    } else {
+        // Fallback (e.g. `sha256-*` runtime dirs): if directories are present, compare only
+        // directories so sibling metadata files are untouched.
+        let pool: Vec<DirEntryInfo> = if candidates.iter().any(|e| e.is_dir) {
+            candidates.into_iter().filter(|e| e.is_dir).collect()
+        } else {
+            candidates
+        };
+        if pool.len() <= 1 {
+            return Vec::new();
+        }
+        let mut newest_idx = 0usize;
+        for i in 1..pool.len() {
+            if pool[i].mtime > pool[newest_idx].mtime {
+                newest_idx = i;
+            }
+        }
+        protected_norms.insert(normalize_for_match(&pool[newest_idx].path));
+        pool
+    };
 
     let mut removable = Vec::new();
-    for entry in candidates {
+    for entry in effective_candidates {
         let norm = normalize_for_match(&entry.path);
         if protected_norms.contains(&norm) {
             continue;
@@ -238,8 +262,10 @@ fn is_covered(norm: &str, covered: &HashSet<String>) -> bool {
     false
 }
 
-fn is_signature_match(dir_name_lower: &str, parent_name_lower: &str) -> bool {
-    if dir_name_lower.ends_with("-updater") {
+fn is_signature_match(dir_name_lower: &str, parent_name_lower: &str, depth: usize) -> bool {
+    // Electron installer folders (`*-updater`) only live directly under `%LOCALAPPDATA%` /
+    // `%APPDATA%` (depth 1); matching deeper would hit npm packages like `node_modules\electron-updater`.
+    if depth == 1 && dir_name_lower.ends_with("-updater") {
         return true;
     }
     if matches!(
@@ -250,16 +276,33 @@ fn is_signature_match(dir_name_lower: &str, parent_name_lower: &str) -> bool {
             | "cachedextensionvsixs"
             | "cacheddata"
             | "crashpad"
-            | "cache"
             | "code cache"
             | "gpucache"
     ) {
+        return true;
+    }
+    // Generic `cache` only matches inside an app folder (depth >= 2), never top-level `%LOCALAPPDATA%\cache`.
+    if depth >= 2 && dir_name_lower == "cache" {
         return true;
     }
     if dir_name_lower == "cachestorage" && parent_name_lower == "service worker" {
         return true;
     }
     false
+}
+
+fn is_discovery_skip_dir(dir_name_lower: &str) -> bool {
+    matches!(
+        dir_name_lower,
+        "node_modules"
+            | ".git"
+            | ".venv"
+            | "venv"
+            | "site-packages"
+            | "dist-packages"
+            | "resources"
+            | "locales"
+    )
 }
 
 /// Scoped shallow Signature Discovery (depths 1-4) strictly inside provided roots
@@ -319,7 +362,12 @@ fn discover_walk(
         let norm = normalize_for_match(&entry.path);
         let name_lower = entry.name.to_ascii_lowercase();
 
-        // Never descend into blocked leaf directories (e.g., Cookies, Local Storage, IndexedDB).
+        // Never descend into dependency trees or app resource folders.
+        if is_discovery_skip_dir(&name_lower) {
+            continue;
+        }
+
+        // Never descend into blocked leaf directories (e.g., Cookies, Local Storage, IndexedDB, TokenBroker, OneNote).
         if blocklist.is_blocked(&entry.path).is_some() {
             continue;
         }
@@ -329,7 +377,7 @@ fn discover_walk(
             continue;
         }
 
-        if is_signature_match(&name_lower, parent_name_lower) {
+        if is_signature_match(&name_lower, parent_name_lower, depth) {
             // Final Hard Blocklist check before flagging.
             if blocklist.is_blocked_for_recursive_delete(&entry.path).is_none()
                 && seen_norms.insert(norm)
@@ -447,6 +495,9 @@ fn accumulate_mft_entry(
     buckets: &mut HashMap<String, Option<(PathBuf, u64, u64)>>,
 ) {
     let clean_entry = strip_device_or_extended_prefix(entry_path);
+    if blocklist.is_blocked(&clean_entry).is_some() {
+        return;
+    }
     let entry_norm = normalize_for_match(&clean_entry);
     let rel_norm = if root_norm.ends_with('\\') {
         entry_norm.strip_prefix(root_norm)
@@ -646,10 +697,16 @@ pub fn scan_large_folder_radar_ex(
     blocklist: &HardBlocklist,
     allow_mft: bool,
 ) -> RadarReport {
-    if allow_mft && roots.len() == 1 {
-        if let Some(report) =
-            try_scan_radar_mft(&roots[0], threshold_bytes, time_budget, covered_paths, blocklist)
-        {
+    let canonical_roots: Vec<PathBuf> = roots.iter().map(|r| canonicalize_drive_root(r)).collect();
+
+    if allow_mft && canonical_roots.len() == 1 {
+        if let Some(report) = try_scan_radar_mft(
+            &canonical_roots[0],
+            threshold_bytes,
+            time_budget,
+            covered_paths,
+            blocklist,
+        ) {
             return report;
         }
     }
@@ -660,7 +717,7 @@ pub fn scan_large_folder_radar_ex(
     let mut candidates = Vec::new();
     let mut seen = HashSet::new();
 
-    for root in roots {
+    for root in &canonical_roots {
         let Ok(entries) = read_dir_win32(root) else {
             continue;
         };

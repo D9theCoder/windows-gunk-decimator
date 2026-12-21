@@ -28,10 +28,12 @@ use windows_gunk_decimator::core::resolvers::{
     aggregate_mft_entries, discover_signatures, resolve_keep_newest, scan_large_folder_radar,
 };
 use windows_gunk_decimator::core::rules::{
-    install_rule_pack, load_rules, load_rules_layered, parse_rules_toml, ResolverKind,
-    EMBEDDED_RULES_TOML,
+    expand_env_and_globs, install_rule_pack, load_rules, load_rules_layered, parse_rules_toml,
+    ResolverKind, Rule, EMBEDDED_RULES_TOML,
 };
-use windows_gunk_decimator::core::system::{ServiceController, ServiceGuard};
+use windows_gunk_decimator::core::system::{
+    is_allowed_service_hook, ServiceController, ServiceGuard, Win32ServiceController,
+};
 use windows_gunk_decimator::core::wsl::{
     build_wsl_commands, execute_wsl_cleanup, WslCleanupOptions, WslExecutor, WslStep,
 };
@@ -137,7 +139,7 @@ fn test_02_reparse_point_junction_never_traversed() {
     let junction = fx_scan.path().join("link_out");
     create_junction(&junction, fx_outside.path());
 
-    let ctx = UserContext::synthetic_for_test(&fx_scan.path().join("__ctx__"));
+    let ctx = UserContext::synthetic_for_test(Path::new(r"C:\SyntheticRoot"));
     let bl = HardBlocklist::from_context(&ctx);
 
     // Sizing must NOT include the 4096 bytes behind the junction.
@@ -360,7 +362,7 @@ fn test_07_locked_file_skip_and_continue() {
     };
     assert_ne!(handle, INVALID_HANDLE_VALUE, "failed to open lock handle");
 
-    let ctx = UserContext::synthetic_for_test(&fx.path().join("__ctx__"));
+    let ctx = UserContext::synthetic_for_test(Path::new(r"C:\SyntheticRoot"));
     let bl = HardBlocklist::from_context(&ctx);
     let stats = delete_path(fx.path(), false, &[], &bl, false);
 
@@ -956,9 +958,19 @@ resolver = "signature_discovery"
 targets = ['%USERPROFILE%\.claude\projects']
 
 [[rules]]
+id = "unsafe-ancestor-and-traversal"
+name = "Unsafe ancestor, traversal, relative, and service hook"
+service_hook = ["WinDefend"]
+targets = [
+    '%USERPROFILE%\.claude',
+    '%LOCALAPPDATA%\Temp\..\..\Windows\Installer',
+    'relative\cache\dir',
+]
+
+[[rules]]
 id = "safe"
 name = "Safe"
-targets = ['%USERPROFILE%\.claude', '%LOCALAPPDATA%\foo-*', '%LOCALAPPDATA%\Foo\Cache', '%WGD_UNKNOWN_VAR%\x']
+targets = ['%LOCALAPPDATA%\foo-*', '%LOCALAPPDATA%\Foo\Cache', '%WGD_UNKNOWN_VAR%\x']
 "#;
     let report = audit_rules_toml(unsafe_toml, &ctx).unwrap();
     let blocked = |id: &str| -> Vec<&str> {
@@ -976,11 +988,16 @@ targets = ['%USERPROFILE%\.claude', '%LOCALAPPDATA%\foo-*', '%LOCALAPPDATA%\Foo\
     assert!(unsafe_hits[2].ends_with("ext4.vhdx"));
     assert_eq!(blocked("unsafe-wildcards").len(), 4, "{:?}", report.blocked_targets);
     assert_eq!(blocked("unsafe-discovery").len(), 1);
+    assert_eq!(
+        blocked("unsafe-ancestor-and-traversal").len(),
+        4,
+        "expected WinDefend hook + .claude ancestor + .. traversal + relative path blocked: {:?}",
+        report.blocked_targets
+    );
     assert!(blocked("safe").is_empty(), "{:?}", report.blocked_targets);
-    assert_eq!(report.accepted_targets, 3);
-    assert_eq!(report.warnings.len(), 2, "{:?}", report.warnings);
-    assert!(report.warnings[0].contains(".claude"), "partly protected target");
-    assert!(report.warnings[1].contains("unknown environment variable"));
+    assert_eq!(report.accepted_targets, 2);
+    assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+    assert!(report.warnings[0].contains("unknown environment variable"));
 
     assert!(audit_rules_toml("not [ valid", &ctx).is_err());
 }
@@ -1114,4 +1131,282 @@ fn test_23_scoop_manifest_is_valid_json_for_the_release_asset() {
     assert_eq!(manifest["checkver"], "github");
     let autoupdate_url = &manifest["autoupdate"]["architecture"]["64bit"]["url"];
     assert!(autoupdate_url.as_str().unwrap().ends_with(&format!("/v$version/{asset}")));
+}
+
+#[test]
+fn test_24_blocklist_multi_match_traversal_and_device_prefixes() {
+    let ctx = UserContext::synthetic_for_test(Path::new(r"C:\SyntheticRoot"));
+    let bl = HardBlocklist::from_context(&ctx);
+
+    let bypass_attempts = [
+        // Earlier segment shares prefix with protected segment name (multi-match bug).
+        r"C:\Users\cookies-user\AppData\Local\Chrome\User Data\Default\Cookies",
+        r"C:\Users\sessions-app\Browser\Sessions",
+        r"C:\packages\foo\AppData\Local\Packages\WhatsAppDesktop_abc\LocalCache",
+        r"C:\temp\.gather-backup\app\.gather\app.db",
+        r"C:\temp\.t3\userdata-old\sub\.t3\userdata\statev2.sqlite",
+        // Path traversal (`..`) and Win32/NT device prefixes (`\\.\`, `\??\`).
+        r"C:\Windows\Temp\..\Installer",
+        r"C:\Users\alice\.cargo\registry\..\bin",
+        r"\\.\C:\Windows\Installer",
+        r"\??\C:\ProgramData\Package Cache",
+        r"\\.\C:",
+    ];
+
+    for p in bypass_attempts {
+        assert!(
+            bl.is_blocked(Path::new(p)).is_some(),
+            "Expected BLOCKED (non-recursive): {p}"
+        );
+        assert!(
+            bl.is_blocked_for_recursive_delete(Path::new(p)).is_some(),
+            "Expected BLOCKED (recursive): {p}"
+        );
+    }
+}
+
+#[test]
+fn test_25_delete_path_refuses_protected_ancestor_even_when_delete_root_false() {
+    let fx = TempFixture::new("ancestor-guard");
+    let ctx = UserContext::synthetic_for_test(fx.path());
+    let bl = HardBlocklist::from_context(&ctx);
+
+    let claude_dir = ctx.user_profile.join(".claude");
+    let settings = claude_dir.join("settings.json");
+    let project_log = claude_dir.join("projects").join("p1").join("session.jsonl");
+    std::fs::create_dir_all(project_log.parent().unwrap()).unwrap();
+    std::fs::write(&settings, b"{\"theme\":\"dark\"}").unwrap();
+    std::fs::write(&project_log, b"history").unwrap();
+
+    // Even with `delete_root_dir = false` (glob_path), deleting inside `.claude` must be refused.
+    let stats = delete_path(&claude_dir, false, &[], &bl, false);
+    assert!(stats.skipped_blocked >= 1, "{stats:?}");
+    assert_eq!(stats.files_deleted, 0);
+    assert!(settings.exists(), "sibling settings.json must NOT be deleted");
+    assert!(project_log.exists(), "protected projects/session.jsonl must NOT be deleted");
+}
+
+#[test]
+fn test_26_glob_expansion_never_crosses_intermediate_junction() {
+    let fx = TempFixture::new("glob-junction");
+    let fx_outside = TempFixture::new("glob-outside");
+    let ctx = UserContext::synthetic_for_test(fx.path());
+
+    let real_target = fx.write_bytes("profile/Coding/real_proj/target/build.obj", b"ok");
+    fx_outside.write_bytes("target/precious.bin", b"do-not-delete");
+
+    let coding_dir = ctx.user_profile.join("Coding");
+    let link_proj = coding_dir.join("link_proj");
+    create_junction(&link_proj, fx_outside.path());
+
+    let matches = expand_env_and_globs(r"%USERPROFILE%\Coding\*\target", &ctx);
+    let norms: HashSet<String> = matches.iter().map(|p| normalize_for_match(p)).collect();
+
+    assert_eq!(matches.len(), 1, "must not traverse junction: {matches:?}");
+    assert!(norms.contains(&normalize_for_match(real_target.parent().unwrap())));
+    assert!(!norms.contains(&normalize_for_match(&link_proj.join("target"))));
+
+    // Relative paths and `..` traversal must always expand to empty.
+    assert!(expand_env_and_globs(r"relative\path\target", &ctx).is_empty());
+    assert!(expand_env_and_globs(r"%USERPROFILE%\Coding\..\Coding\real_proj\target", &ctx).is_empty());
+}
+
+#[test]
+fn test_27_keep_newest_protects_pinned_channels_and_metadata_files() {
+    let fx = TempFixture::new("keep-newest-pinned");
+    for name in [
+        "1.80.0-x86_64",
+        "1.85.0-x86_64",
+        "1.90.0-x86_64",
+        "stable-x86_64",
+        "nightly-x86_64",
+        "beta-x86_64",
+    ] {
+        fx.write_bytes(&format!("{name}/bin.exe"), b"bin");
+    }
+    fx.write_bytes("metadata.json", b"{}");
+    // Touch `stable-x86_64` last so its mtime is newest — must NOT disable SemVer or hijack newest.
+    std::thread::sleep(Duration::from_millis(20));
+    fx.write_bytes("stable-x86_64/updated.txt", b"latest");
+
+    let ctx = UserContext::synthetic_for_test(&fx.path().join("__ctx__"));
+    let bl = HardBlocklist::from_context(&ctx);
+    let removable = resolve_keep_newest(fx.path(), &bl);
+    let names: HashSet<String> = removable
+        .iter()
+        .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+
+    assert_eq!(
+        names,
+        HashSet::from(["1.80.0-x86_64".to_string(), "1.85.0-x86_64".to_string()]),
+        "only older SemVer toolchains should be flagged; got {names:?}"
+    );
+}
+
+#[test]
+fn test_28_disabled_rule_and_parent_ignore_prevent_signature_rediscovery() {
+    let fx = TempFixture::new("disabled-ignore");
+    let ctx = UserContext::synthetic_for_test(fx.path());
+
+    let disabled_cache = ctx.local_app_data.join("OptOutApp").join("Cache");
+    let ignored_child_cache = ctx
+        .local_app_data
+        .join("IgnoredVendor")
+        .join("SubApp")
+        .join("Cache");
+    let active_cache = ctx.local_app_data.join("OtherApp").join("Cache");
+
+    for dir in [&disabled_cache, &ignored_child_cache, &active_cache] {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("data.bin"), b"1234").unwrap();
+    }
+
+    let rules = vec![
+        Rule {
+            id: "opt-out-app".to_string(),
+            name: "OptOutApp Cache".to_string(),
+            tier: 1,
+            category: "Apps".to_string(),
+            targets: vec![r"%LOCALAPPDATA%\OptOutApp\Cache".to_string()],
+            exclude: Vec::new(),
+            requires_admin: false,
+            process_check: Vec::new(),
+            service_hook: Vec::new(),
+            resolver: ResolverKind::GlobPath,
+            notes: String::new(),
+            enabled: false,
+        },
+        Rule {
+            id: "signature-discovery".to_string(),
+            name: "Discovery".to_string(),
+            tier: 1,
+            category: "Discovery".to_string(),
+            targets: vec!["%LOCALAPPDATA%".to_string()],
+            exclude: Vec::new(),
+            requires_admin: false,
+            process_check: Vec::new(),
+            service_hook: Vec::new(),
+            resolver: ResolverKind::SignatureDiscovery,
+            notes: String::new(),
+            enabled: true,
+        },
+    ];
+
+    let ignore_list = HashSet::from([normalize_for_match(
+        &ctx.local_app_data.join("IgnoredVendor"),
+    )]);
+
+    let report = scan_all(&ctx, &rules, &ignore_list, |_, _, _| {});
+    let disc = report
+        .items
+        .iter()
+        .find(|i| i.rule_id == "signature-discovery")
+        .expect("discovery item");
+    let disc_norms: HashSet<String> = disc.paths.iter().map(|p| normalize_for_match(p)).collect();
+
+    assert!(disc_norms.contains(&normalize_for_match(&active_cache)));
+    assert!(
+        !disc_norms.contains(&normalize_for_match(&disabled_cache)),
+        "disabled rule target must not be rediscovered"
+    );
+    assert!(
+        !disc_norms.contains(&normalize_for_match(&ignored_child_cache)),
+        "child of ignored folder must not be rediscovered"
+    );
+}
+
+#[test]
+fn test_29_service_hook_allowlist_blocks_arbitrary_services() {
+    assert!(is_allowed_service_hook("wuauserv"));
+    assert!(is_allowed_service_hook("BITS"));
+    assert!(is_allowed_service_hook("dosvc"));
+    assert!(!is_allowed_service_hook("WinDefend"));
+    assert!(!is_allowed_service_hook("EventLog"));
+    assert!(!is_allowed_service_hook(""));
+
+    // Must fail before ever opening SCM for a disallowed service name.
+    let err = Win32ServiceController
+        .is_running("WinDefend")
+        .expect_err("disallowed service must be rejected");
+    assert!(err.contains("allowlist"), "unexpected error: {err}");
+}
+
+#[test]
+fn test_30_signature_discovery_skips_node_modules_auth_tokens_and_onenote() {
+    let fx = TempFixture::new("discovery-safety");
+    let local = fx.path().join("Local");
+
+    // Must NOT be discovered:
+    let npm_pkg = fx
+        .write_bytes("Local/hermes/agent/node_modules/electron-updater/index.js", b"1")
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let top_cache = fx
+        .write_bytes("Local/cache/data.bin", b"1")
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let token_broker = fx
+        .write_bytes("Local/Microsoft/TokenBroker/Cache/token.tbres", b"1")
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let ms_identity = fx
+        .write_bytes("Local/Microsoft/Identity/Cache/msal.cache", b"1")
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let onenote = fx
+        .write_bytes("Local/Microsoft/OneNote/16.0/cache/section.bin", b"1")
+        .parent()
+        .unwrap()
+        .to_path_buf();
+
+    // Must still be discovered:
+    let real_updater = fx
+        .write_bytes("Local/t3code-updater/pending.exe", b"1")
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let app_cache = fx
+        .write_bytes("Local/SomeApp/Cache/f_0001", b"1")
+        .parent()
+        .unwrap()
+        .to_path_buf();
+
+    let ctx = UserContext::synthetic_for_test(Path::new(r"C:\SyntheticRoot"));
+    let bl = HardBlocklist::from_context(&ctx);
+
+    // Verify Windows credential / DPAPI / OneNote paths are hard-blocked directly too.
+    for protected in [
+        &token_broker,
+        &ms_identity,
+        &onenote,
+        &PathBuf::from(r"C:\Users\alice\AppData\Roaming\Microsoft\Protect\key"),
+        &PathBuf::from(r"C:\Users\alice\AppData\Roaming\Microsoft\Credentials\cred"),
+        &PathBuf::from(r"C:\Users\alice\AppData\Local\Microsoft\Vault\vault.vcrd"),
+        &PathBuf::from(r"C:\Users\alice\AppData\Roaming\Microsoft\Crypto\RSA\key"),
+    ] {
+        assert!(
+            bl.is_blocked_for_recursive_delete(protected).is_some(),
+            "Expected HARD BLOCKED: {}",
+            protected.display()
+        );
+    }
+
+    let found = discover_signatures(&[local], &HashSet::new(), &bl);
+    let found_norms: HashSet<String> = found.iter().map(|p| normalize_for_match(p)).collect();
+
+    assert!(found_norms.contains(&normalize_for_match(&real_updater)));
+    assert!(found_norms.contains(&normalize_for_match(&app_cache)));
+
+    for skipped in [&npm_pkg, &top_cache, &token_broker, &ms_identity, &onenote] {
+        assert!(
+            !found_norms.contains(&normalize_for_match(skipped)),
+            "Discovery MUST skip {}",
+            skipped.display()
+        );
+    }
 }

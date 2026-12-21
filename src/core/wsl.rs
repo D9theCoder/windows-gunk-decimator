@@ -54,7 +54,7 @@ pub fn build_wsl_commands(opts: &WslCleanupOptions) -> Vec<WslStep> {
         steps.push(WslStep {
             label: "WSL user caches".to_string(),
             as_root: false,
-            command: r#"npm cache clean --force 2>/dev/null || true; rm -rf ~/.npm/_npx ~/.cache/uv ~/.cache/t3code ~/.t3/userdata/logs/* && echo "WSL user caches cleaned.""#.to_string(),
+            command: r#"npm cache clean --force 2>/dev/null || true; rm -rf ~/.npm/_cacache ~/.npm/_npx ~/.cache/uv ~/.cache/t3code ~/.t3/userdata/logs/* && echo "WSL user caches cleaned.""#.to_string(),
         });
     }
     if opts.clean_root_maintenance {

@@ -169,7 +169,10 @@ pub unsafe fn message_box(owner: HWND, text: &str, title: &str, flags: u32) -> i
 }
 
 pub unsafe fn open_folder(owner: HWND, dir: &Path) {
-    let verb = to_wide("open");
+    if !dir.is_dir() {
+        return;
+    }
+    let verb = to_wide("explore");
     let path = to_wide(&dir.to_string_lossy());
     ShellExecuteW(
         owner,

@@ -7,7 +7,10 @@ use serde::{Deserialize, Serialize};
 use crate::core::blocklist::{normalize_for_match, HardBlocklist};
 use crate::core::context::UserContext;
 use crate::core::diagnostics::{compute_drive_deltas, query_fixed_drives, DriveSpaceDelta};
-use crate::core::fs_win32::{delete_path, measure_path, DeleteStats, ScanStats, MAX_ERROR_SAMPLES};
+use crate::core::fs_win32::{
+    delete_path, get_attributes, measure_path, DeleteStats, ScanStats, MAX_ERROR_SAMPLES,
+};
+use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
 use crate::core::resolvers::{
     discover_signatures, inspect_wsl_vhdx, resolve_keep_newest, resolve_keep_newest_entries,
     WslDiskReport,
@@ -79,6 +82,21 @@ pub struct CleanupReport {
     pub drive_deltas: Vec<DriveSpaceDelta>,
 }
 
+fn is_ignored(norm: &str, ignore_list: &HashSet<String>) -> bool {
+    if ignore_list.contains(norm) {
+        return true;
+    }
+    for ign in ignore_list {
+        if norm.len() > ign.len()
+            && norm.starts_with(ign)
+            && norm.as_bytes()[ign.len()] == b'\\'
+        {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn scan_all(
     ctx: &UserContext,
     rules: &[Rule],
@@ -92,11 +110,24 @@ pub fn scan_all(
     let total = rules.len();
     let mut items = Vec::new();
     let mut wsl_reports = Vec::new();
-    let mut covered_paths: HashSet<String> = HashSet::new();
+    let mut covered_paths: HashSet<String> = ignore_list.clone();
     let mut discovery_rules: Vec<(usize, &Rule)> = Vec::new();
 
     for (idx, rule) in rules.iter().enumerate() {
         on_progress(idx + 1, total, &rule.name);
+
+        if !rule.enabled {
+            // Keep disabled rules' targets in `covered_paths` so Signature Discovery and
+            // Large Folder Radar do not re-flag folders the user explicitly opted out of.
+            if rule.resolver != ResolverKind::SignatureDiscovery {
+                for pat in &rule.targets {
+                    for p in expand_env_and_globs(pat, ctx) {
+                        covered_paths.insert(normalize_for_match(&p));
+                    }
+                }
+            }
+            continue;
+        }
 
         if rule.resolver == ResolverKind::SignatureDiscovery {
             discovery_rules.push((idx, rule));
@@ -124,10 +155,17 @@ pub fn scan_all(
                 for pat in &rule.targets {
                     for p in expand_env_and_globs(pat, ctx) {
                         let norm = normalize_for_match(&p);
-                        if ignore_list.contains(&norm) || !seen.insert(norm.clone()) {
+                        if is_ignored(&norm, ignore_list) || !seen.insert(norm.clone()) {
                             continue;
                         }
-                        if blocklist.is_blocked(&p).is_some() {
+                        let is_dir = get_attributes(&p)
+                            .is_some_and(|a| (a & FILE_ATTRIBUTE_DIRECTORY) != 0);
+                        let blocked = if is_dir {
+                            blocklist.is_blocked_for_recursive_delete(&p)
+                        } else {
+                            blocklist.is_blocked(&p)
+                        };
+                        if blocked.is_some() {
                             continue;
                         }
                         covered_paths.insert(norm);
@@ -175,7 +213,7 @@ pub fn scan_all(
                         // Glob pattern like `agy.*.old` — treat matches as sibling entries.
                         for p in resolve_keep_newest_entries(&expanded, &blocklist) {
                             let norm = normalize_for_match(&p);
-                            if !ignore_list.contains(&norm) && seen.insert(norm.clone()) {
+                            if !is_ignored(&norm, ignore_list) && seen.insert(norm.clone()) {
                                 covered_paths.insert(norm);
                                 resolved.push(p);
                             }
@@ -184,7 +222,7 @@ pub fn scan_all(
                         for parent in expanded {
                             for p in resolve_keep_newest(&parent, &blocklist) {
                                 let norm = normalize_for_match(&p);
-                                if !ignore_list.contains(&norm) && seen.insert(norm.clone()) {
+                                if !is_ignored(&norm, ignore_list) && seen.insert(norm.clone()) {
                                     covered_paths.insert(norm);
                                     resolved.push(p);
                                 }
@@ -271,7 +309,7 @@ pub fn scan_all(
 
         let discovered: Vec<PathBuf> = discover_signatures(&roots, &covered_paths, &blocklist)
             .into_iter()
-            .filter(|p| !ignore_list.contains(&normalize_for_match(p)))
+            .filter(|p| !is_ignored(&normalize_for_match(p), ignore_list))
             .collect();
 
         let mut stats = ScanStats::default();

@@ -118,11 +118,26 @@ impl DeleteStats {
     }
 }
 
+/// Canonicalizes a bare drive root like `C:` to `C:\`.
+pub fn canonicalize_drive_root(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    let b = s.as_bytes();
+    if b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        PathBuf::from(format!(r"{s}\"))
+    } else {
+        path.to_path_buf()
+    }
+}
+
 /// Converts a path to a null-terminated UTF-16 extended-length Win32 path (`\\?\...` or `\\?\UNC\...`).
 /// Preserves reserved DOS filenames (such as `NUL`, `CON`, `AUX`) and trailing dots/spaces.
 pub fn to_extended_wide(path: &Path) -> Vec<u16> {
     let raw = path.to_string_lossy();
-    let normalized = raw.replace('/', "\\");
+    let mut normalized = raw.replace('/', "\\");
+    let b = normalized.as_bytes();
+    if b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        normalized.push('\\');
+    }
 
     let extended = if normalized.starts_with(r"\\?\") {
         normalized
@@ -773,9 +788,14 @@ pub fn delete_single_entry_win32(path: &Path, is_dir: bool) -> Result<(), u32> {
         return Ok(());
     }
 
+    const ERROR_INVALID_LEVEL: u32 = 124;
     if matches!(
         set_err,
-        ERROR_INVALID_PARAMETER | ERROR_NOT_SUPPORTED | ERROR_INVALID_FUNCTION
+        ERROR_INVALID_PARAMETER
+            | ERROR_NOT_SUPPORTED
+            | ERROR_INVALID_FUNCTION
+            | ERROR_INVALID_LEVEL
+            | ERROR_ACCESS_DENIED
     ) {
         return fallback_delete_win32(&wide, is_dir);
     }
@@ -884,13 +904,12 @@ pub fn delete_path(
         return stats;
     }
 
-    // Refuse to recursively delete a directory that is an ancestor of a protected subtree.
-    if delete_root_dir {
-        if let Some(reason) = blocklist.is_blocked_for_recursive_delete(path) {
-            stats.skipped_blocked += 1;
-            stats.push_error(format!("BLOCKED: {} ({reason})", path.display()));
-            return stats;
-        }
+    // Refuse to delete inside OR recursively remove any directory that is an ancestor of a
+    // protected subtree — even when `delete_root_dir` is false (e.g. `glob_path` rules).
+    if let Some(reason) = blocklist.is_blocked_for_recursive_delete(path) {
+        stats.skipped_blocked += 1;
+        stats.push_error(format!("BLOCKED: {} ({reason})", path.display()));
+        return stats;
     }
 
     delete_dir_inner(
@@ -927,9 +946,11 @@ fn delete_dir_inner(
     let mut files = Vec::new();
     let mut reparse_entries = Vec::new();
     let mut subdirs = Vec::new();
+    let mut had_excluded = false;
 
     for entry in entries {
         if is_excluded(&entry.path, excludes) {
+            had_excluded = true;
             continue;
         }
         if let Some(reason) = blocklist.is_blocked(&entry.path) {
@@ -1034,16 +1055,16 @@ fn delete_dir_inner(
         stats.merge(sub_stats);
     }
 
-    // Delete this directory after children are handled.
-    if delete_self {
+    // Delete this directory after children are handled, unless protected or excluded children
+    // were intentionally preserved inside it.
+    if delete_self && stats.skipped_blocked == 0 && !had_excluded {
         if dry_run {
             stats.dirs_deleted += 1;
         } else {
             match delete_single_entry_win32(dir, true) {
                 Ok(()) => stats.dirs_deleted += 1,
                 Err(err) => {
-                    // Only count as locked if not already skipped due to blocked children.
-                    if is_lock_or_perm_error(err) && stats.skipped_blocked == 0 {
+                    if is_lock_or_perm_error(err) {
                         stats.skipped_locked += 1;
                     }
                     stats.push_error(format!("Skip dir {} (err={err})", dir.display()));

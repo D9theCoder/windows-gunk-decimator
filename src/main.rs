@@ -7,10 +7,11 @@ use windows_gunk_decimator::core::blocklist::HardBlocklist;
 use windows_gunk_decimator::core::context::UserContext;
 use windows_gunk_decimator::core::diagnostics::audit_rules_toml;
 use windows_gunk_decimator::core::engine::{format_bytes, scan_all};
+use windows_gunk_decimator::core::fs_win32::canonicalize_drive_root;
 use windows_gunk_decimator::core::resolvers::{
     scan_large_folder_radar_ex, DEFAULT_RADAR_THRESHOLD_BYTES,
 };
-use windows_gunk_decimator::core::rules::{load_rules_layered, EMBEDDED_RULES_TOML};
+use windows_gunk_decimator::core::rules::{load_rules_layered_all, EMBEDDED_RULES_TOML};
 use windows_gunk_decimator::core::system::UserState;
 use windows_gunk_decimator::ui;
 
@@ -190,7 +191,7 @@ fn main() {
     }
 
     let state_dir = UserState::resolve_state_dir(exe_dir.as_deref(), &ctx);
-    let rules = match load_rules_layered(exe_dir.as_deref(), &state_dir) {
+    let rules = match load_rules_layered_all(exe_dir.as_deref(), &state_dir) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("Failed to load rules: {e}");
@@ -202,6 +203,7 @@ fn main() {
     let report = scan_all(&ctx, &rules, &ignore_list, |_, _, _| {});
 
     if let Some(root) = radar_root {
+        let root = canonicalize_drive_root(&root);
         let blocklist = HardBlocklist::from_context(&ctx);
         let radar = scan_large_folder_radar_ex(
             &[root.clone()],

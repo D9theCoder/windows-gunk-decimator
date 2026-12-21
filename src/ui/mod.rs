@@ -65,11 +65,13 @@ use crate::core::diagnostics::{query_fixed_drives, DriveSpaceInfo};
 use crate::core::engine::{
     clean_selected, format_bytes, scan_all, CleanupReport, ScanItem, ScanReport,
 };
-use crate::core::fs_win32::{measure_path, read_dir_nt, strip_extended_prefix};
+use crate::core::fs_win32::{
+    canonicalize_drive_root, measure_path, read_dir_nt, strip_extended_prefix,
+};
 use crate::core::resolvers::{
     scan_large_folder_radar_ex, RadarReport, WslDiskReport, DEFAULT_RADAR_THRESHOLD_BYTES,
 };
-use crate::core::rules::{load_rules_layered, ResolverKind};
+use crate::core::rules::{load_rules_layered_all, ResolverKind};
 use crate::core::system::{UserState, Win32ServiceController};
 use crate::core::wsl::{
     build_wsl_commands, execute_wsl_cleanup, RealWslExecutor, WslCleanupOptions, WslCleanupSummary,
@@ -354,7 +356,7 @@ fn measured_drive_split(item: &ScanItem, blocklist: &HardBlocklist) -> Vec<(char
         };
         let bytes = measure_path(path, &item.excludes, blocklist, None).bytes;
         match split.iter_mut().find(|(l, _)| *l == letter) {
-            Some((_, total)) => *total += bytes,
+            Some((_, total)) => *total = total.saturating_add(bytes),
             None => split.push((letter, bytes)),
         }
     }
@@ -371,8 +373,7 @@ fn drive_gauges(drives: &[DriveSpaceInfo], rows: &[UiRow]) -> Vec<DriveGauge> {
                 .filter(|r| r.checked)
                 .flat_map(|r| &r.drive_bytes)
                 .filter(|(l, _)| Some(*l) == letter)
-                .map(|(_, bytes)| bytes)
-                .sum();
+                .fold(0u64, |acc, (_, bytes)| acc.saturating_add(*bytes));
             DriveGauge {
                 drive: drive.clone(),
                 reclaimable,
@@ -1726,7 +1727,7 @@ impl WindowState {
         let ignore_list = self.ignore_list.borrow().clone();
         let queue = self.queue();
         thread::spawn(move || {
-            let rules = match load_rules_layered(exe_dir.as_deref(), &state_dir) {
+            let rules = match load_rules_layered_all(exe_dir.as_deref(), &state_dir) {
                 Ok(rules) => rules,
                 Err(e) => return queue.push(UiEvent::Error(format!("Failed to load rules: {e}"))),
             };
@@ -1871,8 +1872,10 @@ impl WindowState {
         if self.busy.get() {
             return;
         }
-        let root = PathBuf::from(window_text(self.controls().cmb_radar).trim());
-        if !root.is_dir() {
+        let raw_root = window_text(self.controls().cmb_radar);
+        let trimmed = raw_root.trim();
+        let root = canonicalize_drive_root(Path::new(trimmed));
+        if trimmed.is_empty() || !root.is_dir() {
             self.log(&format!(
                 "Radar Root is not an existing directory: \"{}\"",
                 root.display()
@@ -1957,20 +1960,17 @@ impl WindowState {
         }
         let hwnd = self.hwnd.get();
         // Checked rows hidden by the filter are included; the confirmation says so.
-        let (mut items, hidden) = {
-            let rows = self.rows.borrow();
-            let items: Vec<ScanItem> = rows
-                .iter()
-                .filter(|r| r.checked && !r.read_only)
-                .filter_map(|r| {
-                    let mut item = r.scan_item.clone()?;
-                    item.bytes = r.bytes;
-                    Some(item)
-                })
-                .collect();
-            let totals = selection_totals(&rows, &self.visible_indices.borrow());
-            (items, totals.hidden)
-        };
+        let mut items: Vec<ScanItem> = self
+            .rows
+            .borrow()
+            .iter()
+            .filter(|r| r.checked && !r.read_only)
+            .filter_map(|r| {
+                let mut item = r.scan_item.clone()?;
+                item.bytes = r.bytes;
+                Some(item)
+            })
+            .collect();
         if items.is_empty() {
             message_box(
                 hwnd,
@@ -1982,10 +1982,27 @@ impl WindowState {
         }
 
         let dry_run = self.is_dry_run();
-        if !dry_run
-            && !(self.confirm_admin_items(&mut items) && self.confirm_delete(&items, hidden))
-        {
-            return;
+        if !dry_run {
+            if !self.confirm_admin_items(&mut items) {
+                return;
+            }
+            let remaining_ids: HashSet<&str> = items.iter().map(|i| i.rule_id.as_str()).collect();
+            let shown_remaining = {
+                let rows = self.rows.borrow();
+                self.visible_indices
+                    .borrow()
+                    .iter()
+                    .filter(|&&i| rows[i].checked && remaining_ids.contains(rows[i].rule_id.as_str()))
+                    .count()
+            };
+            let hidden = items.len().saturating_sub(shown_remaining);
+            if !self.confirm_delete(&items, hidden) {
+                return;
+            }
+            // Confirmations pump messages, so verify no other operation started meanwhile.
+            if self.busy.get() {
+                return;
+            }
         }
 
         let verb = if dry_run { "Previewing" } else { "Cleaning" };
@@ -2150,6 +2167,7 @@ impl WindowState {
                 );
                 if !report.dry_run {
                     row.set_bytes(row.bytes.saturating_sub(result.bytes_freed));
+                    row.files = row.files.saturating_sub(result.files_deleted);
                 }
             }
         }
@@ -2187,7 +2205,7 @@ impl WindowState {
             "Run opt-in WSL user-cache cleanup?\n\n\
              User-cache commands:\n\
              - npm cache clean --force\n\
-             - rm -rf ~/.npm/_npx ~/.cache/uv ~/.cache/t3code ~/.t3/userdata/logs/*\n\n\
+             - rm -rf ~/.npm/_cacache ~/.npm/_npx ~/.cache/uv ~/.cache/t3code ~/.t3/userdata/logs/*\n\n\
              Safety guarantee:\n\
              .vhdx virtual disks, ~/.claude/projects, ~/.codex/sessions, and tesis are NEVER touched.\n\n\
              {mode_note}"

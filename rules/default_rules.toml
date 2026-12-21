@@ -421,7 +421,7 @@ exclude = [
     "%USERPROFILE%\\.claude\\projects",
 ]
 requires_admin = false
-process_check = ["claude.exe", "Claude.exe"]
+process_check = ["Claude.exe"]
 service_hook = []
 resolver = "glob_path"
 notes = "Claude Desktop web/GPU/dictionary caches only. .claude\\projects is hard-blocked."
@@ -596,7 +596,7 @@ notes = "Keeps the newest agy backup entry if multiple exist; clears older .old 
 [[rules]]
 id = "rustup-old-toolchains"
 name = "Old Rust Toolchains"
-tier = 1
+tier = 2
 category = "Versions"
 targets = [
     "%USERPROFILE%\\.rustup\\toolchains",
@@ -606,7 +606,7 @@ requires_admin = false
 process_check = ["rustc.exe", "cargo.exe"]
 service_hook = []
 resolver = "keep_newest"
-notes = "Keeps the newest Rust toolchain version (check before cleaning if you pin older toolchains)."
+notes = "Keeps stable/nightly/beta and newest versioned Rust toolchain (Tier 2: review before cleaning if you pin older toolchains)."
 
 # --- Browser & WebView Caches (Safe Subdirs Only) ---
 

@@ -708,7 +708,9 @@ fn external_rules_status(exe_dir: Option<&Path>, state_dir: &Path) -> String {
 pub unsafe fn show_history(state: &WindowState) {
     let history = load_cleanup_history(&state.state_dir);
     let live = history.iter().filter(|h| !h.dry_run);
-    let freed: u64 = live.clone().map(|h| h.total_bytes_freed).sum();
+    let freed: u64 = live
+        .clone()
+        .fold(0u64, |acc, h| acc.saturating_add(h.total_bytes_freed));
     let header = format!(
         "Runs: {} ({} live)   Total freed by live runs: {}\nLogs folder: {}",
         history.len(),

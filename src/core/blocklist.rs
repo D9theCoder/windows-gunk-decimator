@@ -20,7 +20,11 @@ pub fn normalize_str(raw: &str) -> String {
         .or_else(|| s.strip_prefix(r"\\?\unc\"))
     {
         s = format!(r"\\{rest}");
-    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+    } else if let Some(rest) = s
+        .strip_prefix(r"\\?\")
+        .or_else(|| s.strip_prefix(r"\\.\"))
+        .or_else(|| s.strip_prefix(r"\??\"))
+    {
         s = rest.to_string();
     }
 
@@ -44,7 +48,11 @@ pub fn normalize_str(raw: &str) -> String {
         }
     }
 
+    // Lexically collapse `.` and `..` segments so traversal paths cannot evade prefix checks.
+    let out = collapse_dot_segments(&out);
+
     // Strip trailing backslashes except for drive root `x:\`.
+    let mut out = out;
     while out.len() > 3 && out.ends_with('\\') {
         out.pop();
     }
@@ -55,6 +63,56 @@ pub fn normalize_str(raw: &str) -> String {
     }
 
     out
+}
+
+fn collapse_dot_segments(norm: &str) -> String {
+    if !norm.contains(r"\.") && norm != "." && norm != ".." && !norm.starts_with(r".\") && !norm.starts_with(r"..\") {
+        return norm.to_string();
+    }
+
+    let b = norm.as_bytes();
+    let (prefix, rest) = if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' {
+        (&norm[..3], &norm[3..])
+    } else if let Some(after_unc) = norm.strip_prefix(r"\\") {
+        let mut parts = after_unc.splitn(3, '\\');
+        let server = parts.next().unwrap_or("");
+        let share = parts.next().unwrap_or("");
+        let tail = parts.next().unwrap_or("");
+        let prefix_len = 2 + server.len() + usize::from(!share.is_empty()) + share.len();
+        (&norm[..prefix_len], tail)
+    } else {
+        ("", norm)
+    };
+
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in rest.split('\\') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if !stack.is_empty() {
+                stack.pop();
+            } else if prefix.is_empty() {
+                stack.push("..");
+            }
+        } else {
+            stack.push(seg);
+        }
+    }
+
+    if prefix.is_empty() {
+        stack.join("\\")
+    } else if stack.is_empty() {
+        prefix.to_string()
+    } else if prefix.ends_with('\\') {
+        format!("{prefix}{}", stack.join("\\"))
+    } else {
+        format!("{prefix}\\{}", stack.join("\\"))
+    }
+}
+
+pub fn has_parent_traversal(raw: &str) -> bool {
+    raw.replace('/', "\\").split('\\').any(|seg| seg == "..")
 }
 
 fn is_drive_root(norm: &str) -> bool {
@@ -90,12 +148,16 @@ fn file_name_of(norm: &str) -> &str {
 
 fn contains_segment_seq(norm: &str, seq: &str) -> bool {
     let target = format!(r"\{seq}");
-    if let Some(pos) = norm.find(&target) {
+    let mut search_from = 0usize;
+    while let Some(rel_pos) = norm[search_from..].find(&target) {
+        let pos = search_from + rel_pos;
         let end = pos + target.len();
-        end == norm.len() || norm.as_bytes()[end] == b'\\'
-    } else {
-        false
+        if end == norm.len() || norm.as_bytes()[end] == b'\\' {
+            return true;
+        }
+        search_from = pos + 1;
     }
+    false
 }
 
 fn is_packages_localcache_path(norm: &str) -> (bool, bool) {
@@ -105,57 +167,62 @@ fn is_packages_localcache_path(norm: &str) -> (bool, bool) {
     // Only treats `\packages\<pkg>` itself as an MSIX ancestor when under `\appdata\local\packages\`
     // so non-MSIX package caches like `.nuget\packages\<pkg>` and `AnthropicClaude\packages` remain cleanable.
     let marker = r"\packages\";
-    let Some(start) = norm.find(marker) else {
-        return (false, false);
-    };
-    let is_msix_packages_root = norm[..start].ends_with(r"\appdata\local");
-    let rest = &norm[start + marker.len()..];
-    let mut parts = rest.split('\\');
-    let Some(pkg) = parts.next() else {
-        return (false, false);
-    };
-    if pkg.is_empty() {
-        return (false, false);
-    }
-    if pkg == "msteams_8wekyb3d8bbwe" {
-        return (false, false);
-    }
-    match parts.next() {
-        Some("localcache") => (true, false),
-        None if is_msix_packages_root => {
-            // Candidate is `\AppData\Local\Packages\<pkg>` — recursive delete would wipe `LocalCache`.
-            (false, true)
+    let mut anc_hit = false;
+    let mut search_from = 0usize;
+    while let Some(rel_start) = norm[search_from..].find(marker) {
+        let start = search_from + rel_start;
+        search_from = start + 1;
+
+        let is_msix_packages_root = norm[..start].ends_with(r"\appdata\local");
+        let rest = &norm[start + marker.len()..];
+        let mut parts = rest.split('\\');
+        let Some(pkg) = parts.next() else {
+            continue;
+        };
+        if pkg.is_empty() || pkg == "msteams_8wekyb3d8bbwe" {
+            continue;
         }
-        _ => (false, false),
+        match parts.next() {
+            Some("localcache") => return (true, false),
+            None if is_msix_packages_root => {
+                // Candidate is `\AppData\Local\Packages\<pkg>` — recursive delete would wipe `LocalCache`.
+                anc_hit = true;
+            }
+            _ => {}
+        }
     }
+    (false, anc_hit)
 }
 
 fn check_t3_userdata_state(norm: &str) -> (bool, bool) {
     let marker = r"\.t3\userdata";
-    let Some(pos) = norm.find(marker) else {
-        return (false, false);
-    };
-    let after = &norm[pos + marker.len()..];
-    if after.is_empty() {
-        // Exact `.t3\userdata` — recursive delete would wipe `state*` and `providers\antigravity`.
-        return (false, true);
-    }
-    if let Some(child) = after.strip_prefix('\\') {
-        let first = child.split('\\').next().unwrap_or("");
-        if first.starts_with("state") {
-            return (true, false);
+    let mut anc_hit = false;
+    let mut search_from = 0usize;
+    while let Some(rel_pos) = norm[search_from..].find(marker) {
+        let pos = search_from + rel_pos;
+        search_from = pos + 1;
+        let after = &norm[pos + marker.len()..];
+        if after.is_empty() {
+            // Exact `.t3\userdata` — recursive delete would wipe `state*` and `providers\antigravity`.
+            anc_hit = true;
+            continue;
         }
-        if first == "providers" {
-            let rest = child.strip_prefix("providers").unwrap_or("");
-            if rest.is_empty() {
-                return (false, true);
-            }
-            if rest == r"\antigravity" || rest.starts_with(r"\antigravity\") {
+        if let Some(child) = after.strip_prefix('\\') {
+            let first = child.split('\\').next().unwrap_or("");
+            if first.starts_with("state") {
                 return (true, false);
             }
+            if first == "providers" {
+                let rest = child.strip_prefix("providers").unwrap_or("");
+                if rest.is_empty() {
+                    anc_hit = true;
+                } else if rest == r"\antigravity" || rest.starts_with(r"\antigravity\") {
+                    return (true, false);
+                }
+            }
         }
     }
-    (false, false)
+    (false, anc_hit)
 }
 
 fn check_hermes_state(norm: &str) -> Option<&'static str> {
@@ -182,52 +249,49 @@ fn check_gather_root_or_db(norm: &str) -> Option<&'static str> {
         "temp",
     ];
 
-    let marker = if norm.contains(r"\.gather") {
-        r"\.gather"
-    } else if norm.contains(r"\roaming\gather") {
-        r"\roaming\gather"
-    } else {
-        return None;
-    };
-    let pos = norm.find(marker)?;
-    let after = &norm[pos + marker.len()..];
-    if after.is_empty() {
-        return Some("Protected gather root directory");
-    }
-    let Some(rel) = after.strip_prefix('\\') else {
-        // e.g. `.gather-something`, not `.gather`
-        return None;
-    };
+    for marker in [r"\.gather", r"\roaming\gather"] {
+        let mut search_from = 0usize;
+        while let Some(rel_pos) = norm[search_from..].find(marker) {
+            let pos = search_from + rel_pos;
+            search_from = pos + 1;
+            let after = &norm[pos + marker.len()..];
+            if after.is_empty() {
+                return Some("Protected gather root directory");
+            }
+            let Some(rel) = after.strip_prefix('\\') else {
+                // e.g. `.gather-something`, not `.gather`
+                continue;
+            };
 
-    // Always block database and config files anywhere under `gather` / `.gather`.
-    let fname = file_name_of(rel);
-    if fname.ends_with(".db")
-        || fname.ends_with(".db-wal")
-        || fname.ends_with(".db-shm")
-        || fname.ends_with(".sqlite")
-        || fname.ends_with(".sqlite3")
-        || fname.ends_with(".sqlite-wal")
-        || fname.ends_with(".sqlite-shm")
-        || fname.starts_with("config.")
-        || fname == "offline.json"
-    {
-        return Some("Protected gather database/config file");
-    }
+            // Always block database and config files anywhere under `gather` / `.gather`.
+            let fname = file_name_of(rel);
+            if fname.ends_with(".db")
+                || fname.ends_with(".db-wal")
+                || fname.ends_with(".db-shm")
+                || fname.ends_with(".sqlite")
+                || fname.ends_with(".sqlite3")
+                || fname.ends_with(".sqlite-wal")
+                || fname.ends_with(".sqlite-shm")
+                || fname.starts_with("config.")
+                || fname == "offline.json"
+            {
+                return Some("Protected gather database/config file");
+            }
 
-    // Explicit allowed cache subdirectories under `.gather`.
-    for allowed in ALLOWED_CACHE_DIRS {
-        if rel == *allowed
-            || (rel.len() > allowed.len()
-                && rel.starts_with(allowed)
-                && rel.as_bytes()[allowed.len()] == b'\\')
-        {
-            return None;
+            // Explicit allowed cache subdirectories under `.gather`.
+            let is_allowed = ALLOWED_CACHE_DIRS.iter().any(|allowed| {
+                rel == *allowed
+                    || (rel.len() > allowed.len()
+                        && rel.starts_with(allowed)
+                        && rel.as_bytes()[allowed.len()] == b'\\')
+            });
+            if !is_allowed {
+                return Some("Protected .gather non-cache path");
+            }
         }
     }
 
-    // Wait: allow `electron` itself only? No — recursive delete of `.gather\electron`
-    // could wipe non-cache Electron state, so only explicit subdirs above are allowed.
-    Some("Protected .gather non-cache path")
+    None
 }
 
 #[derive(Debug, Clone)]
@@ -297,20 +361,31 @@ impl HardBlocklist {
 
     /// Checks whether deleting `path` itself (as a file or target) is hard-blocked.
     pub fn is_blocked(&self, path: &Path) -> Option<&'static str> {
-        let norm = normalize_for_match(path);
+        let raw = path.to_string_lossy();
+        if has_parent_traversal(&raw) {
+            return Some("Path traversal ('..') is hard-blocked");
+        }
+        let norm = normalize_str(&raw);
         self.check_norm(&norm, false)
     }
 
     /// Checks whether recursively deleting `path` (including all descendants) is hard-blocked.
     /// Returns a human-readable reason if blocked.
     pub fn is_blocked_for_recursive_delete(&self, path: &Path) -> Option<&'static str> {
-        let norm = normalize_for_match(path);
+        let raw = path.to_string_lossy();
+        if has_parent_traversal(&raw) {
+            return Some("Path traversal ('..') is hard-blocked");
+        }
+        let norm = normalize_str(&raw);
         self.check_norm(&norm, true)
     }
 
     /// Fast helper for discovery/radar to check whether a directory is protected or contains
     /// protected subtrees that should never be flagged.
     pub fn is_blocked_str(&self, raw: &str, recursive: bool) -> Option<&'static str> {
+        if has_parent_traversal(raw) {
+            return Some("Path traversal ('..') is hard-blocked");
+        }
         let norm = normalize_str(raw);
         self.check_norm(&norm, recursive)
     }
@@ -363,6 +438,14 @@ impl HardBlocklist {
             (r"windows\installer", "Protected Windows Installer cache"),
             (r"programdata\package cache", "Protected Package Cache"),
             (r"onedrive\listsync", "Protected OneDrive ListSync database"),
+            (r"microsoft\tokenbroker", "Protected Windows WAM authentication token cache"),
+            (r"microsoft\identity", "Protected Microsoft Identity authentication cache"),
+            (r"microsoft\onenote", "Protected OneNote local notebook cache"),
+            (r"microsoft\credentials", "Protected Windows Credential Manager store"),
+            (r"microsoft\protect", "Protected Windows DPAPI master keys"),
+            (r"microsoft\vault", "Protected Windows Web Credentials vault"),
+            (r"microsoft\crypto", "Protected Windows user cryptographic keys"),
+            (r"microsoft\systemcertificates", "Protected Windows user certificates"),
             (r".claude\projects", "Protected Claude projects directory"),
             (r".codex\sessions", "Protected Codex sessions directory"),
             (r".cargo\bin", "Protected Cargo binaries directory"),

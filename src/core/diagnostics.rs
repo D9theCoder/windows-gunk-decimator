@@ -17,7 +17,7 @@ use windows_sys::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
-use crate::core::blocklist::HardBlocklist;
+use crate::core::blocklist::{has_parent_traversal, HardBlocklist};
 use crate::core::context::UserContext;
 use crate::core::engine::{format_bytes, CleanupReport};
 use crate::core::fs_win32::{
@@ -25,6 +25,7 @@ use crate::core::fs_win32::{
     strip_extended_prefix, to_extended_wide, DirEntryInfo,
 };
 use crate::core::rules::{expand_env, parse_rules_toml, ResolverKind};
+use crate::core::system::is_allowed_service_hook;
 
 const REPARSE_NOT_TRAVERSED: &str = "Junction/symlink (not traversed)";
 
@@ -487,6 +488,17 @@ pub fn audit_rules_toml(toml_str: &str, ctx: &UserContext) -> Result<RuleAuditRe
             report.warnings.push(format!("{id}: rule has no targets"));
         }
 
+        for svc in &rule.service_hook {
+            if !is_allowed_service_hook(svc) {
+                report.blocked_targets.push(RuleAuditFinding {
+                    rule_id: id.clone(),
+                    target: format!("service_hook:{svc}"),
+                    expanded: svc.clone(),
+                    reason: "Service is not in the allowed service_hook allowlist (wuauserv, bits, dosvc)".to_string(),
+                });
+            }
+        }
+
         for target in &rule.targets {
             let Some(expanded) = expand_env(target, ctx) else {
                 report.warnings.push(format!(
@@ -496,25 +508,27 @@ pub fn audit_rules_toml(toml_str: &str, ctx: &UserContext) -> Result<RuleAuditRe
             };
             let expanded = expanded.replace('/', "\\");
 
-            if !Path::new(&expanded).is_absolute() {
-                report
-                    .warnings
-                    .push(format!("{id}: '{target}' is not an absolute path"));
+            if has_parent_traversal(&expanded) {
+                report.blocked_targets.push(RuleAuditFinding {
+                    rule_id: id.clone(),
+                    target: target.clone(),
+                    expanded,
+                    reason: "Path traversal ('..') is hard-blocked".to_string(),
+                });
+                continue;
             }
-            if expanded.split('\\').any(|seg| seg == "..") {
-                report
-                    .warnings
-                    .push(format!("{id}: '{target}' contains a '..' segment"));
+            if !Path::new(&expanded).is_absolute() {
+                report.blocked_targets.push(RuleAuditFinding {
+                    rule_id: id.clone(),
+                    target: target.clone(),
+                    expanded,
+                    reason: "Relative target path is hard-blocked (use an absolute path or %ENV% variable)".to_string(),
+                });
+                continue;
             }
 
             match audit_target(&expanded, rule.resolver, &blocklist) {
                 AuditVerdict::Accepted => report.accepted_targets += 1,
-                AuditVerdict::PartlyProtected(reason) => {
-                    report.accepted_targets += 1;
-                    report.warnings.push(format!(
-                        "{id}: protected content inside '{target}' will be skipped ({reason})"
-                    ));
-                }
                 AuditVerdict::Blocked(reason) => report.blocked_targets.push(RuleAuditFinding {
                     rule_id: id.clone(),
                     target: target.clone(),
@@ -529,13 +543,11 @@ pub fn audit_rules_toml(toml_str: &str, ctx: &UserContext) -> Result<RuleAuditRe
 
 enum AuditVerdict {
     Accepted,
-    /// The engine accepts the target but skips protected content inside it.
-    PartlyProtected(&'static str),
     Blocked(String),
 }
 
-/// Mirrors the engine: a target is refused by `is_blocked`, while its contents are guarded by
-/// `is_blocked_for_recursive_delete` during deletion.
+/// Mirrors the engine: a target is refused if it is blocked directly or is an ancestor of a
+/// protected subtree (which `delete_path` also refuses for directory targets).
 fn audit_target(
     expanded: &str,
     resolver: ResolverKind,
@@ -565,7 +577,7 @@ fn audit_target(
         ));
     }
     match blocklist.is_blocked_for_recursive_delete(&sample) {
-        Some(reason) => AuditVerdict::PartlyProtected(reason),
+        Some(reason) => AuditVerdict::Blocked(reason.to_string()),
         None => AuditVerdict::Accepted,
     }
 }

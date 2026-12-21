@@ -16,6 +16,7 @@ pub struct UserContext {
     pub program_data: PathBuf,
     pub is_elevated: bool,
     pub profile_overridden: bool,
+    pub is_synthetic: bool,
 }
 
 impl UserContext {
@@ -76,6 +77,7 @@ impl UserContext {
             program_data,
             is_elevated: is_process_elevated(),
             profile_overridden,
+            is_synthetic: false,
         }
     }
 
@@ -96,6 +98,7 @@ impl UserContext {
             program_data: root.join("ProgramData"),
             is_elevated: false,
             profile_overridden: true,
+            is_synthetic: true,
         }
     }
 
@@ -110,7 +113,7 @@ impl UserContext {
             "PROGRAMFILES(X86)" => Some(self.program_files_x86.clone()),
             "PROGRAMDATA" => Some(self.program_data.clone()),
             _ => {
-                if self.profile_overridden {
+                if self.is_synthetic {
                     None
                 } else {
                     std::env::var_os(name).map(PathBuf::from)

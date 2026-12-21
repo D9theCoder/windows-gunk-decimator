@@ -4,7 +4,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_NOT_ACTIVE,
+    INVALID_HANDLE_VALUE, SYSTEMTIME,
+};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
@@ -15,7 +18,6 @@ use windows_sys::Win32::System::Services::{
     SERVICE_STATUS_PROCESS, SERVICE_STOP, SERVICE_STOPPED, SERVICE_STOP_PENDING,
 };
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
-use windows_sys::Win32::Foundation::SYSTEMTIME;
 
 use crate::core::blocklist::normalize_str;
 use crate::core::context::UserContext;
@@ -99,6 +101,15 @@ fn to_wide_nul(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// Strict allowlist of Windows services that `wgd` may temporarily pause during cleanup.
+/// Prevents external rule packs from stopping arbitrary security or system services.
+pub const ALLOWED_SERVICE_HOOKS: &[&str] = &["wuauserv", "bits", "dosvc"];
+
+pub fn is_allowed_service_hook(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    ALLOWED_SERVICE_HOOKS.iter().any(|allowed| *allowed == lower)
+}
+
 pub struct Win32ServiceController;
 
 impl Win32ServiceController {
@@ -121,6 +132,11 @@ impl Win32ServiceController {
     }
 
     fn open_service(name: &str, access: u32) -> Result<(ScHandleGuard, ScHandleGuard), String> {
+        if !is_allowed_service_hook(name) {
+            return Err(format!(
+                "Service '{name}' is not in the allowed service_hook allowlist"
+            ));
+        }
         let scm = unsafe { OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT) };
         if scm.is_null() {
             return Err("OpenSCManagerW failed (admin required)".to_string());
@@ -147,7 +163,11 @@ impl ServiceController for Win32ServiceController {
         let mut status: SERVICE_STATUS = unsafe { std::mem::zeroed() };
         let ok = unsafe { ControlService(svc.0, SERVICE_CONTROL_STOP, &mut status) };
         if ok == 0 {
-            return Err(format!("ControlService(STOP) failed for '{name}'"));
+            let err = unsafe { GetLastError() };
+            if err == ERROR_SERVICE_NOT_ACTIVE {
+                return Ok(());
+            }
+            return Err(format!("ControlService(STOP) failed for '{name}' (err={err})"));
         }
 
         let deadline = Instant::now() + Duration::from_secs(15);
@@ -156,8 +176,10 @@ impl ServiceController for Win32ServiceController {
             if state == SERVICE_STOPPED {
                 return Ok(());
             }
-            if state != SERVICE_STOP_PENDING {
-                return Ok(());
+            if state != SERVICE_STOP_PENDING && state != SERVICE_RUNNING {
+                return Err(format!(
+                    "Service '{name}' entered unexpected state {state} while stopping"
+                ));
             }
             thread::sleep(Duration::from_millis(150));
         }
@@ -168,7 +190,11 @@ impl ServiceController for Win32ServiceController {
         let (_scm, svc) = Self::open_service(name, SERVICE_QUERY_STATUS | SERVICE_START)?;
         let ok = unsafe { StartServiceW(svc.0, 0, std::ptr::null()) };
         if ok == 0 {
-            return Err(format!("StartServiceW failed for '{name}'"));
+            let err = unsafe { GetLastError() };
+            if err == ERROR_SERVICE_ALREADY_RUNNING {
+                return Ok(());
+            }
+            return Err(format!("StartServiceW failed for '{name}' (err={err})"));
         }
 
         let deadline = Instant::now() + Duration::from_secs(15);
@@ -177,8 +203,10 @@ impl ServiceController for Win32ServiceController {
             if state == SERVICE_RUNNING {
                 return Ok(());
             }
-            if state != SERVICE_START_PENDING {
-                return Ok(());
+            if state != SERVICE_START_PENDING && state != SERVICE_STOPPED {
+                return Err(format!(
+                    "Service '{name}' entered unexpected state {state} while starting"
+                ));
             }
             thread::sleep(Duration::from_millis(150));
         }

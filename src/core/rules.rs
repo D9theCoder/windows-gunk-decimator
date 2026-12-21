@@ -2,9 +2,10 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::core::blocklist::has_parent_traversal;
 use crate::core::context::UserContext;
 use crate::core::diagnostics::audit_rules_toml;
-use crate::core::fs_win32::{get_attributes, read_dir_win32};
+use crate::core::fs_win32::{get_attributes, is_reparse_point, read_dir_win32};
 
 /// External rule override file, next to `wgd.exe` or in the state directory.
 pub const EXTERNAL_RULES_FILE: &str = "wgd-rules.toml";
@@ -84,14 +85,33 @@ pub fn load_rules(exe_dir: Option<&Path>) -> Result<Vec<Rule>, String> {
 /// Like [`load_rules`], then applies `wgd-rules.toml` from `state_dir` when that is another folder.
 /// An imported rule pack is stored there if the folder of `wgd.exe` is not writable.
 pub fn load_rules_layered(exe_dir: Option<&Path>, state_dir: &Path) -> Result<Vec<Rule>, String> {
-    let mut rules = load_rules(exe_dir)?;
+    let mut rules = load_rules_layered_all(exe_dir, state_dir)?;
+    rules.retain(|r| r.enabled);
+    Ok(rules)
+}
+
+/// Loads embedded + external rules from `exe_dir` and `state_dir`, keeping disabled rules
+/// (`enabled = false`) so `scan_all` can add their targets to `covered_paths` and prevent
+/// Signature Discovery or Large Folder Radar from re-flagging explicitly disabled rules.
+pub fn load_rules_layered_all(exe_dir: Option<&Path>, state_dir: &Path) -> Result<Vec<Rule>, String> {
+    let mut rules = parse_rules_toml(EMBEDDED_RULES_TOML)?;
+
+    if let Some(dir) = exe_dir {
+        let override_path = dir.join(EXTERNAL_RULES_FILE);
+        if override_path.is_file() {
+            let content = std::fs::read_to_string(&override_path)
+                .map_err(|e| format!("Failed to read {}: {e}", override_path.display()))?;
+            merge_rules(&mut rules, parse_rules_toml(&content)?);
+        }
+    }
+
     let path = state_dir.join(EXTERNAL_RULES_FILE);
     if exe_dir != Some(state_dir) && path.is_file() {
         let content = std::fs::read_to_string(&path)
             .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
         merge_rules(&mut rules, parse_rules_toml(&content)?);
-        rules.retain(|r| r.enabled);
     }
+
     Ok(rules)
 }
 
@@ -211,12 +231,17 @@ pub fn wildcard_match_ci(pattern: &str, text: &str) -> bool {
 }
 
 /// Expands `%ENV%` placeholders and `*` / `?` wildcard segments to existing filesystem paths.
+/// Refuses relative paths and `..` traversal segments, and never descends through intermediate
+/// reparse points (junctions or symlinks) during wildcard expansion.
 pub fn expand_env_and_globs(pattern: &str, ctx: &UserContext) -> Vec<PathBuf> {
     let Some(expanded) = expand_env(pattern, ctx) else {
         return Vec::new();
     };
     let normalized = expanded.replace('/', "\\");
-    if normalized.is_empty() {
+    if normalized.is_empty() || has_parent_traversal(&normalized) {
+        return Vec::new();
+    }
+    if !Path::new(&normalized).is_absolute() {
         return Vec::new();
     }
 
@@ -238,14 +263,21 @@ pub fn expand_env_and_globs(pattern: &str, ctx: &UserContext) -> Vec<PathBuf> {
     }
 
     let mut current = vec![PathBuf::from(root)];
-    for seg in segments {
+    let mut saw_glob = false;
+    for (idx, seg) in segments.iter().enumerate() {
+        let is_final = idx + 1 == segments.len();
         let has_glob = seg.contains('*') || seg.contains('?');
+        saw_glob |= has_glob;
         let mut next = Vec::new();
 
         for base in current {
             if has_glob {
                 if let Ok(entries) = read_dir_win32(&base) {
                     for entry in entries {
+                        if !is_final && entry.is_reparse {
+                            // Never cross a junction/symlink into another directory tree.
+                            continue;
+                        }
                         if wildcard_match_ci(seg, &entry.name) {
                             next.push(entry.path);
                         }
@@ -253,7 +285,10 @@ pub fn expand_env_and_globs(pattern: &str, ctx: &UserContext) -> Vec<PathBuf> {
                 }
             } else {
                 let candidate = base.join(seg);
-                if get_attributes(&candidate).is_some() {
+                if let Some(attrs) = get_attributes(&candidate) {
+                    if saw_glob && !is_final && is_reparse_point(attrs) {
+                        continue;
+                    }
                     next.push(candidate);
                 }
             }
