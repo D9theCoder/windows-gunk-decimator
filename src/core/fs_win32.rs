@@ -1,26 +1,28 @@
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::OnceLock;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use rayon::prelude::*;
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_DIR_NOT_EMPTY, ERROR_FILE_NOT_FOUND,
     ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_LOCK_VIOLATION, ERROR_NOT_SUPPORTED,
-    ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION, ERROR_USER_MAPPED_FILE, HANDLE,
+    ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION, ERROR_USER_MAPPED_FILE, FILETIME, HANDLE,
     INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, DeleteFileW, FileDispositionInfoEx, FindClose, FindExInfoBasic,
     FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, GetFileAttributesW,
-    GetFinalPathNameByHandleW, RemoveDirectoryW, SetFileAttributesW, SetFileInformationByHandle,
-    DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
-    FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, FIND_FIRST_EX_LARGE_FETCH, INVALID_FILE_ATTRIBUTES,
-    OPEN_EXISTING, VOLUME_NAME_DOS, WIN32_FIND_DATAW,
+    GetFileInformationByHandle, GetFinalPathNameByHandleW, RemoveDirectoryW, SetFileAttributesW,
+    SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_COMPRESSED,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_ATTRIBUTE_SPARSE_FILE, FILE_DISPOSITION_FLAG_DELETE,
+    FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+    FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FIND_FIRST_EX_LARGE_FETCH, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING,
+    VOLUME_NAME_DOS, WIN32_FIND_DATAW,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 
@@ -63,6 +65,7 @@ pub struct DirEntryInfo {
     pub is_reparse: bool,
     pub size: u64,
     pub mtime: u64,
+    pub ctime: u64,
     pub attrs: u32,
 }
 
@@ -93,6 +96,8 @@ pub struct DeleteStats {
     pub skipped_locked: u64,
     pub skipped_blocked: u64,
     pub errors: Vec<String>,
+    /// Something below was kept, so the parent folders cannot be empty.
+    pub preserved: bool,
 }
 
 impl DeleteStats {
@@ -102,6 +107,7 @@ impl DeleteStats {
         self.dirs_deleted = self.dirs_deleted.saturating_add(other.dirs_deleted);
         self.skipped_locked = self.skipped_locked.saturating_add(other.skipped_locked);
         self.skipped_blocked = self.skipped_blocked.saturating_add(other.skipped_blocked);
+        self.preserved |= other.preserved;
         for err in other.errors {
             if self.errors.len() < MAX_ERROR_SAMPLES {
                 self.errors.push(err);
@@ -209,7 +215,7 @@ pub fn get_attributes(path: &Path) -> Option<u32> {
     }
 }
 
-pub fn file_size_exact(path: &Path) -> Option<u64> {
+fn find_data(path: &Path) -> Option<WIN32_FIND_DATAW> {
     let wide = to_extended_wide(path);
     let mut data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
     let handle = unsafe {
@@ -226,30 +232,56 @@ pub fn file_size_exact(path: &Path) -> Option<u64> {
         return None;
     }
     let _guard = FindHandle(handle);
-    Some(((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64))
+    Some(data)
+}
+
+fn filetime_u64(time: FILETIME) -> u64 {
+    ((time.dwHighDateTime as u64) << 32) | (time.dwLowDateTime as u64)
+}
+
+pub fn file_size_exact(path: &Path) -> Option<u64> {
+    find_data(path).map(|d| ((d.nFileSizeHigh as u64) << 32) | (d.nFileSizeLow as u64))
 }
 
 pub fn file_mtime_exact(path: &Path) -> Option<u64> {
-    let wide = to_extended_wide(path);
-    let mut data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
-    let handle = unsafe {
-        FindFirstFileExW(
-            wide.as_ptr(),
-            FindExInfoBasic,
-            &mut data as *mut _ as *mut c_void,
-            FindExSearchNameMatch,
-            std::ptr::null(),
-            FIND_FIRST_EX_LARGE_FETCH,
-        )
-    };
-    if handle == INVALID_HANDLE_VALUE {
-        return None;
+    find_data(path).map(|d| filetime_u64(d.ftLastWriteTime))
+}
+
+/// Optional bounds of a measurement or a deletion.
+#[derive(Clone, Copy, Default)]
+pub struct WalkLimits<'a> {
+    pub deadline: Option<Instant>,
+    pub cancel: Option<&'a AtomicBool>,
+    /// `FILETIME`: entries created or modified after this moment are kept.
+    pub newer_than: Option<u64>,
+}
+
+impl WalkLimits<'_> {
+    /// Cutoff for entries that must be at least `hours` old. `None` if there is no minimum age.
+    pub fn min_age_cutoff(hours: u32) -> Option<u64> {
+        const UNIX_EPOCH_AS_FILETIME: u64 = 116_444_736_000_000_000;
+        const TICKS_PER_HOUR: u64 = 3600 * 10_000_000;
+        if hours == 0 {
+            return None;
+        }
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+        let ticks = (now.as_nanos() / 100) as u64 + UNIX_EPOCH_AS_FILETIME;
+        Some(ticks.saturating_sub(hours as u64 * TICKS_PER_HOUR))
     }
-    let _guard = FindHandle(handle);
-    Some(
-        ((data.ftLastWriteTime.dwHighDateTime as u64) << 32)
-            | (data.ftLastWriteTime.dwLowDateTime as u64),
-    )
+
+    fn canceled(&self) -> bool {
+        self.cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+    }
+
+    fn stopped(&self) -> bool {
+        self.canceled() || self.deadline.is_some_and(|dl| Instant::now() >= dl)
+    }
+
+    /// Unpacked files keep the old modification time of the archive, so the creation time counts too.
+    fn keeps(&self, ctime: u64, mtime: u64) -> bool {
+        self.newer_than
+            .is_some_and(|cutoff| ctime.max(mtime) > cutoff)
+    }
 }
 
 pub fn is_reparse_point(attrs: u32) -> bool {
@@ -399,6 +431,10 @@ pub fn read_dir_nt(dir: &Path) -> Result<Vec<DirEntryInfo>, u32> {
                     u32::from_le_bytes(raw[offset..offset + 4].try_into().unwrap());
                 let last_write_time =
                     i64::from_le_bytes(raw[offset + 24..offset + 32].try_into().unwrap());
+                let creation_time =
+                    i64::from_le_bytes(raw[offset + 8..offset + 16].try_into().unwrap());
+                let allocation_size =
+                    i64::from_le_bytes(raw[offset + 48..offset + 56].try_into().unwrap());
                 let end_of_file =
                     i64::from_le_bytes(raw[offset + 40..offset + 48].try_into().unwrap());
                 let attrs = u32::from_le_bytes(raw[offset + 56..offset + 60].try_into().unwrap());
@@ -427,7 +463,15 @@ pub fn read_dir_nt(dir: &Path) -> Result<Vec<DirEntryInfo>, u32> {
                         .collect();
                     let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
                     let is_reparse = is_reparse_point(attrs);
-                    let size = if is_dir { 0 } else { end_of_file.max(0) as u64 };
+                    let size = if is_dir {
+                        0
+                    } else if attrs & (FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_SPARSE_FILE) != 0
+                    {
+                        // These files occupy less space than their length.
+                        end_of_file.min(allocation_size).max(0) as u64
+                    } else {
+                        end_of_file.max(0) as u64
+                    };
                     let mtime = last_write_time as u64;
                     entries.push(DirEntryInfo {
                         path: dir.join(&name),
@@ -436,6 +480,7 @@ pub fn read_dir_nt(dir: &Path) -> Result<Vec<DirEntryInfo>, u32> {
                         is_reparse,
                         size,
                         mtime,
+                        ctime: creation_time as u64,
                         attrs,
                     });
                 }
@@ -497,15 +542,14 @@ pub fn read_dir_find_first(dir: &Path) -> Result<Vec<DirEntryInfo>, u32> {
             } else {
                 ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64)
             };
-            let mtime = ((data.ftLastWriteTime.dwHighDateTime as u64) << 32)
-                | (data.ftLastWriteTime.dwLowDateTime as u64);
             entries.push(DirEntryInfo {
                 path: dir.join(&name),
                 name,
                 is_dir,
                 is_reparse,
                 size,
-                mtime,
+                mtime: filetime_u64(data.ftLastWriteTime),
+                ctime: filetime_u64(data.ftCreationTime),
                 attrs,
             });
         }
@@ -580,6 +624,56 @@ pub fn resolve_reparse_target(path: &Path) -> Option<PathBuf> {
     Some(strip_extended_prefix(Path::new(&target)))
 }
 
+/// The path that Windows really opens: without 8.3 short names, `subst` drives, or junctions in the
+/// parent folders. A link itself is not followed, because deletion unlinks only the link.
+pub fn canonical_path(path: &Path) -> PathBuf {
+    let is_link = get_attributes(path).is_some_and(is_reparse_point);
+    let through_parent = || {
+        let parent = resolve_reparse_target(path.parent()?)?;
+        Some(parent.join(path.file_name()?))
+    };
+    let resolved = if is_link {
+        through_parent()
+    } else {
+        resolve_reparse_target(path).or_else(through_parent)
+    };
+    resolved.unwrap_or_else(|| path.to_path_buf())
+}
+
+/// Hard Blocklist check of a target under its given name and under its real location.
+pub fn blocked_reason(
+    blocklist: &HardBlocklist,
+    path: &Path,
+    recursive: bool,
+) -> Option<&'static str> {
+    let check = |p: &Path| {
+        if recursive {
+            blocklist.is_blocked_for_recursive_delete(p)
+        } else {
+            blocklist.is_blocked(p)
+        }
+    };
+    check(path).or_else(|| check(&canonical_path(path)))
+}
+
+/// Moves a walk to the real location of its root, so that every child is checked under its real
+/// name. Excludes are added under their real names too; otherwise they would no longer match.
+fn canonical_walk(path: &Path, excludes: &[String]) -> (PathBuf, Vec<String>) {
+    let mut all = excludes.to_vec();
+    for exclude in excludes {
+        let real = normalize_for_match(&canonical_path(Path::new(exclude)));
+        if real != *exclude {
+            all.push(real);
+        }
+    }
+    let real = canonical_path(path);
+    if normalize_for_match(&real) == normalize_for_match(path) {
+        (path.to_path_buf(), all)
+    } else {
+        (real, all)
+    }
+}
+
 /// Parallel Win32 directory/file sizer. Never descends into reparse points (junctions/symlinks).
 pub fn measure_path(
     path: &Path,
@@ -587,27 +681,40 @@ pub fn measure_path(
     blocklist: &HardBlocklist,
     deadline: Option<Instant>,
 ) -> ScanStats {
-    if let Some(dl) = deadline {
-        if Instant::now() >= dl {
-            return ScanStats {
-                timed_out: true,
-                ..Default::default()
-            };
-        }
-    }
+    let limits = WalkLimits {
+        deadline,
+        ..Default::default()
+    };
+    measure_path_with(path, excludes, blocklist, &limits)
+}
 
+pub fn measure_path_with(
+    path: &Path,
+    excludes: &[String],
+    blocklist: &HardBlocklist,
+    limits: &WalkLimits,
+) -> ScanStats {
+    if limits.stopped() {
+        return ScanStats {
+            timed_out: true,
+            ..Default::default()
+        };
+    }
     if is_excluded(path, excludes) {
         return ScanStats::default();
     }
-
-    if blocklist.is_blocked(path).is_some() {
+    let (path, excludes) = canonical_walk(path, excludes);
+    if is_excluded(&path, &excludes) {
+        return ScanStats::default();
+    }
+    if blocklist.is_blocked(&path).is_some() {
         return ScanStats {
             skipped_blocked: 1,
             ..Default::default()
         };
     }
 
-    let Some(attrs) = get_attributes(path) else {
+    let Some(attrs) = get_attributes(&path) else {
         return ScanStats::default();
     };
 
@@ -617,32 +724,37 @@ pub fn measure_path(
     }
 
     if (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0 {
-        let size = file_size_exact(path).unwrap_or(0);
-        return ScanStats {
-            bytes: size,
-            files: 1,
-            dirs: 0,
-            skipped_blocked: 0,
-            timed_out: false,
+        return match find_data(&path) {
+            Some(d)
+                if !limits.keeps(
+                    filetime_u64(d.ftCreationTime),
+                    filetime_u64(d.ftLastWriteTime),
+                ) =>
+            {
+                ScanStats {
+                    bytes: ((d.nFileSizeHigh as u64) << 32) | (d.nFileSizeLow as u64),
+                    files: 1,
+                    ..Default::default()
+                }
+            }
+            _ => ScanStats::default(),
         };
     }
 
-    measure_dir_inner(path, excludes, blocklist, deadline)
+    measure_dir_inner(&path, &excludes, blocklist, limits)
 }
 
 fn measure_dir_inner(
     dir: &Path,
     excludes: &[String],
     blocklist: &HardBlocklist,
-    deadline: Option<Instant>,
+    limits: &WalkLimits,
 ) -> ScanStats {
-    if let Some(dl) = deadline {
-        if Instant::now() >= dl {
-            return ScanStats {
-                timed_out: true,
-                ..Default::default()
-            };
-        }
+    if limits.stopped() {
+        return ScanStats {
+            timed_out: true,
+            ..Default::default()
+        };
     }
 
     let entries = match read_dir_win32(dir) {
@@ -670,7 +782,7 @@ fn measure_dir_inner(
         }
         if entry.is_dir {
             subdirs.push(entry.path);
-        } else {
+        } else if !limits.keeps(entry.ctime, entry.mtime) {
             stats.bytes = stats.bytes.saturating_add(entry.size);
             stats.files += 1;
         }
@@ -680,13 +792,13 @@ fn measure_dir_inner(
         let child_stats = if subdirs.len() >= 2 {
             subdirs
                 .par_iter()
-                .map(|sub| measure_dir_inner(sub, excludes, blocklist, deadline))
+                .map(|sub| measure_dir_inner(sub, excludes, blocklist, limits))
                 .reduce(ScanStats::default, |mut acc, s| {
                     acc.merge(s);
                     acc
                 })
         } else {
-            measure_dir_inner(&subdirs[0], excludes, blocklist, deadline)
+            measure_dir_inner(&subdirs[0], excludes, blocklist, limits)
         };
         stats.merge(child_stats);
     }
@@ -760,11 +872,17 @@ fn fallback_delete_win32(wide: &[u16], is_dir: bool) -> Result<(), u32> {
 /// Deletes a single file or empty directory via `FileDispositionInfoEx` (POSIX unlink + ignore readonly),
 /// falling back gracefully to clearing read-only + `DeleteFileW`/`RemoveDirectoryW`.
 pub fn delete_single_entry_win32(path: &Path, is_dir: bool) -> Result<(), u32> {
+    delete_entry(path, is_dir).map(|_| ())
+}
+
+/// Returns whether the deletion frees the file data. It does not if the entry was already gone or
+/// if another hard link still uses the data.
+fn delete_entry(path: &Path, is_dir: bool) -> Result<bool, u32> {
     let wide = to_extended_wide(path);
     let handle = unsafe {
         CreateFileW(
             wide.as_ptr(),
-            DELETE,
+            DELETE | FILE_READ_ATTRIBUTES,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             std::ptr::null(),
             OPEN_EXISTING,
@@ -776,13 +894,18 @@ pub fn delete_single_entry_win32(path: &Path, is_dir: bool) -> Result<(), u32> {
     if handle == INVALID_HANDLE_VALUE {
         let err = unsafe { GetLastError() };
         if err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND {
-            return Ok(());
+            return Ok(false);
         }
         if err == ERROR_ACCESS_DENIED {
-            return fallback_delete_win32(&wide, is_dir);
+            return fallback_delete_win32(&wide, is_dir).map(|()| true);
         }
         return Err(err);
     }
+
+    let mut file_info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    let other_links = !is_dir
+        && unsafe { GetFileInformationByHandle(handle, &mut file_info) } != 0
+        && file_info.nNumberOfLinks > 1;
 
     let info = FILE_DISPOSITION_INFO_EX {
         Flags: FILE_DISPOSITION_FLAG_DELETE
@@ -808,7 +931,7 @@ pub fn delete_single_entry_win32(path: &Path, is_dir: bool) -> Result<(), u32> {
     }
 
     if set_ok != 0 {
-        return Ok(());
+        return Ok(!other_links);
     }
 
     const ERROR_INVALID_LEVEL: u32 = 124;
@@ -820,7 +943,7 @@ pub fn delete_single_entry_win32(path: &Path, is_dir: bool) -> Result<(), u32> {
             | ERROR_INVALID_LEVEL
             | ERROR_ACCESS_DENIED
     ) {
-        return fallback_delete_win32(&wide, is_dir);
+        return fallback_delete_win32(&wide, is_dir).map(|()| true);
     }
 
     Err(set_err)
@@ -855,13 +978,40 @@ pub fn delete_path(
     blocklist: &HardBlocklist,
     dry_run: bool,
 ) -> DeleteStats {
+    let limits = WalkLimits::default();
+    delete_path_with(path, delete_root_dir, excludes, blocklist, dry_run, &limits)
+}
+
+pub fn delete_path_with(
+    path: &Path,
+    delete_root_dir: bool,
+    excludes: &[String],
+    blocklist: &HardBlocklist,
+    dry_run: bool,
+    limits: &WalkLimits,
+) -> DeleteStats {
     let mut stats = DeleteStats::default();
     let lock_lookups_used = AtomicUsize::new(0);
 
-    if is_excluded(path, excludes) {
+    if limits.canceled() || is_excluded(path, excludes) {
+        return stats;
+    }
+    if blocklist.is_measure_only() {
+        stats.skipped_blocked += 1;
+        stats.push_error("BLOCKED: a measure-only blocklist cannot authorize a deletion".into());
+        return stats;
+    }
+    if let Some(reason) = blocklist.is_blocked(path) {
+        stats.skipped_blocked += 1;
+        stats.push_error(format!("BLOCKED: {} ({reason})", path.display()));
         return stats;
     }
 
+    let (path, excludes) = canonical_walk(path, excludes);
+    let (path, excludes) = (path.as_path(), excludes.as_slice());
+    if is_excluded(path, excludes) {
+        return stats;
+    }
     if let Some(reason) = blocklist.is_blocked(path) {
         stats.skipped_blocked += 1;
         stats.push_error(format!("BLOCKED: {} ({reason})", path.display()));
@@ -911,16 +1061,25 @@ pub fn delete_path(
     }
 
     if !is_dir {
-        let size = file_size_exact(path).unwrap_or(0);
+        let Some(data) = find_data(path) else {
+            return stats;
+        };
+        if limits.keeps(
+            filetime_u64(data.ftCreationTime),
+            filetime_u64(data.ftLastWriteTime),
+        ) {
+            return stats;
+        }
+        let size = ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64);
         if dry_run {
             stats.files_deleted += 1;
             stats.bytes_freed = stats.bytes_freed.saturating_add(size);
             return stats;
         }
-        match delete_single_entry_win32(path, false) {
-            Ok(()) => {
+        match delete_entry(path, false) {
+            Ok(frees_data) => {
                 stats.files_deleted += 1;
-                stats.bytes_freed = stats.bytes_freed.saturating_add(size);
+                stats.bytes_freed = if frees_data { size } else { 0 };
             }
             Err(err) => {
                 if is_lock_or_perm_error(err) {
@@ -947,9 +1106,11 @@ pub fn delete_path(
         blocklist,
         dry_run,
         &lock_lookups_used,
+        limits,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn delete_dir_inner(
     dir: &Path,
     delete_self: bool,
@@ -957,8 +1118,13 @@ fn delete_dir_inner(
     blocklist: &HardBlocklist,
     dry_run: bool,
     lock_lookups_used: &AtomicUsize,
+    limits: &WalkLimits,
 ) -> DeleteStats {
     let mut stats = DeleteStats::default();
+    if limits.canceled() {
+        stats.preserved = true;
+        return stats;
+    }
 
     let entries = match read_dir_win32(dir) {
         Ok(e) => e,
@@ -966,6 +1132,7 @@ fn delete_dir_inner(
             if is_lock_or_perm_error(err) {
                 stats.skipped_locked += 1;
             }
+            stats.preserved = true;
             stats.push_error(format!("Cannot read dir {} (err={err})", dir.display()));
             return stats;
         }
@@ -974,16 +1141,21 @@ fn delete_dir_inner(
     let mut files = Vec::new();
     let mut reparse_entries = Vec::new();
     let mut subdirs = Vec::new();
-    let mut had_excluded = false;
 
     for entry in entries {
         if is_excluded(&entry.path, excludes) {
-            had_excluded = true;
+            stats.preserved = true;
             continue;
         }
         if let Some(reason) = blocklist.is_blocked(&entry.path) {
             stats.skipped_blocked += 1;
+            stats.preserved = true;
             stats.push_error(format!("BLOCKED: {} ({reason})", entry.path.display()));
+            continue;
+        }
+        let keep = limits.keeps(entry.ctime, entry.mtime);
+        stats.preserved |= keep;
+        if keep && (entry.is_reparse || !entry.is_dir) {
             continue;
         }
         if entry.is_reparse {
@@ -991,6 +1163,7 @@ fn delete_dir_inner(
         } else if entry.is_dir {
             if let Some(reason) = blocklist.is_blocked_for_recursive_delete(&entry.path) {
                 stats.skipped_blocked += 1;
+                stats.preserved = true;
                 stats.push_error(format!("BLOCKED: {} ({reason})", entry.path.display()));
                 continue;
             }
@@ -1006,17 +1179,22 @@ fn delete_dir_inner(
             .par_iter()
             .map(|entry| {
                 let mut s = DeleteStats::default();
+                if limits.canceled() {
+                    s.preserved = true;
+                    return s;
+                }
                 if dry_run {
                     s.files_deleted = 1;
                     s.bytes_freed = entry.size;
                     return s;
                 }
-                match delete_single_entry_win32(&entry.path, false) {
-                    Ok(()) => {
+                match delete_entry(&entry.path, false) {
+                    Ok(frees_data) => {
                         s.files_deleted = 1;
-                        s.bytes_freed = entry.size;
+                        s.bytes_freed = if frees_data { entry.size } else { 0 };
                     }
                     Err(err) => {
+                        s.preserved = true;
                         if is_lock_or_perm_error(err) {
                             s.skipped_locked = 1;
                         }
@@ -1051,6 +1229,7 @@ fn delete_dir_inner(
                 }
             }
             Err(err) => {
+                stats.preserved = true;
                 if is_lock_or_perm_error(err) {
                     stats.skipped_locked += 1;
                 }
@@ -1066,11 +1245,13 @@ fn delete_dir_inner(
             .map(|entry| {
                 delete_dir_inner(
                     &entry.path,
-                    true,
+                    // Old files inside a recent folder are deleted, but the folder itself stays.
+                    !limits.keeps(entry.ctime, entry.mtime),
                     excludes,
                     blocklist,
                     dry_run,
                     lock_lookups_used,
+                    limits,
                 )
             })
             .reduce(DeleteStats::default, |mut acc, s| {
@@ -1080,15 +1261,15 @@ fn delete_dir_inner(
         stats.merge(sub_stats);
     }
 
-    // Delete this directory after children are handled, unless protected or excluded children
-    // were intentionally preserved inside it.
-    if delete_self && stats.skipped_blocked == 0 && !had_excluded {
+    // A folder that still holds a kept or locked child is not a separate problem to report.
+    if delete_self && !stats.preserved {
         if dry_run {
             stats.dirs_deleted += 1;
         } else {
             match delete_single_entry_win32(dir, true) {
                 Ok(()) => stats.dirs_deleted += 1,
                 Err(err) => {
+                    stats.preserved = true;
                     if is_lock_or_perm_error(err) {
                         stats.skipped_locked += 1;
                     }

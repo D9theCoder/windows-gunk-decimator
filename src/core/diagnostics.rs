@@ -68,6 +68,7 @@ pub fn inspect_directory_tree(
             file_size_exact(root).unwrap_or(0)
         },
         mtime: 0,
+        ctime: 0,
         attrs,
     };
     Some(build_tree_node(

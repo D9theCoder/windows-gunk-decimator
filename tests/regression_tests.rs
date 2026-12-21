@@ -1,9 +1,67 @@
 //! Regression tests for data-loss and safety bugs. Every test works in its own temporary folder.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use windows_gunk_decimator::core::blocklist::HardBlocklist;
 use windows_gunk_decimator::core::context::UserContext;
+use windows_gunk_decimator::core::fs_win32::{delete_path, delete_path_with, WalkLimits};
+
+struct Fixture(PathBuf);
+
+impl Fixture {
+    fn new(label: &str) -> Self {
+        let root = std::env::temp_dir().join(format!("wgd-reg-{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        Self(root)
+    }
+
+    fn file(&self, rel: &str) -> PathBuf {
+        let path = self.0.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"0123456789").unwrap();
+        path
+    }
+
+    fn ctx(&self) -> UserContext {
+        UserContext::synthetic_for_test(&self.0)
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn blocklist_sees_through_links_short_names_and_admin_shares() {
+    let fx = Fixture::new("alias");
+    let ctx = fx.ctx();
+    let report = fx.file("profile/Documents/report.docx");
+    fx.file("profile/AppData/Local/x");
+    let blocklist = HardBlocklist::from_context(&ctx);
+
+    let link = ctx.local_app_data.join("link");
+    let made = Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .args([&link, &ctx.user_profile])
+        .output()
+        .unwrap();
+    assert!(made.status.success());
+    delete_path(&link.join("Documents"), false, &[], &blocklist, false);
+    let _ = std::fs::remove_dir(&link);
+    assert!(report.exists(), "deleted through a junction");
+
+    // Without 8.3 names on this volume, the path does not exist and nothing is tested.
+    let short = ctx.user_profile.join("DOCUME~1");
+    delete_path(&short, false, &[], &blocklist, false);
+    assert!(report.exists(), "deleted through a short name");
+
+    let share = Path::new(r"\\localhost\C$\Windows\System32");
+    assert!(blocklist.is_blocked(share).is_some());
+}
 
 #[test]
 fn blocklist_covers_more_user_and_system_data() {
@@ -36,4 +94,27 @@ fn blocklist_covers_more_user_and_system_data() {
         let blocked = blocklist.is_blocked_for_recursive_delete(Path::new(path));
         assert_eq!(blocked, None, "{path}");
     }
+    let file = Path::new(r"C:\Synthetic\x");
+    let refused = delete_path(file, true, &[], &HardBlocklist::measure_only(), false);
+    assert_eq!(refused.skipped_blocked, 1);
+}
+
+#[test]
+fn minimum_age_keeps_new_files_and_hard_links_free_space_once() {
+    let fx = Fixture::new("age");
+    let file = fx.file("cache/a");
+    let blocklist = HardBlocklist::from_context(&UserContext::synthetic_for_test(&fx.0.join("c")));
+    let limits = WalkLimits {
+        newer_than: WalkLimits::min_age_cutoff(24),
+        ..Default::default()
+    };
+    let dir = fx.0.join("cache");
+    delete_path_with(&dir, false, &[], &blocklist, false, &limits);
+    assert!(file.exists());
+
+    std::fs::hard_link(&file, fx.0.join("outside")).unwrap();
+    let stats = delete_path(&dir, false, &[], &blocklist, false);
+    assert_eq!((stats.files_deleted, stats.bytes_freed), (1, 0));
+    let stats = delete_path(&fx.0.join("outside"), false, &[], &blocklist, false);
+    assert_eq!((stats.files_deleted, stats.bytes_freed), (1, 10));
 }
