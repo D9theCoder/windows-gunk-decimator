@@ -5,6 +5,7 @@ use std::process::Command;
 
 use windows_gunk_decimator::core::blocklist::HardBlocklist;
 use windows_gunk_decimator::core::context::UserContext;
+use windows_gunk_decimator::core::diagnostics::audit_rules_toml;
 use windows_gunk_decimator::core::fs_win32::{delete_path, delete_path_with, WalkLimits};
 
 struct Fixture(PathBuf);
@@ -33,6 +34,10 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+fn tool_rule(extra: &str) -> String {
+    format!("[[rules]]\nid='x'\nname='x'\ntier=1\ntargets=['%LOCALAPPDATA%\\Tool']\n{extra}\n")
 }
 
 #[test]
@@ -97,6 +102,17 @@ fn blocklist_covers_more_user_and_system_data() {
     let file = Path::new(r"C:\Synthetic\x");
     let refused = delete_path(file, true, &[], &HardBlocklist::measure_only(), false);
     assert_eq!(refused.skipped_blocked, 1);
+}
+
+#[test]
+fn rule_typos_and_useless_excludes_are_refused() {
+    let ctx = UserContext::synthetic_for_test(Path::new(r"C:\Synthetic"));
+    assert!(audit_rules_toml(&tool_rule("excludes=['C:\\x']"), &ctx).is_err());
+    for exclude in ["%NOPE%\\keep", "keep"] {
+        let pack = tool_rule(&format!("exclude=['{exclude}']"));
+        let audit = audit_rules_toml(&pack, &ctx).unwrap();
+        assert_eq!(audit.blocked_targets.len(), 1, "{exclude}");
+    }
 }
 
 #[test]

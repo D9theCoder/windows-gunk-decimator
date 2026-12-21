@@ -24,7 +24,7 @@ use crate::core::fs_win32::{
     file_size_exact, get_attributes, is_reparse_point, measure_path, read_dir_win32,
     strip_extended_prefix, to_extended_wide, DirEntryInfo,
 };
-use crate::core::rules::{expand_env, parse_rules_toml, ResolverKind};
+use crate::core::rules::{expand_env, expand_exclude, parse_rules_toml, ResolverKind};
 use crate::core::system::is_allowed_service_hook;
 
 const REPARSE_NOT_TRAVERSED: &str = "Junction/symlink (not traversed)";
@@ -496,6 +496,17 @@ pub fn audit_rules_toml(toml_str: &str, ctx: &UserContext) -> Result<RuleAuditRe
                     target: format!("service_hook:{svc}"),
                     expanded: svc.clone(),
                     reason: "Service is not in the allowed service_hook allowlist (wuauserv, bits, dosvc)".to_string(),
+                });
+            }
+        }
+
+        for exclude in &rule.exclude {
+            if let Err(reason) = expand_exclude(exclude, ctx) {
+                report.blocked_targets.push(RuleAuditFinding {
+                    rule_id: id.clone(),
+                    target: format!("exclude:{exclude}"),
+                    expanded: exclude.clone(),
+                    reason: format!("The rule would run without this protection: {reason}"),
                 });
             }
         }

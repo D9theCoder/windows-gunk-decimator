@@ -26,7 +26,10 @@ pub enum ResolverKind {
     WslReport,
 }
 
+/// Unknown fields are an error: a typo such as `excludes` would otherwise silently remove a
+/// protection.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Rule {
     pub id: String,
     pub name: String,
@@ -57,6 +60,7 @@ fn default_tier() -> u8 {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RuleFile {
     #[serde(default)]
     rules: Vec<Rule>,
@@ -231,6 +235,18 @@ pub fn wildcard_match_ci(pattern: &str, text: &str) -> bool {
     }
 
     pi == p.len()
+}
+
+/// Expands one `exclude` pattern to an absolute path that can still contain wildcards.
+/// An exclude that protects nothing must be reported, not ignored.
+pub fn expand_exclude(pattern: &str, ctx: &UserContext) -> Result<String, String> {
+    let expanded = expand_env(pattern, ctx)
+        .ok_or_else(|| format!("exclude '{pattern}' has an unknown environment variable"))?
+        .replace('/', "\\");
+    if has_parent_traversal(&expanded) || !Path::new(&expanded).is_absolute() {
+        return Err(format!("exclude '{pattern}' is not an absolute path"));
+    }
+    Ok(expanded)
 }
 
 /// Expands `%ENV%` placeholders and `*` / `?` wildcard segments to existing filesystem paths.
