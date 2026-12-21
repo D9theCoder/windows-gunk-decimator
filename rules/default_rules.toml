@@ -728,7 +728,7 @@ requires_admin = false
 process_check = []
 service_hook = []
 resolver = "glob_path"
-notes = "Safe WebView2 / EBWebView caches for Outlook, Office, Acrobat, PC Manager, Zoom, and MSIX apps."
+notes = "Only the cache folders inside WebView2 / EBWebView; logins and app state are kept. Covers Outlook, Office, Acrobat, PC Manager, Zoom, and MSIX apps."
 
 # --- Gaming, Media & Chat ---
 

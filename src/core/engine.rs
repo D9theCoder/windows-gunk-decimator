@@ -17,8 +17,8 @@ use crate::core::fs_win32::{
     WalkLimits, MAX_ERROR_SAMPLES,
 };
 use crate::core::resolvers::{
-    discover_signatures, inspect_wsl_vhdx, resolve_keep_newest, resolve_keep_newest_entries,
-    WslDiskReport,
+    chromium_cache_dirs, discover_signatures, inspect_wsl_vhdx, is_chromium_profile_root,
+    resolve_keep_newest, resolve_keep_newest_entries, WslDiskReport,
 };
 use crate::core::rules::{expand_env_and_globs, expand_exclude, ResolverKind, Rule};
 use crate::core::system::{list_running_processes, ServiceController, ServiceGuard, UserState};
@@ -244,7 +244,19 @@ impl ScanEnv<'_> {
                     continue;
                 }
                 outcome.covered.push(norm);
-                resolved.push(path);
+                if rule.resolver == ResolverKind::GlobPath && is_chromium_profile_root(&path) {
+                    for cache in chromium_cache_dirs(&path) {
+                        let norm = normalize_for_match(&cache);
+                        if !is_ignored(&norm, self.ignore_list)
+                            && !self.is_blocked(&cache)
+                            && seen.insert(norm)
+                        {
+                            resolved.push(cache);
+                        }
+                    }
+                } else {
+                    resolved.push(path);
+                }
             }
         }
         outcome

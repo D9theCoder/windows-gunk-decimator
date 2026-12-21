@@ -8,8 +8,9 @@ use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
 use crate::core::blocklist::{normalize_for_match, HardBlocklist};
 use crate::core::fs_win32::{
-    canonicalize_drive_root, file_mtime_exact, file_size_exact, get_attributes, is_reparse_point,
-    measure_path, read_dir_win32, resolve_reparse_target, strip_extended_prefix, DirEntryInfo,
+    blocked_reason, canonicalize_drive_root, file_mtime_exact, file_size_exact, get_attributes,
+    is_reparse_point, measure_path, read_dir_win32, resolve_reparse_target, strip_extended_prefix,
+    DirEntryInfo,
 };
 
 pub const DEFAULT_RADAR_THRESHOLD_BYTES: u64 = 500 * 1024 * 1024; // 500 MB
@@ -375,6 +376,58 @@ fn is_signature_match(dir_name_lower: &str, parent_name_lower: &str, depth: usiz
     false
 }
 
+/// True for a Chromium user-data folder. It holds logins and app state next to its caches, so only
+/// the cache folders inside it may be cleaned.
+pub fn is_chromium_profile_root(dir: &Path) -> bool {
+    let name = dir
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(
+        name.as_str(),
+        "ebwebview" | "webview2" | "avwebview2" | "webviewcachex64"
+    ) || get_attributes(&dir.join("Local State")).is_some()
+}
+
+/// Lists the rebuildable cache folders of a Chromium user-data folder.
+pub fn chromium_cache_dirs(root: &Path) -> Vec<PathBuf> {
+    // `<root>\EBWebView\<profile>\Service Worker\CacheStorage` is the deepest known layout.
+    const MAX_DEPTH: usize = 4;
+    fn walk(dir: &Path, dir_name: &str, depth: usize, found: &mut Vec<PathBuf>) {
+        for entry in read_dir_win32(dir).unwrap_or_default() {
+            if !entry.is_dir || entry.is_reparse {
+                continue;
+            }
+            let name = entry.name.to_ascii_lowercase();
+            let is_cache = match name.as_str() {
+                "cache"
+                | "code cache"
+                | "gpucache"
+                | "dawncache"
+                | "dawngraphitecache"
+                | "dawnwebgpucache"
+                | "graphitedawncache"
+                | "grshadercache"
+                | "shadercache"
+                | "media cache"
+                | "component_crx_cache"
+                | "extensions_crx_cache"
+                | "crashpad" => true,
+                "cachestorage" | "scriptcache" => dir_name == "service worker",
+                _ => false,
+            };
+            if is_cache {
+                found.push(entry.path);
+            } else if depth < MAX_DEPTH {
+                walk(&entry.path, &name, depth + 1, found);
+            }
+        }
+    }
+    let mut found = Vec::new();
+    walk(root, "", 1, &mut found);
+    found
+}
+
 fn is_discovery_skip_dir(dir_name_lower: &str) -> bool {
     matches!(
         dir_name_lower,
@@ -462,13 +515,20 @@ fn discover_walk(
         }
 
         if is_signature_match(&name_lower, parent_name_lower, depth) {
-            // Final Hard Blocklist check before flagging.
-            if blocklist
-                .is_blocked_for_recursive_delete(&entry.path)
-                .is_none()
-                && seen_norms.insert(norm)
-            {
-                found.push(entry.path);
+            let matches = if is_chromium_profile_root(&entry.path) {
+                chromium_cache_dirs(&entry.path)
+            } else {
+                vec![entry.path]
+            };
+            for path in matches {
+                let norm = normalize_for_match(&path);
+                // Final Hard Blocklist check before flagging.
+                if !is_covered(&norm, covered_paths)
+                    && blocked_reason(blocklist, &path, true).is_none()
+                    && seen_norms.insert(norm)
+                {
+                    found.push(path);
+                }
             }
             // Do not recurse into matched cache container.
             continue;

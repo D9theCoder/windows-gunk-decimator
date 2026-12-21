@@ -312,7 +312,7 @@ fn test_05_signature_discovery_finds_safe_caches_and_skips_auth() {
         .unwrap()
         .to_path_buf();
     let ebwebview = fx
-        .write_bytes("Local/MyApp/EBWebView/data.bin", b"1")
+        .write_bytes("Local/MyApp/EBWebView/Default/Cache/data.bin", b"1")
         .parent()
         .unwrap()
         .to_path_buf();
@@ -351,6 +351,8 @@ fn test_05_signature_discovery_finds_safe_caches_and_skips_auth() {
     assert!(found_norms.contains(&normalize_for_match(&ebwebview)));
     assert!(found_norms.contains(&normalize_for_match(&crashpad)));
     assert!(found_norms.contains(&normalize_for_match(&cache)));
+    let profile_root = fx.path().join("Local/MyApp/EBWebView");
+    assert!(!found_norms.contains(&normalize_for_match(&profile_root)));
 
     assert!(!found_norms.contains(&normalize_for_match(&cookies)));
     assert!(!found_norms.contains(&normalize_for_match(&local_storage)));

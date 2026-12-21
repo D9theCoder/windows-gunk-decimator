@@ -95,6 +95,7 @@ A rule with the `id` of an existing rule replaces the full rule. Set `enabled = 
 ## Safety
 
 - **Hard Blocklist:** protects system folders, `C:\Windows\Installer`, `pagefile.sys`, `*.vhdx`, browser logins, cookies and bookmarks, app user data, AI tool sessions, and more. It applies during the scan and again before each deletion, and it checks the real location of a target behind short names, junctions, and network shares.
+- **Browser and WebView2 profiles:** rules clean only the cache folders inside a profile.
 - **Links:** `wgd` never follows symbolic links or junctions.
 - **Services:** for the Windows Update cache, it stops `wuauserv` and `bits` only if they run, and starts them again after success or failure.
 - **No background work:** there is no service, no scheduled task, and no automatic deletion.

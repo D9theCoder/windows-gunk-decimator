@@ -13,7 +13,7 @@ use windows_gunk_decimator::core::engine::{
     clean_selected, clean_selected_with, scan_all, scan_all_with, CleanupReport, ScanReport,
 };
 use windows_gunk_decimator::core::fs_win32::{delete_path, delete_path_with, WalkLimits};
-use windows_gunk_decimator::core::rules::{parse_rules_toml, Rule};
+use windows_gunk_decimator::core::rules::{parse_rules_toml, Rule, EMBEDDED_RULES_TOML};
 use windows_gunk_decimator::core::system::{ServiceController, ServiceGuard, UserState};
 
 struct Fixture(PathBuf);
@@ -69,6 +69,13 @@ impl ServiceController for Services {
     }
 }
 
+fn embedded(ids: &[&str]) -> Vec<Rule> {
+    let mut rules = parse_rules_toml(EMBEDDED_RULES_TOML).unwrap();
+    rules.retain(|r| ids.contains(&r.id.as_str()));
+    assert_eq!(rules.len(), ids.len());
+    rules
+}
+
 fn tool_rule(extra: &str) -> String {
     format!("[[rules]]\nid='x'\nname='x'\ntier=1\ntargets=['%LOCALAPPDATA%\\Tool']\n{extra}\n")
 }
@@ -92,6 +99,51 @@ fn clean(
         |_, _, _| {},
     );
     (scan, report)
+}
+
+#[test]
+fn webview_cleanup_keeps_the_key_logins_and_app_state() {
+    let fx = Fixture::new("webview");
+    for app in ["Microsoft/Olk/EBWebView", "SomeApp/EBWebView"] {
+        let base = format!("profile/AppData/Local/{app}");
+        let keep = [
+            "Local State",
+            "Default/Network/Cookies",
+            "Default/Login Data",
+            "Default/Login Data For Account",
+            "Default/Preferences",
+            "Default/History",
+            "Default/Extension State/x",
+            "Default/File System/x",
+            "Default/Service Worker/Database/x",
+        ]
+        .map(|f| fx.file(&format!("{base}/{f}")));
+        let remove = [
+            "Default/Cache/Cache_Data/x",
+            "Default/Code Cache/js/x",
+            "Default/Service Worker/CacheStorage/x",
+            "GrShaderCache/x",
+        ]
+        .map(|f| fx.file(&format!("{base}/{f}")));
+        let rules = embedded(&["webview-system-caches", "signature-discovery"]);
+        clean(&fx.ctx(), &rules, &HashSet::new());
+        for path in keep {
+            assert!(path.exists(), "deleted user data: {}", path.display());
+        }
+        for path in remove {
+            assert!(!path.exists(), "cache not cleaned: {}", path.display());
+        }
+    }
+}
+
+#[test]
+fn vscode_cleanup_keeps_workspace_state() {
+    let fx = Fixture::new("vscode");
+    let state = fx.file("profile/AppData/Roaming/Code/User/workspaceStorage/a/state.vscdb");
+    let cache = fx.file("profile/AppData/Roaming/Code/CachedData/x");
+    clean(&fx.ctx(), &embedded(&["vscode-caches"]), &HashSet::new());
+    assert!(state.exists());
+    assert!(!cache.exists());
 }
 
 #[test]
