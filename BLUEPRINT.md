@@ -165,7 +165,7 @@ No discovered-path cache is persisted across runs.
 
 ## 5. Hard Blocklist (Code-Enforced Safety Boundary)
 
-Enforced in `src/core/blocklist.rs` at **both** resolution time and right before every file/directory deletion call. All paths are normalized (strip `\\?\`, normalize `/` to `\`, lowercase ASCII for Windows case-insensitivity, collapse trailing separators).
+Enforced in `src/core/blocklist.rs` at **both** resolution time and right before every file/directory deletion call. All paths are normalized (strip `\\?\`, normalize `/` to `\`, lowercase ASCII for Windows case-insensitivity, collapse trailing separators). Each target is also checked under its real location (`GetFinalPathNameByHandleW`), so short names, junctions, `subst` drives, and administrative shares cannot bypass a rule.
 
 ### Three Protection Modes
 
@@ -176,9 +176,11 @@ Enforced in `src/core/blocklist.rs` at **both** resolution time and right before
    - Active target user roots: `%USERPROFILE%`, `%LOCALAPPDATA%`, `%APPDATA%`, `Desktop`, `Documents`, `Pictures`, `Videos`
 
 2. **`SubtreeAndAncestors`** (Blocks deleting the path, any descendant inside it, AND any ancestor directory whose recursive deletion would wipe it):
-   - `C:\Windows\Installer`
+   - All of `C:\Windows` except a fixed list of cleanable folders (for example `Temp`, `Logs`, `SoftwareDistribution\Download`), and `Program Files` except cache, log, and temp folders
+   - `Music`, `.ssh`, `.gnupg`, `.aws`, `.azure`, `.kube`, and `OneDrive*` in the user profile
+   - Firefox profiles except their cache folders; VS Code `workspaceStorage` and `globalStorage`
    - `C:\ProgramData\Package Cache`
-   - Browser user-data/auth segments anywhere in path: `Cookies`, `Login Data`, `Web Data`, `Bookmarks`, `IndexedDB`, `Local Storage`, `Session Storage`, `Sessions`, `Service Worker\Database`
+   - Browser user-data/auth segments anywhere in path: `Local State` (encryption key), `Cookies`, `Login Data`, `Web Data`, `Bookmarks`, `IndexedDB`, `Local Storage`, `Session Storage`, `Sessions`, `Service Worker\Database`. They do not apply inside `node_modules`, `site-packages`, and Cargo registries, where they are ordinary package names
    - MSIX user-data store: `\Packages\*\LocalCache` (e.g., `WhatsAppDesktop`, `OpenAI.Codex`) — with one verified carve-out for `MSTeams_8wekyb3d8bbwe\LocalCache` whose cache rebuilds
    - `OneDrive\ListSync`
    - AI/dev/user state: `.claude\projects`, `.codex\sessions`, `.t3\userdata\state*`, `.t3\userdata\providers\antigravity`, `.cargo\bin`, `%USERPROFILE%\node_modules`, `hermes\config.yaml` & `SOUL.md`, `.minecraft`, `Saved Games`, `D:\Photos\scrapper`, `D:\Photos\p\scrapper\.gather`, `D:\backupsql`, thesis directories (`\thesis\`, `\tesis\`)
@@ -186,7 +188,7 @@ Enforced in `src/core/blocklist.rs` at **both** resolution time and right before
 
 3. **`FilePattern`** (Blocks matching filenames or extensions anywhere):
    - `pagefile.sys`, `hiberfil.sys`, `swapfile.sys`
-   - `*.vhdx` (blocks `ext4.vhdx`, `docker_data.vhdx`, and all virtual disk images)
+   - `*.vhdx`, `*.vhd`, `*.avhd(x)`, `*.vmdk`, `*.vdi` (blocks `ext4.vhdx`, `docker_data.vhdx`, and all virtual disk images)
 
 ---
 

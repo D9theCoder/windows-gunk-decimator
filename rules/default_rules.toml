@@ -306,7 +306,6 @@ targets = [
     "%APPDATA%\\Code\\Cache",
     "%APPDATA%\\Code\\Code Cache",
     "%APPDATA%\\Code\\GPUCache",
-    "%APPDATA%\\Code\\User\\workspaceStorage",
     "%APPDATA%\\Code\\Crashpad",
 ]
 exclude = []
@@ -314,7 +313,7 @@ requires_admin = false
 process_check = ["Code.exe"]
 service_hook = []
 resolver = "glob_path"
-notes = "Extension VSIX backups, V8 bytecode, GPU, and workspace storage caches."
+notes = "Extension VSIX backups, V8 bytecode, and GPU caches. Workspace state and chat sessions are hard-blocked."
 
 [[rules]]
 id = "vscode-cpptools-ipch"

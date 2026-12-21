@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use crate::core::context::UserContext;
+use crate::core::fs_win32::{get_attributes, resolve_reparse_target};
 
 /// Normalizes a Windows path for case-insensitive blocklist comparison:
 /// - converts `/` to `\`
@@ -62,7 +63,7 @@ pub fn normalize_str(raw: &str) -> String {
         out.push('\\');
     }
 
-    out
+    map_admin_share(&out).unwrap_or(out)
 }
 
 fn strip_segment_trailing_dots_spaces(norm: &str) -> String {
@@ -198,18 +199,140 @@ fn file_name_of(norm: &str) -> &str {
     norm.rsplit('\\').next().unwrap_or(norm)
 }
 
+/// Runs for every scanned file, so it must not allocate.
 fn contains_segment_seq(norm: &str, seq: &str) -> bool {
-    let target = format!(r"\{seq}");
-    let mut search_from = 0usize;
-    while let Some(rel_pos) = norm[search_from..].find(&target) {
-        let pos = search_from + rel_pos;
-        let end = pos + target.len();
-        if end == norm.len() || norm.as_bytes()[end] == b'\\' {
-            return true;
-        }
-        search_from = pos + 1;
+    let bytes = norm.as_bytes();
+    norm.match_indices(seq).any(|(pos, _)| {
+        let end = pos + seq.len();
+        pos > 0 && bytes[pos - 1] == b'\\' && (end == bytes.len() || bytes[end] == b'\\')
+    })
+}
+
+/// Maps an administrative share (`\\host\c$\x`) to its drive path (`c:\x`), which names the same
+/// files if the host is this computer.
+fn map_admin_share(norm: &str) -> Option<String> {
+    let mut parts = norm.strip_prefix(r"\\")?.splitn(3, '\\');
+    let (_host, share) = (parts.next()?, parts.next()?);
+    let letter = share.strip_suffix('$')?;
+    (letter.len() == 1 && letter.as_bytes()[0].is_ascii_alphabetic())
+        .then(|| format!(r"{letter}:\{}", parts.next().unwrap_or("")))
+}
+
+/// Names like `cookies` or `sessions` are ordinary package folders inside a dependency tree, so
+/// browser names only count in the part of the path before one.
+fn before_package_tree(norm: &str) -> &str {
+    const PACKAGE_TREES: &[&str] = &[
+        r"\node_modules\",
+        r"\site-packages\",
+        r"\dist-packages\",
+        r"\.cargo\registry\",
+        r"\.cargo\git\",
+    ];
+    PACKAGE_TREES
+        .iter()
+        .filter_map(|tree| norm.find(tree))
+        .min()
+        .map_or(norm, |pos| &norm[..pos])
+}
+
+const BROWSER_DATA_SEGMENTS: &[(&str, &str)] = &[
+    ("cookies", "Protected browser Cookies"),
+    ("cookies-journal", "Protected browser Cookies"),
+    ("login data", "Protected browser Login Data"),
+    ("login data-journal", "Protected browser Login Data"),
+    ("login data for account", "Protected browser Login Data"),
+    ("web data", "Protected browser Web Data"),
+    ("web data-journal", "Protected browser Web Data"),
+    ("account web data", "Protected browser Web Data"),
+    // Holds the key that decrypts cookies and logins.
+    (
+        "local state",
+        "Protected browser encryption key (Local State)",
+    ),
+    ("bookmarks", "Protected browser Bookmarks"),
+    ("bookmarks.bak", "Protected browser Bookmarks"),
+    ("indexeddb", "Protected browser IndexedDB"),
+    ("local storage", "Protected browser Local Storage"),
+    ("session storage", "Protected browser Session Storage"),
+    ("sessions", "Protected browser Sessions"),
+    (
+        r"service worker\database",
+        "Protected Service Worker Database",
+    ),
+];
+
+/// Too generic to protect everywhere, so they only count inside a Chromium user-data folder.
+const CHROMIUM_PROFILE_SEGMENTS: &[&str] = &[
+    "preferences",
+    "secure preferences",
+    "history",
+    "extensions",
+    "extension state",
+    "local extension settings",
+    "sync extension settings",
+    "file system",
+    "webstorage",
+    "databases",
+    "sync data",
+];
+
+fn check_chromium_profile(norm: &str) -> Option<&'static str> {
+    let in_profile = [r"\ebwebview\", r"\webview2\", r"\user data\"]
+        .iter()
+        .any(|root| norm.contains(root));
+    (in_profile
+        && CHROMIUM_PROFILE_SEGMENTS
+            .iter()
+            .any(|seg| contains_segment_seq(norm, seg)))
+    .then_some("Protected browser profile data")
+}
+
+/// Everything in a Firefox profile is user data except its cache folders.
+fn check_firefox_profile(norm: &str, recursive: bool) -> Option<&'static str> {
+    const MARKER: &str = r"\firefox\profiles";
+    const CACHES: &[&str] = &[
+        "cache2",
+        "startupcache",
+        "shader-cache",
+        "jumplistcache",
+        "offlinecache",
+        "thumbnails",
+        "safebrowsing",
+    ];
+    const REASON: &str = "Protected Firefox profile data";
+    let pos = norm.find(MARKER)?;
+    let rest = &norm[pos + MARKER.len()..];
+    if !rest.is_empty() && !rest.starts_with('\\') {
+        return None;
     }
-    false
+    match rest.trim_start_matches('\\').split('\\').nth(1) {
+        Some(entry) if CACHES.contains(&entry) => None,
+        Some(_) => Some(REASON),
+        None => recursive.then_some(REASON),
+    }
+}
+
+/// Parts of the Windows folder that hold only temporary or rebuildable data.
+const WINDOWS_CLEANABLE: &[&str] = &[
+    "temp",
+    "systemtemp",
+    "logs",
+    "minidump",
+    "memory.dmp",
+    "livekernelreports",
+    "prefetch",
+    r"softwaredistribution\download",
+    r"softwaredistribution\deliveryoptimization",
+    r"serviceprofiles\networkservice\appdata\local\microsoft\windows\deliveryoptimization",
+    r"serviceprofiles\localservice\appdata\local\fontcache",
+];
+
+fn is_program_cache_segment(seg: &str) -> bool {
+    seg.contains("cache")
+        || matches!(
+            seg,
+            "log" | "logs" | "temp" | "tmp" | "crashes" | "crashpad" | "crashdumps" | "dumps"
+        )
 }
 
 fn is_packages_localcache_path(norm: &str) -> (bool, bool) {
@@ -346,12 +469,30 @@ fn check_gather_root_or_db(norm: &str) -> Option<&'static str> {
     None
 }
 
+/// A protected folder can be a junction to another place (`Documents` -> `D:\Docs`). Its contents
+/// must stay protected there too.
+fn add_real_locations(protected: &mut Vec<String>) {
+    let real: Vec<String> = protected
+        .iter()
+        .map(Path::new)
+        .filter(|p| get_attributes(p).is_some())
+        .filter_map(resolve_reparse_target)
+        .map(|p| normalize_for_match(&p))
+        .filter(|norm| !is_drive_root(norm))
+        .collect();
+    protected.extend(real);
+}
+
 #[derive(Debug, Clone)]
 pub struct HardBlocklist {
     exact_only: Vec<String>,
     subtree_and_ancestors: Vec<String>,
     file_names: Vec<String>,
     file_extensions: Vec<String>,
+    windows_roots: Vec<String>,
+    program_roots: Vec<String>,
+    user_profile: String,
+    measure_only: bool,
 }
 
 impl HardBlocklist {
@@ -370,6 +511,7 @@ impl HardBlocklist {
             normalize_for_match(&ctx.local_app_data),
             normalize_for_match(&ctx.app_data),
         ];
+        add_real_locations(&mut exact_only);
         exact_only.sort();
         exact_only.dedup();
 
@@ -391,6 +533,12 @@ impl HardBlocklist {
             normalize_for_match(&ctx.user_profile.join("Documents")),
             normalize_for_match(&ctx.user_profile.join("Pictures")),
             normalize_for_match(&ctx.user_profile.join("Videos")),
+            normalize_for_match(&ctx.user_profile.join("Music")),
+            normalize_for_match(&ctx.user_profile.join(".ssh")),
+            normalize_for_match(&ctx.user_profile.join(".gnupg")),
+            normalize_for_match(&ctx.user_profile.join(".aws")),
+            normalize_for_match(&ctx.user_profile.join(".azure")),
+            normalize_for_match(&ctx.user_profile.join(".kube")),
             normalize_for_match(
                 &ctx.local_app_data
                     .join("Microsoft")
@@ -404,6 +552,7 @@ impl HardBlocklist {
             normalize_for_match(&ctx.app_data.join(".minecraft")),
             normalize_for_match(&ctx.user_profile.join("Saved Games")),
         ];
+        add_real_locations(&mut subtree_and_ancestors);
         subtree_and_ancestors.sort();
         subtree_and_ancestors.dedup();
 
@@ -415,12 +564,73 @@ impl HardBlocklist {
                 "hiberfil.sys".to_string(),
                 "swapfile.sys".to_string(),
             ],
-            file_extensions: vec![".vhdx".to_string()],
+            file_extensions: [".vhdx", ".avhdx", ".vhd", ".avhd", ".vmdk", ".vdi"]
+                .map(String::from)
+                .to_vec(),
+            windows_roots: vec![r"c:\windows".to_string(), normalize_for_match(&ctx.windir)],
+            program_roots: vec![
+                r"c:\program files".to_string(),
+                r"c:\program files (x86)".to_string(),
+                normalize_for_match(&ctx.program_files),
+                normalize_for_match(&ctx.program_files_x86),
+            ],
+            user_profile: normalize_for_match(&ctx.user_profile),
+            measure_only: false,
         }
+    }
+
+    /// Blocks nothing, so that a read-only report can show the size of protected folders.
+    /// `delete_path` refuses to work with it.
+    pub fn measure_only() -> Self {
+        Self {
+            exact_only: Vec::new(),
+            subtree_and_ancestors: Vec::new(),
+            file_names: Vec::new(),
+            file_extensions: Vec::new(),
+            windows_roots: Vec::new(),
+            program_roots: Vec::new(),
+            user_profile: String::new(),
+            measure_only: true,
+        }
+    }
+
+    pub fn is_measure_only(&self) -> bool {
+        self.measure_only
+    }
+
+    fn check_system_folders(&self, norm: &str) -> Option<&'static str> {
+        let below = |root: &String| {
+            norm.strip_prefix(root.as_str())
+                .and_then(|rest| rest.strip_prefix('\\'))
+        };
+        if let Some(rel) = self.windows_roots.iter().find_map(below) {
+            let cleanable = WINDOWS_CLEANABLE
+                .iter()
+                .any(|allowed| is_same_or_descendant(rel, allowed));
+            if !cleanable {
+                return Some("Protected Windows folder");
+            }
+        }
+        if let Some(rel) = self.program_roots.iter().find_map(below) {
+            if !rel.split('\\').any(is_program_cache_segment) {
+                return Some("Protected installed program");
+            }
+        }
+        let profile_child = norm
+            .strip_prefix(self.user_profile.as_str())
+            .and_then(|rest| rest.strip_prefix('\\'));
+        // `OneDrive` and `OneDrive - <Company>`.
+        if profile_child.is_some_and(|child| child.starts_with("onedrive")) {
+            return Some("Protected OneDrive folder");
+        }
+        None
     }
 
     /// Checks whether deleting `path` itself (as a file or target) is hard-blocked.
     pub fn is_blocked(&self, path: &Path) -> Option<&'static str> {
+        if self.measure_only {
+            return None;
+        }
         let raw = path.to_string_lossy();
         if is_unsafe_device_namespace(&raw) {
             return Some("Win32/NT device namespace path is hard-blocked");
@@ -438,6 +648,9 @@ impl HardBlocklist {
     /// Checks whether recursively deleting `path` (including all descendants) is hard-blocked.
     /// Returns a human-readable reason if blocked.
     pub fn is_blocked_for_recursive_delete(&self, path: &Path) -> Option<&'static str> {
+        if self.measure_only {
+            return None;
+        }
         let raw = path.to_string_lossy();
         if is_unsafe_device_namespace(&raw) {
             return Some("Win32/NT device namespace path is hard-blocked");
@@ -487,7 +700,7 @@ impl HardBlocklist {
         }
         for ext in &self.file_extensions {
             if fname.ends_with(ext) {
-                return Some("Protected virtual disk image (*.vhdx)");
+                return Some("Protected virtual disk image");
             }
         }
 
@@ -509,6 +722,10 @@ impl HardBlocklist {
             if recursive && is_strict_ancestor(norm, protected) {
                 return Some("Ancestor of protected subtree");
             }
+        }
+
+        if let Some(reason) = self.check_system_folders(norm) {
+            return Some(reason);
         }
 
         // 5. Segment-based SubtreeAndAncestors rules (work across any profile/root/test fixture).
@@ -550,18 +767,11 @@ impl HardBlocklist {
             (r".cargo\bin", "Protected Cargo binaries directory"),
             (r".minecraft", "Protected Minecraft user data"),
             (r"saved games", "Protected Saved Games directory"),
-            (r"cookies", "Protected browser Cookies"),
-            (r"login data", "Protected browser Login Data"),
-            (r"web data", "Protected browser Web Data"),
-            (r"bookmarks", "Protected browser Bookmarks"),
-            (r"indexeddb", "Protected browser IndexedDB"),
-            (r"local storage", "Protected browser Local Storage"),
-            (r"session storage", "Protected browser Session Storage"),
-            (r"sessions", "Protected browser Sessions"),
             (
-                r"service worker\database",
-                "Protected Service Worker Database",
+                r"user\workspacestorage",
+                "Protected VS Code workspace state",
             ),
+            (r"user\globalstorage", "Protected VS Code extension state"),
             (r"thesis", "Protected thesis directory"),
             (r"tesis", "Protected thesis directory"),
             (r"photos\scrapper", "Protected Photos\\scrapper directory"),
@@ -572,6 +782,18 @@ impl HardBlocklist {
             if contains_segment_seq(norm, seg) {
                 return Some(reason);
             }
+        }
+
+        let browser_scope = before_package_tree(norm);
+        for (seg, reason) in BROWSER_DATA_SEGMENTS {
+            if contains_segment_seq(browser_scope, seg) {
+                return Some(reason);
+            }
+        }
+        if let Some(reason) = check_chromium_profile(browser_scope)
+            .or_else(|| check_firefox_profile(browser_scope, recursive))
+        {
+            return Some(reason);
         }
 
         // Special pattern: `\Packages\*\LocalCache`
