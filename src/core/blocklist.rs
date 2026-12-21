@@ -1,0 +1,448 @@
+use std::path::Path;
+
+use crate::core::context::UserContext;
+
+/// Normalizes a Windows path for case-insensitive blocklist comparison:
+/// - converts `/` to `\`
+/// - strips extended-length prefix (`\\?\UNC\` -> `\\`, `\\?\` -> ``)
+/// - lowercases ASCII
+/// - collapses duplicate backslashes (preserving leading `\\` for UNC)
+/// - removes trailing backslashes except for drive roots like `c:\`
+pub fn normalize_for_match(path: &Path) -> String {
+    normalize_str(&path.to_string_lossy())
+}
+
+pub fn normalize_str(raw: &str) -> String {
+    let mut s = raw.replace('/', "\\");
+
+    if let Some(rest) = s
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| s.strip_prefix(r"\\?\unc\"))
+    {
+        s = format!(r"\\{rest}");
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        s = rest.to_string();
+    }
+
+    let is_unc = s.starts_with(r"\\");
+    let mut out = String::with_capacity(s.len());
+    let mut prev_sep = false;
+
+    for (i, ch) in s.chars().enumerate() {
+        let lower = ch.to_ascii_lowercase();
+        if lower == '\\' {
+            if is_unc && i < 2 {
+                out.push('\\');
+                prev_sep = true;
+            } else if !prev_sep {
+                out.push('\\');
+                prev_sep = true;
+            }
+        } else {
+            out.push(lower);
+            prev_sep = false;
+        }
+    }
+
+    // Strip trailing backslashes except for drive root `x:\`.
+    while out.len() > 3 && out.ends_with('\\') {
+        out.pop();
+    }
+
+    // Canonicalize bare drive root `c:` -> `c:\`.
+    if out.len() == 2 && out.as_bytes()[0].is_ascii_alphabetic() && out.as_bytes()[1] == b':' {
+        out.push('\\');
+    }
+
+    out
+}
+
+fn is_drive_root(norm: &str) -> bool {
+    let b = norm.as_bytes();
+    b.len() == 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\'
+}
+
+fn is_same_or_descendant(candidate: &str, protected: &str) -> bool {
+    if candidate == protected {
+        return true;
+    }
+    if protected.ends_with('\\') {
+        candidate.starts_with(protected)
+    } else {
+        candidate.len() > protected.len()
+            && candidate.starts_with(protected)
+            && candidate.as_bytes()[protected.len()] == b'\\'
+    }
+}
+
+fn is_strict_ancestor(candidate: &str, protected: &str) -> bool {
+    if is_drive_root(candidate) {
+        return protected.starts_with(candidate) && protected != candidate;
+    }
+    protected.len() > candidate.len()
+        && protected.starts_with(candidate)
+        && protected.as_bytes()[candidate.len()] == b'\\'
+}
+
+fn file_name_of(norm: &str) -> &str {
+    norm.rsplit('\\').next().unwrap_or(norm)
+}
+
+fn contains_segment_seq(norm: &str, seq: &str) -> bool {
+    let target = format!(r"\{seq}");
+    if let Some(pos) = norm.find(&target) {
+        let end = pos + target.len();
+        end == norm.len() || norm.as_bytes()[end] == b'\\'
+    } else {
+        false
+    }
+}
+
+fn is_packages_localcache_path(norm: &str) -> (bool, bool) {
+    // Returns (is_same_or_descendant, is_strict_ancestor_of_protected).
+    // Matches `\packages\<pkg>\localcache` (and anything under it), EXCEPT the verified
+    // rebuildable Microsoft Teams cache (`MSTeams_8wekyb3d8bbwe\LocalCache`).
+    let marker = r"\packages\";
+    let Some(start) = norm.find(marker) else {
+        return (false, false);
+    };
+    let rest = &norm[start + marker.len()..];
+    let mut parts = rest.split('\\');
+    let Some(pkg) = parts.next() else {
+        return (false, false);
+    };
+    if pkg.is_empty() {
+        return (false, false);
+    }
+    if pkg == "msteams_8wekyb3d8bbwe" {
+        return (false, false);
+    }
+    match parts.next() {
+        Some("localcache") => (true, false),
+        None => {
+            // Candidate is `\packages\<pkg>` — recursive delete would wipe `LocalCache`.
+            (false, true)
+        }
+        _ => (false, false),
+    }
+}
+
+fn check_t3_userdata_state(norm: &str) -> (bool, bool) {
+    let marker = r"\.t3\userdata";
+    let Some(pos) = norm.find(marker) else {
+        return (false, false);
+    };
+    let after = &norm[pos + marker.len()..];
+    if after.is_empty() {
+        // Exact `.t3\userdata` — recursive delete would wipe `state*` and `providers\antigravity`.
+        return (false, true);
+    }
+    if let Some(child) = after.strip_prefix('\\') {
+        let first = child.split('\\').next().unwrap_or("");
+        if first.starts_with("state") {
+            return (true, false);
+        }
+        if first == "providers" {
+            let rest = child.strip_prefix("providers").unwrap_or("");
+            if rest.is_empty() {
+                return (false, true);
+            }
+            if rest == r"\antigravity" || rest.starts_with(r"\antigravity\") {
+                return (true, false);
+            }
+        }
+    }
+    (false, false)
+}
+
+fn check_hermes_state(norm: &str) -> Option<&'static str> {
+    if !contains_segment_seq(norm, "hermes") && !contains_segment_seq(norm, ".hermes") {
+        return None;
+    }
+    let fname = file_name_of(norm);
+    if matches!(fname, "config.yaml" | "config.yml" | "soul.md") {
+        return Some("Protected Hermes active configuration/state file");
+    }
+    None
+}
+
+fn check_gather_root_or_db(norm: &str) -> Option<&'static str> {
+    const ALLOWED_CACHE_DIRS: &[&str] = &[
+        "smooth-cache",
+        "thumbs",
+        "offline-thumbs",
+        r"electron\cache",
+        r"electron\code cache",
+        r"electron\gpucache",
+        "cache",
+        "media-cache",
+        "temp",
+    ];
+
+    let marker = if norm.contains(r"\.gather") {
+        r"\.gather"
+    } else if norm.contains(r"\roaming\gather") {
+        r"\roaming\gather"
+    } else {
+        return None;
+    };
+    let pos = norm.find(marker)?;
+    let after = &norm[pos + marker.len()..];
+    if after.is_empty() {
+        return Some("Protected gather root directory");
+    }
+    let Some(rel) = after.strip_prefix('\\') else {
+        // e.g. `.gather-something`, not `.gather`
+        return None;
+    };
+
+    // Always block database and config files anywhere under `gather` / `.gather`.
+    let fname = file_name_of(rel);
+    if fname.ends_with(".db")
+        || fname.ends_with(".db-wal")
+        || fname.ends_with(".db-shm")
+        || fname.ends_with(".sqlite")
+        || fname.ends_with(".sqlite3")
+        || fname.ends_with(".sqlite-wal")
+        || fname.ends_with(".sqlite-shm")
+        || fname.starts_with("config.")
+        || fname == "offline.json"
+    {
+        return Some("Protected gather database/config file");
+    }
+
+    // Explicit allowed cache subdirectories under `.gather`.
+    for allowed in ALLOWED_CACHE_DIRS {
+        if rel == *allowed
+            || (rel.len() > allowed.len()
+                && rel.starts_with(allowed)
+                && rel.as_bytes()[allowed.len()] == b'\\')
+        {
+            return None;
+        }
+    }
+
+    // Wait: allow `electron` itself only? No — recursive delete of `.gather\electron`
+    // could wipe non-cache Electron state, so only explicit subdirs above are allowed.
+    Some("Protected .gather non-cache path")
+}
+
+#[derive(Debug, Clone)]
+pub struct HardBlocklist {
+    exact_only: Vec<String>,
+    subtree_and_ancestors: Vec<String>,
+    file_names: Vec<String>,
+    file_extensions: Vec<String>,
+}
+
+impl HardBlocklist {
+    pub fn from_context(ctx: &UserContext) -> Self {
+        let mut exact_only = vec![
+            r"c:\windows".to_string(),
+            r"c:\windows\system32".to_string(),
+            r"c:\windows\syswow64".to_string(),
+            r"c:\windows\winsxs".to_string(),
+            r"c:\program files".to_string(),
+            r"c:\program files (x86)".to_string(),
+            r"c:\programdata".to_string(),
+            r"c:\users".to_string(),
+            normalize_for_match(&ctx.windir),
+            normalize_for_match(&ctx.program_files),
+            normalize_for_match(&ctx.program_files_x86),
+            normalize_for_match(&ctx.program_data),
+            normalize_for_match(&ctx.user_profile),
+            normalize_for_match(&ctx.local_app_data),
+            normalize_for_match(&ctx.app_data),
+            normalize_for_match(&ctx.user_profile.join("Desktop")),
+            normalize_for_match(&ctx.user_profile.join("Documents")),
+            normalize_for_match(&ctx.user_profile.join("Pictures")),
+            normalize_for_match(&ctx.user_profile.join("Videos")),
+        ];
+        exact_only.sort();
+        exact_only.dedup();
+
+        let mut subtree_and_ancestors = vec![
+            r"c:\windows\installer".to_string(),
+            r"c:\programdata\package cache".to_string(),
+            r"d:\photos\scrapper".to_string(),
+            r"d:\photos\p\scrapper\.gather".to_string(),
+            r"d:\backupsql".to_string(),
+            normalize_for_match(&ctx.windir.join("Installer")),
+            normalize_for_match(&ctx.program_data.join("Package Cache")),
+            normalize_for_match(&ctx.local_app_data.join("Microsoft").join("OneDrive").join("ListSync")),
+            normalize_for_match(&ctx.user_profile.join(".claude").join("projects")),
+            normalize_for_match(&ctx.user_profile.join(".codex").join("sessions")),
+            normalize_for_match(&ctx.user_profile.join(".cargo").join("bin")),
+            normalize_for_match(&ctx.user_profile.join("node_modules")),
+            normalize_for_match(&ctx.app_data.join(".minecraft")),
+            normalize_for_match(&ctx.user_profile.join("Saved Games")),
+        ];
+        subtree_and_ancestors.sort();
+        subtree_and_ancestors.dedup();
+
+        Self {
+            exact_only,
+            subtree_and_ancestors,
+            file_names: vec![
+                "pagefile.sys".to_string(),
+                "hiberfil.sys".to_string(),
+                "swapfile.sys".to_string(),
+            ],
+            file_extensions: vec![".vhdx".to_string()],
+        }
+    }
+
+    /// Checks whether deleting `path` itself (as a file or target) is hard-blocked.
+    pub fn is_blocked(&self, path: &Path) -> Option<&'static str> {
+        let norm = normalize_for_match(path);
+        self.check_norm(&norm, false)
+    }
+
+    /// Checks whether recursively deleting `path` (including all descendants) is hard-blocked.
+    /// Returns a human-readable reason if blocked.
+    pub fn is_blocked_for_recursive_delete(&self, path: &Path) -> Option<&'static str> {
+        let norm = normalize_for_match(path);
+        self.check_norm(&norm, true)
+    }
+
+    /// Fast helper for discovery/radar to check whether a directory is protected or contains
+    /// protected subtrees that should never be flagged.
+    pub fn is_blocked_str(&self, raw: &str, recursive: bool) -> Option<&'static str> {
+        let norm = normalize_str(raw);
+        self.check_norm(&norm, recursive)
+    }
+
+    fn check_norm(&self, norm: &str, recursive: bool) -> Option<&'static str> {
+        if norm.is_empty() {
+            return Some("Empty path");
+        }
+
+        // 1. Drive roots are always ExactOnly blocked.
+        if is_drive_root(norm) {
+            return Some("Drive root is hard-blocked");
+        }
+
+        // 2. FilePattern rules (anywhere in filesystem).
+        let fname = file_name_of(norm);
+        for pat in &self.file_names {
+            if fname == pat {
+                return Some("Protected Windows system file");
+            }
+        }
+        for ext in &self.file_extensions {
+            if fname.ends_with(ext) {
+                return Some("Protected virtual disk image (*.vhdx)");
+            }
+        }
+
+        // 3. ExactOnly paths (exact match, or strict ancestor when recursively deleting).
+        for protected in &self.exact_only {
+            if norm == *protected {
+                return Some("Protected system or user root directory");
+            }
+            if recursive && is_strict_ancestor(norm, protected) {
+                return Some("Ancestor of protected system or user root directory");
+            }
+        }
+
+        // 4. SubtreeAndAncestors concrete paths.
+        for protected in &self.subtree_and_ancestors {
+            if is_same_or_descendant(norm, protected) {
+                return Some("Protected subtree");
+            }
+            if recursive && is_strict_ancestor(norm, protected) {
+                return Some("Ancestor of protected subtree");
+            }
+        }
+
+        // 5. Segment-based SubtreeAndAncestors rules (work across any profile/root/test fixture).
+        const PROTECTED_SEGMENTS: &[(&str, &str)] = &[
+            (r"windows\installer", "Protected Windows Installer cache"),
+            (r"programdata\package cache", "Protected Package Cache"),
+            (r"onedrive\listsync", "Protected OneDrive ListSync database"),
+            (r".claude\projects", "Protected Claude projects directory"),
+            (r".codex\sessions", "Protected Codex sessions directory"),
+            (r".cargo\bin", "Protected Cargo binaries directory"),
+            (r".minecraft", "Protected Minecraft user data"),
+            (r"saved games", "Protected Saved Games directory"),
+            (r"cookies", "Protected browser Cookies"),
+            (r"login data", "Protected browser Login Data"),
+            (r"web data", "Protected browser Web Data"),
+            (r"bookmarks", "Protected browser Bookmarks"),
+            (r"indexeddb", "Protected browser IndexedDB"),
+            (r"local storage", "Protected browser Local Storage"),
+            (r"session storage", "Protected browser Session Storage"),
+            (r"sessions", "Protected browser Sessions"),
+            (r"service worker\database", "Protected Service Worker Database"),
+            (r"thesis", "Protected thesis directory"),
+            (r"tesis", "Protected thesis directory"),
+            (r"photos\scrapper", "Protected Photos\\scrapper directory"),
+            (r"backupsql", "Protected SQL backups directory"),
+        ];
+
+        for (seg, reason) in PROTECTED_SEGMENTS {
+            if contains_segment_seq(norm, seg) {
+                return Some(reason);
+            }
+        }
+
+        // Special pattern: `\Packages\*\LocalCache`
+        let (in_pkg_localcache, anc_pkg_localcache) = is_packages_localcache_path(norm);
+        if in_pkg_localcache {
+            return Some("Protected MSIX LocalCache user-data store");
+        }
+        if recursive && anc_pkg_localcache {
+            return Some("Ancestor of protected MSIX LocalCache user-data store");
+        }
+
+        // Special pattern: `.t3\userdata\state*`
+        let (in_t3_state, anc_t3_state) = check_t3_userdata_state(norm);
+        if in_t3_state {
+            return Some("Protected T3 Code userdata state file");
+        }
+        if recursive && anc_t3_state {
+            return Some("Ancestor of protected T3 Code userdata state file");
+        }
+
+        // Special pattern: `.gather` / `Roaming\gather` root & db/config files
+        if let Some(reason) = check_gather_root_or_db(norm) {
+            return Some(reason);
+        }
+
+        // Special pattern: Hermes active config/SOUL.md state
+        if let Some(reason) = check_hermes_state(norm) {
+            return Some(reason);
+        }
+
+        // Special check: Cognosphere root must never be recursively deleted (only HYP cache subdirs)
+        if recursive && norm.ends_with(r"\cognosphere") {
+            return Some("Protected Cognosphere root directory");
+        }
+
+        // Special check: recursive delete of `\packages` itself would wipe `\packages\*\localcache`
+        if recursive && (norm.ends_with(r"\packages") || contains_segment_seq(norm, r"packages")) {
+            // Only block `\packages` itself; individual package subdirs are checked above.
+            if norm.ends_with(r"\packages") {
+                return Some("Ancestor of protected MSIX LocalCache user-data store");
+            }
+        }
+
+        // Special check: recursive delete of `.t3`, `.claude`, `.codex`, `.cargo`, `onedrive`, `service worker`
+        if recursive {
+            for parent_tail in &[
+                r"\.t3",
+                r"\.claude",
+                r"\.codex",
+                r"\.cargo",
+                r"\onedrive",
+                r"\service worker",
+            ] {
+                if norm.ends_with(parent_tail) {
+                    return Some("Ancestor of protected state directory");
+                }
+            }
+        }
+
+        None
+    }
+}

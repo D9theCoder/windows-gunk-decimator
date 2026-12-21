@@ -1,0 +1,243 @@
+# windows-gunk-decimator (`wgd`) — Architecture & Engineering Blueprint
+
+> **Goal:** A single-file, <5 MB native Windows disk cleaner built in Rust with raw Win32 APIs (`windows-sys` from `microsoft/windows-rs`), combining deterministic safety with fast Windows-native scanning and deletion.
+
+---
+
+## 1. Hard Constraints & Core Principles
+
+1. **Binary Size:** Strictly **< 5 MB** release `.exe` (`opt-level = "z"`, `lto = true`, `codegen-units = 1`, `strip = true`, `panic = "abort"`). Target footprint: **~0.5–1.5 MB**.
+2. **Native Win32 UI:** Raw Win32 via `windows-sys` (`microsoft/windows-rs`) + Common Controls v6 (`SysListView32`, `msctls_progress32`, `msctls_statusbar32`). No Electron, Tauri, WebView, GPUI, or GPU font stack.
+3. **Safety First:**
+   - Always scan / dry-run first; **never** auto-delete on startup.
+   - Code-enforced **Hard Blocklist** always overrides embedded rules, external overrides, and discovery results.
+   - No background daemon, no persistent discovered-path cache, and no blind heuristic deletion.
+   - Reparse points (symlinks/junctions) are **never** traversed during sizing or deletion.
+   - Tests run exclusively on isolated synthetic temp fixtures — never against real user/system paths or real Windows services.
+
+---
+
+## 2. Research Findings: Fast Windows Enumeration & Deletion
+
+### 2.1 File Enumeration & Directory Sizing
+
+| Method / Crate | Mechanism | Pros | Cons / Trade-offs | Verdict |
+| :--- | :--- | :--- | :--- | :--- |
+| `std::fs::read_dir` / `walkdir` | Sequential Win32 traversal with per-entry Rust allocations | Simple, portable | Sequential; allocates `PathBuf` per entry; slower on deep cache trees | Rejected for hot paths |
+| **`FindFirstFileExW` (`FindExInfoBasic` + `FIND_FIRST_EX_LARGE_FETCH`) + `rayon`** | Raw Win32 directory enumeration skipping 8.3 short names and requesting ~64 KB kernel buffers, parallelized across subtrees via work-stealing | Works both unprivileged and elevated; NTFS/ReFS/exFAT compatible; reads attributes + sizes directly from `WIN32_FIND_DATAW` (zero extra `stat` syscalls); exact control over `\\?\` paths, reparse pruning, and time budgets | Still issues directory opens per subdirectory (slower than raw `$MFT` for full 1M+ file volumes) | **Adopted (Phase 1 engine)** |
+| `NtQueryDirectoryFile` / `Ex` (`ntdll.dll`) | Caller-managed 64–512 KB packed `FILE_ID_BOTH_DIR_INFORMATION` buffers | Lowest syscall count for huge single directories (>100k files) | Undocumented NT status codes, manual struct alignment, higher unsafe surface for modest gain over `FIND_FIRST_EX_LARGE_FETCH` | Deferred (Phase 2 micro-opt if profiled) |
+| NTFS `$MFT` / USN Journal (`ntfs-reader` `0.6.0`, `usn-journal-rs` `0.5.0`) — WizTree / Everything method | Reads raw `$MFT` or `FSCTL_ENUM_USN_DATA` directly from `\\.\C:` | Fastest possible whole-drive scan (seconds for entire disk) | Requires Administrator privileges; NTFS-only; extra binary size & memory for full-volume parent-ID graph | Deferred (Phase 2 optional elevated fast-path for whole-drive Radar) |
+| `jwalk` (`0.9.0`) / `ignore` (`0.4.35`) | Parallel `rayon` walkers (`jwalk` deprecated in favor of `dua-core`; `ignore` built for `ripgrep`) | Mature parallel walking | Extra dependency weight; `.gitignore` logic unnecessary; less direct control over Win32 `\\?\` & reparse flags | Rejected in favor of ~150-LOC custom Win32+`rayon` walker |
+
+**Key Engineering References:**
+- Microsoft Win32 Docs: `FindFirstFileExW`, `FINDEX_INFO_LEVELS::FindExInfoBasic`, `FIND_FIRST_EX_LARGE_FETCH` (`windows-sys` `0.101.0`, `microsoft/windows-rs`).
+- Rust crates evaluated on crates.io: `windows-sys` (`0.101.0`), `windows` (`0.101.0`), `rayon` (`1.12.0`), `remove_dir_all` (`1.0.0`), `ntfs-reader` (`0.6.0`), `usn-journal-rs` (`0.5.0`), `ignore` (`0.4.35`), `jwalk` (`0.9.0`).
+
+### 2.2 Fast & Safe File/Directory Deletion
+
+| Method / Crate | Mechanism | Pros | Cons / Trade-offs | Verdict |
+| :--- | :--- | :--- | :--- | :--- |
+| `std::fs::remove_dir_all` | Sequential delete | Zero deps | Slow on large trees; lacks per-entry blocklist hooks, locked-file skip-and-continue accounting, and explicit `\\?\` reserved-name guarantee | Rejected |
+| Shell API (`SHFileOperationW` / `IFileOperation`) | Explorer/Recycle Bin COM pipeline | Familiar UI integration | Very slow; fills Recycle Bin; heavy COM overhead | Rejected |
+| `remove_dir_all` crate (`1.0.0`, `parallel` feature) | Parallel traversal + read-only clearing + Windows lock mitigations | Fast drop-in replacement | Opaque recursion; cannot enforce our Hard Blocklist per child entry or accumulate locked-file counts/bytes cleanly | Referenced for design, replaced by custom engine |
+| **Custom Parallel Win32 Deleter (`\\?\` + `FileDispositionInfoEx` + fallback)** | Extended-length UTF-16 paths (`\\?\...`) + `CreateFileW(DELETE)` + `SetFileInformationByHandle(FileDispositionInfoEx)` with `FILE_DISPOSITION_FLAG_DELETE \| FILE_DISPOSITION_FLAG_POSIX_SEMANTICS \| FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE` + parallel leaf deletion via `rayon` | Immediate namespace unlink (POSIX semantics, Win10 1607+ NTFS); skips separate read-only attribute clear syscall; deletes reserved names (`NUL`, `CON`, `AUX`) & >260 char paths; graceful fallback to `SetFileAttributesW` + `DeleteFileW`/`RemoveDirectoryW` on FAT32/exFAT/SMB; per-entry blocklist & locked-file accounting | Requires careful Win32 handle management | **Adopted (Phase 1 engine)** |
+
+### 2.3 `windows-sys` vs `windows` Crate Choice
+
+Both `windows-sys` and `windows` are official crates from `microsoft/windows-rs` (`v0.101.0`).
+- `windows-sys` exposes raw Win32 C-ABI bindings with zero proc-macros, zero COM/WinRT projection overhead, fast incremental builds, and minimal binary footprint.
+- Paired with minimal crates (`serde`, `serde_json`, `toml`, `rayon`) and MSVC linker manifest embedding (`/MANIFEST:EMBED /MANIFESTINPUT:...` in `build.rs` with zero extra build-dependencies), total release size stays well under 5 MB.
+
+---
+
+## 3. System Architecture
+
+`wgd` uses a **Hybrid Rule Bank + 3 Deterministic Smart Resolvers** architecture with strict separation between the headless core engine (`src/core/*`) and the Win32 presentation layer (`src/ui/*`).
+
+```text
++-------------------------------------------------------------------+
+|                     Win32 Native GUI (src/ui)                     |
+|  Toolbar | Checkbox ListView | Progress Bar | Log Box | StatusBar |
+|  (Posts commands to background std::thread; receives WM_APP msgs) |
++---------------------------------+---------------------------------+
+                                  |
+                                  v
++-------------------------------------------------------------------+
+|                   Core Orchestrator (src/engine)                  |
+|  1. UserContext (profile/env resolver; --user-profile aware)      |
+|  2. Rule Bank (embedded TOML + optional external wgd-rules.toml)  |
+|  3. Resolvers:                                                    |
+|     - GlobPathResolver (env + wildcard path expansion)            |
+|     - SignatureDiscovery (scoped depths 1-4 in AppData/Packages)  |
+|     - KeepNewestResolver (SemVer + symlink-aware version pruning) |
+|     - WslReporter (read-only .vhdx stats + opt-in cache targets)  |
+|  4. LargeFolderRadar (manual, time-capped, strictly read-only)    |
++----------------+----------------------------------+---------------+
+                 |                                  |
+                 v                                  v
++--------------------------------+  +-------------------------------+
+|  Hard Blocklist & Ignore Gate  |  |  Process & Service Safety     |
+|  (ExactOnly, Subtree&Ancestors |  |  - Toolhelp32 running check   |
+|   FilePattern; ALWAYS wins)    |  |  - ServiceGuard (wuauserv /   |
++----------------+---------------+  |    bits stop + guaranteed     |
+                 |                  |    restore via Result & Drop) |
+                 v                  +-------------------------------+
++-------------------------------------------------------------------+
+|           Fast Win32 Filesystem Engine (src/fs_win32)             |
+|  - Extended-length UTF-16 path builder (\\?\ and \\?\UNC\)        |
+|  - Parallel FindFirstFileExW (FindExInfoBasic | LARGE_FETCH)      |
+|  - Parallel Deleter (FileDispositionInfoEx POSIX + fallback)      |
+|  - Reparse-point guard (never recurse into junctions/symlinks)    |
++-------------------------------------------------------------------+
+```
+
+---
+
+## 4. Rule Schema & User State
+
+### 4.1 Embedded Rule Bank + External Override
+
+Default rules are compiled into the binary via `include_str!("../rules/default_rules.toml")`.
+If `wgd-rules.toml` exists next to `wgd.exe`, its rules are merged by `id` (override matching `id`, append new `id`, or disable via `enabled = false`). External rules **cannot** bypass the Hard Blocklist.
+
+```toml
+[[rules]]
+id = "windows-update-download"
+name = "Windows Update Download Cache"
+tier = 1                      # 1 = Safe (default checked), 2 = Semi-Safe (default unchecked)
+category = "System"
+targets = ["%WINDIR%\\SoftwareDistribution\\Download"]
+exclude = []
+requires_admin = true
+process_check = []
+service_hook = ["wuauserv", "bits"]
+resolver = "glob_path"        # "glob_path" | "keep_newest" | "signature_discovery" | "wsl_report"
+notes = "Stops Windows Update & BITS briefly, clears downloaded update cache, restarts services."
+```
+
+**Supported `resolver` modes:**
+- `glob_path`: Expands `%ENV%` placeholders and `*` path segments, filters `exclude` subpaths, and passes every target through the Hard Blocklist.
+- `keep_newest`: Enumerates matching sibling version directories/entries under `targets`, protects any active symlink/junction target (e.g. `current` -> `vX.Y.Z`) and the highest SemVer/newest-mtime sibling, and flags only older siblings.
+- `signature_discovery`: Scoped shallow traversal (depths 1–4) strictly inside `%LOCALAPPDATA%`, `%APPDATA%`, and `%LOCALAPPDATA%\Packages\*\LocalState` matching:
+  - `*-updater`
+  - `EBWebView`, `webview2`, `CefCache`
+  - `CachedExtensionVSIXs`, `CachedData`, `Crashpad`
+  - Chromium/Electron cache subdirs: `Cache`, `Code Cache`, `GPUCache`, `Service Worker\CacheStorage` (never `Cookies`, `Database`, `IndexedDB`, `Local Storage`, `Sessions`, or logins).
+  - Deduplicated against already-covered Rule Bank targets.
+- `wsl_report`: Read-only inspection of `ext4.vhdx` / `docker_data.vhdx` disk file sizes (and optional opt-in WSL cache commands via `wsl.exe` / `wsl -u root --`: npm/npx, `uv`, T3 logs, `journalctl --vacuum-size=50M`, `apt clean`). Never deletes or auto-compacts `.vhdx`.
+
+### 4.2 User State (Minimal)
+
+Stored next to the executable (or in `%LOCALAPPDATA%\wgd` if exe directory is not writable):
+1. `wgd-ignore.json`: List of normalized folder paths the user chose to always skip.
+2. `wgd-log-YYYYMMDD-HHMMSS.json` & `.txt`: Cleanup execution report containing timestamp, admin status, dry-run flag, per-rule deleted paths, bytes freed, files deleted, locked/skipped counts, and error samples.
+
+No discovered-path cache is persisted across runs.
+
+---
+
+## 5. Hard Blocklist (Code-Enforced Safety Boundary)
+
+Enforced in `src/core/blocklist.rs` at **both** resolution time and right before every file/directory deletion call. All paths are normalized (strip `\\?\`, normalize `/` to `\`, lowercase ASCII for Windows case-insensitivity, collapse trailing separators).
+
+### Three Protection Modes
+
+1. **`ExactOnly`** (Blocks deleting the path itself or any ancestor above it; explicitly targeted safe child subfolders remain eligible):
+   - Any drive root (`C:\`, `D:\`, etc.)
+   - `C:\Windows`, `C:\Windows\System32`, `C:\Windows\SysWOW64`, `C:\Windows\WinSxS`
+   - `C:\Program Files`, `C:\Program Files (x86)`, `C:\ProgramData`, `C:\Users`
+   - Active target user roots: `%USERPROFILE%`, `%LOCALAPPDATA%`, `%APPDATA%`, `Desktop`, `Documents`, `Pictures`, `Videos`
+
+2. **`SubtreeAndAncestors`** (Blocks deleting the path, any descendant inside it, AND any ancestor directory whose recursive deletion would wipe it):
+   - `C:\Windows\Installer`
+   - `C:\ProgramData\Package Cache`
+   - Browser user-data/auth segments anywhere in path: `Cookies`, `Login Data`, `Web Data`, `Bookmarks`, `IndexedDB`, `Local Storage`, `Session Storage`, `Sessions`, `Service Worker\Database`
+   - MSIX user-data store: `\Packages\*\LocalCache` (e.g., `WhatsAppDesktop`, `OpenAI.Codex`) — with one verified carve-out for `MSTeams_8wekyb3d8bbwe\LocalCache` whose cache rebuilds
+   - `OneDrive\ListSync`
+   - AI/dev/user state: `.claude\projects`, `.codex\sessions`, `.t3\userdata\state*`, `.t3\userdata\providers\antigravity`, `.cargo\bin`, `%USERPROFILE%\node_modules`, `hermes\config.yaml` & `SOUL.md`, `.minecraft`, `Saved Games`, `D:\Photos\scrapper`, `D:\Photos\p\scrapper\.gather`, `D:\backupsql`, thesis directories (`\thesis\`, `\tesis\`)
+   - `.gather` & `AppData\Roaming\gather` root DB/config/offline.json (only explicit cache subdirectories are deletable)
+
+3. **`FilePattern`** (Blocks matching filenames or extensions anywhere):
+   - `pagefile.sys`, `hiberfil.sys`, `swapfile.sys`
+   - `*.vhdx` (blocks `ext4.vhdx`, `docker_data.vhdx`, and all virtual disk images)
+
+---
+
+## 6. Windows Edge Cases & Elevation Strategy
+
+1. **Extended-Length Paths (`\\?\`):**
+   - Every path passed to Win32 scan/delete APIs is converted to `\\?\C:\...` (or `\\?\UNC\server\share\...`).
+   - Allows safe deletion of reserved DOS device names (`NUL`, `CON`, `AUX`, `PRN`, `COM1`–`LPT9`), trailing spaces/dots, and paths > 260 characters.
+2. **Reparse Points (`FILE_ATTRIBUTE_REPARSE_POINT`):**
+   - Scanner never descends into junctions/symlinks (reports 0 for target contents).
+   - Deleter never descends into junctions/symlinks; if a reparse point is a child inside a targeted directory, only the link entry itself is unlinked (`RemoveDirectoryW` for dir reparse points / `DeleteFileW` for file reparse points), leaving the link target untouched.
+3. **Locked Files & Access Denied:**
+   - `ERROR_SHARING_VIOLATION` (32), `ERROR_LOCK_VIOLATION` (33), `ERROR_ACCESS_DENIED` (5), etc. never abort a batch. Failures are counted (`skipped_locked`, `errors`) and bounded samples are logged.
+4. **Elevation (`asInvoker` + UAC Relaunch + Profile Safety):**
+   - Manifest sets `asInvoker` + Common Controls v6 + PerMonitorV2 DPI awareness.
+   - Standard launch enables instant, friction-free read-only scanning and safe Tier 1 user-profile cleanup.
+   - Clicking **Restart as Admin** (or electing elevation for admin items) calls `ShellExecuteExW` with `"runas"` and passes `--user-profile "<original USERPROFILE>"`.
+   - When elevated under a different local Administrator account, `UserContext` honors `--user-profile` so `%USERPROFILE%`, `%LOCALAPPDATA%`, `%APPDATA%`, and `%TEMP%` resolve to the invoking interactive user rather than an empty Administrator profile.
+5. **Service Hooks (`wuauserv` / `bits`) with `panic = "abort"`:**
+   - Abstracted behind a `ServiceController` trait (real SCM implementation + mock for unit tests).
+   - Before stopping a service, queries its initial state; only services that were `SERVICE_RUNNING` are stopped and subsequently restarted.
+   - Because `panic = "abort"` bypasses `Drop` on panic, cleanup operations return `Result` cleanly and invoke `restore()` explicitly on both success and error paths (with `Drop` as secondary defense for early returns).
+6. **Process Check:**
+   - Uses `CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS)` to detect running processes listed in a rule's `process_check` (e.g. `chrome.exe`, `brave.exe`, `Code.exe`). Warns in the Status column and allows skipping locked browser/app caches gracefully.
+
+---
+
+## 7. Native Win32 GUI Wireframe
+
+```text
++----------------------------------------------------------------------------------+
+| windows-gunk-decimator (wgd) v0.1.0  [Standard | Profile: kevin]           _ [] X|
++----------------------------------------------------------------------------------+
+| [ Scan ]  [ Clean Selected ]  [ Large Folder Radar ]  [x] Dry Run  [🛡️ Admin...] |
+| [ Select Tier 1 ]  [ Select None ]  [ Ignore Selected ]                          |
++----------------------------------------------------------------------------------+
+| [x] Name                       | Tier | Category |    Size  |  Files | Status    |
+|--------------------------------+------+----------+----------+--------+-----------|
+| [x] Windows & User Temp        | T1   | System   |  1.42 GB |  4,812 | Ready     |
+| [x] Cargo Registry Cache       | T1   | Dev      |  2.10 GB | 18,402 | Ready     |
+| [x] Windows Update Download    | T1   | System   |  1.85 GB |     42 | Admin req |
+| [x] Chrome Cache (Safe Only)   | T1   | Browser  |  640 MB  |  3,210 | Running   |
+| [ ] Downloads (Manual Review)  | T2   | User     | 14.30 GB |    198 | Unchecked |
+| [ ] [Radar] D:\Games\OldMod    | Rdr  | Radar    |  4.90 GB |  1,120 | Read-only |
++----------------------------------------------------------------------------------+
+| [=================                                            ] 38% Scanning...  |
++----------------------------------------------------------------------------------+
+| Log Output:                                                                      |
+| [20:35:01] Scan complete in 1.4s: 12 Tier 1 items (6.2 GB), 5 Tier 2 (19.1 GB).  |
+| [20:35:02] WSL VHDX (read-only): ext4.vhdx = 28.4 GB (not deletable).            |
++----------------------------------------------------------------------------------+
+| Standard User | Selected: 4.16 GB (11 items) | Hard Blocklist: Active            |
++----------------------------------------------------------------------------------+
+```
+
+- **CLI Flags (Headless Support):**
+  - `--scan-only` / `--dry-run`: Attaches to parent console (if present), runs a read-only scan of all rules + resolvers, prints summary table (or `--json`), and exits with code 0. Never deletes anything.
+  - `--radar <PATH>`: Runs read-only time-capped Large Folder Radar on `<PATH>` and prints top unknown folders > 500 MB.
+  - `--user-profile <DIR>`: Overrides target user profile (used automatically on UAC relaunch).
+
+---
+
+## 8. Phased Roadmap
+
+### Phase 1 — MVP (Current Milestone)
+- Size-optimized `Cargo.toml` (`windows-sys`, `serde`, `serde_json`, `toml`, `rayon`) + `build.rs` manifest embedding (`asInvoker`, ComCtl32 v6, DPI awareness).
+- Full Hard Blocklist (`ExactOnly`, `SubtreeAndAncestors`, `FilePattern`) with comprehensive unit tests.
+- Fast Win32 filesystem engine: `\\?\` UTF-16 helpers, parallel `FindFirstFileExW(FindExInfoBasic | FIND_FIRST_EX_LARGE_FETCH)` scanner, parallel `FileDispositionInfoEx` POSIX deleter with fallback & reparse-point safety.
+- Embedded default Rule Bank (`rules/default_rules.toml`) covering all real Tier 1 & Tier 2 categories + external `wgd-rules.toml` override loader.
+- All 3 deterministic resolvers: `glob_path`, `keep_newest` (SemVer + symlink-aware), and Shallow Signature Discovery (depths 1–4), plus read-only WSL `.vhdx` reporter & opt-in WSL cache helper.
+- On-demand time-capped read-only Large Folder Radar (>500 MB).
+- Process checker (`CreateToolhelp32Snapshot`) + `ServiceGuard` (`wuauserv`/`bits`) behind testable trait.
+- Persistent `wgd-ignore.json` + `wgd-log-*.json` / `.txt` cleanup logger.
+- Native Win32 GUI with background worker thread + headless `--scan-only` CLI dry-run mode.
+- Full isolated temp-fixture unit/integration test suite (reserved `NUL` file delete, reparse point non-recursion, Hard Blocklist, `keep_newest`, browser `Cookies` exclusion, mock service guard restore, dry-run guarantee).
+
+### Phase 2 — Performance & Polish
+- Optional elevated `$MFT` fast-path (`ntfs-reader`) for sub-second whole-drive Large Folder Radar.
+- `NtQueryDirectoryFileEx` benchmark & optional hot-path for >100k-file directories.
+- Custom app icon embedded via `.rc`, dark-mode Win32 theme support (`DwmSetWindowAttribute` + `SetWindowTheme`), column sorting in `SysListView32`, and right-click context menu ("Open in Explorer", "Copy Path", "Add to Ignore List").
+- Optional WSL execution progress streaming when the user explicitly checks opt-in WSL cache rules.

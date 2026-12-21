@@ -1,0 +1,1073 @@
+# Embedded Default Rule Bank for windows-gunk-decimator (wgd)
+# External overrides placed in `wgd-rules.toml` next to `wgd.exe` are merged by `id`.
+# Code-enforced Hard Blocklist ALWAYS overrides rules in this file.
+
+# =============================================================================
+# TIER 1 — Safe, regenerable caches (default checked)
+# =============================================================================
+
+# --- System & Temp ---
+
+[[rules]]
+id = "windows-user-temp"
+name = "Windows & User Temp"
+tier = 1
+category = "System"
+targets = [
+    "%TEMP%",
+    "%LOCALAPPDATA%\\Temp",
+    "%WINDIR%\\Temp",
+]
+exclude = []
+requires_admin = false
+process_check = []
+service_hook = []
+resolver = "glob_path"
+notes = "Temporary files created by installers and applications. Locked in-use files are skipped automatically."
+
+[[rules]]
+id = "explorer-thumbcache"
+name = "Explorer Thumbnail Cache"
+tier = 1
+category = "System"
+targets = [
+    "%LOCALAPPDATA%\\Microsoft\\Windows\\Explorer\\thumbcache_*.db",
+]
+exclude = []
+requires_admin = false
+process_check = []
+service_hook = []
+resolver = "glob_path"
+notes = "Cached Explorer thumbnail databases. Rebuilt automatically as folders are viewed."
+
+[[rules]]
+id = "onedrive-logs"
+name = "OneDrive Logs"
+tier = 1
+category = "System"
+targets = [
+    "%LOCALAPPDATA%\\Microsoft\\OneDrive\\logs",
+    "%LOCALAPPDATA%\\Microsoft\\OneDrive\\setup\\logs",
+]
+exclude = [
+    "%LOCALAPPDATA%\\Microsoft\\OneDrive\\ListSync",
+]
+requires_admin = false
+process_check = []
+service_hook = []
+resolver = "glob_path"
+notes = "OneDrive diagnostic logs only. ListSync and synced user files are strictly protected."
+
+[[rules]]
+id = "windows-update-download"
+name = "Windows Update Download Cache"
+tier = 1
+category = "System"
+targets = [
+    "%WINDIR%\\SoftwareDistribution\\Download",
+]
+exclude = []
+requires_admin = true
+process_check = []
+service_hook = ["wuauserv", "bits"]
+resolver = "glob_path"
+notes = "Stops Windows Update (wuauserv) and BITS briefly, clears downloaded update cache, and restarts services."
+
+# --- Shallow Signature Discovery (AppData & MSIX EBWebView) ---
+
+[[rules]]
+id = "signature-discovery"
+name = "App & Updater Cache Discovery"
+tier = 1
+category = "Discovery"
+targets = [
+    "%LOCALAPPDATA%",
+    "%APPDATA%",
+    "%LOCALAPPDATA%\\Packages\\*\\LocalState",
+]
+exclude = []
+requires_admin = false
+process_check = []
+service_hook = []
+resolver = "signature_discovery"
+notes = "Shallow scan (depths 1-4) for *-updater, EBWebView, webview2, CefCache, CachedExtensionVSIXs, CachedData, Crashpad, and safe Chromium/Electron cache subdirs."
+
+# --- GPU Caches ---
+
+[[rules]]
+id = "nvidia-gpu-caches"
+name = "NVIDIA Shader & CEF Caches"
+tier = 1
+category = "GPU"
+targets = [
+    "%LOCALAPPDATA%\\NVIDIA\\DXCache",
+    "%LOCALAPPDATA%\\NVIDIA\\GLCache",
+    "%LOCALAPPDATA%\\NVIDIA\\OptixCache",
+    "%LOCALAPPDATA%\\NVIDIA Corporation\\NV_Cache",
+    "%LOCALAPPDATA%\\NVIDIA Corporation\\NVIDIA app\\CefCache",
+    "%LOCALAPPDATA%\\NVIDIA Corporation\\NVIDIA Overlay\\CefCache",
+    "%APPDATA%\\NVIDIA\\ComputeCache",
+]
+exclude = []
+requires_admin = false
+process_check = []
+service_hook = []
+resolver = "glob_path"
+notes = "Compiled GPU shader and overlay caches. Rebuilt automatically on launch."
+
+# --- Package & Build Caches ---
+
+[[rules]]
+id = "bun-cache"
+name = "Bun Package Cache"
+tier = 1
+category = "Dev"
+targets = [
+    "%USERPROFILE%\\.bun\\install\\cache",
+]
+exclude = []
+requires_admin = false
+process_check = ["bun.exe"]
+service_hook = []
+resolver = "glob_path"
+notes = "Cached Bun package tarballs."
+
+[[rules]]
+id = "npm-cache"
+name = "npm Cache"
+tier = 1
+category = "Dev"
+targets = [
+    "%LOCALAPPDATA%\\npm-cache",
+    "%APPDATA%\\npm-cache",
+]
+exclude = []
+requires_admin = false
+process_check = []
+service_hook = []
+resolver = "glob_path"
+notes = "Cached npm tarballs and npx temp packages."
+
+[[rules]]
+id = "gradle-cache"
+name = "Gradle Build Cache"
+tier = 1
+category = "Dev"
+targets = [
+    "%USERPROFILE%\\.gradle\\caches",
+    "%USERPROFILE%\\.gradle\\wrapper\\dists",
+]
+exclude = []
+requires_admin = false
+process_check = ["java.exe"]
+service_hook = []
+resolver = "glob_path"
+notes = "Downloaded Gradle dependencies and wrapper archives."
+
+[[rules]]
+id = "cargo-cache"
+name = "Cargo Registry & Git Cache"
+tier = 1
+category = "Dev"
+targets = [
+    "%USERPROFILE%\\.cargo\\registry\\cache",
+    "%USERPROFILE%\\.cargo\\registry\\src",
+    "%USERPROFILE%\\.cargo\\git\\db",
+    "%USERPROFILE%\\.cargo\\git\\checkouts",
+]
+exclude = [
+    "%USERPROFILE%\\.cargo\\bin",
+]
+requires_admin = false
+process_check = ["cargo.exe", "rustc.exe"]
+service_hook = []
+resolver = "glob_path"
+notes = "Downloaded Cargo crate archives, unpacked sources, and git checkouts. .cargo\\bin is hard-blocked."
+
+[[rules]]
+id = "uv-cache"
+name = "Python uv Cache"
+tier = 1
+category = "Dev"
+targets = [
+    "%LOCALAPPDATA%\\uv\\cache",
+]
+exclude = []
+requires_admin = false
+process_check = ["uv.exe"]
+service_hook = []
+resolver = "glob_path"
+notes = "Cached Python wheels and uv build artifacts."
+
+[[rules]]
+id = "nuget-cache"
+name = "NuGet Package Cache"
+tier = 1
+category = "Dev"
+targets = [
+    "%USERPROFILE%\\.nuget\\packages",
+    "%LOCALAPPDATA%\\NuGet\\v3-cache",
+    "%LOCALAPPDATA%\\NuGet\\http-cache",
+]
+exclude = []
+requires_admin = false
+process_check = ["dotnet.exe"]
+service_hook = []
+resolver = "glob_path"
+notes = "Cached .NET NuGet packages and HTTP feeds."
+
+[[rules]]
+id = "pip-cache"
+name = "Python pip Cache"
+tier = 1
+category = "Dev"
+targets = [
+    "%LOCALAPPDATA%\\pip\\Cache",
+]
+exclude = []
+requires_admin = false
+process_check = []
+service_hook = []
+resolver = "glob_path"
+notes = "Cached pip wheels and HTTP responses."
+
+[[rules]]
+id = "composer-cache"
+name = "PHP Composer Cache"
+tier = 1
+category = "Dev"
+targets = [
+    "%LOCALAPPDATA%\\Composer\\cache",
+    "%LOCALAPPDATA%\\Composer\\files",
+]
+exclude = []
+requires_admin = false
+process_check = []
+service_hook = []
+resolver = "glob_path"
+notes = "Cached Composer packages and repo metadata."
+
+[[rules]]
+id = "poetry-cache"
+name = "Python Poetry Cache"
+tier = 1
+category = "Dev"
+targets = [
+    "%LOCALAPPDATA%\\pypoetry\\Cache",
+]
+exclude = []
+requires_admin = false
+process_check = []
+service_hook = []
+resolver = "glob_path"
+notes = "Cached Poetry wheels and artifacts."
+
+[[rules]]
+id = "playwright-browsers"
+name = "Playwright Browser Binaries"
+tier = 1
+category = "Dev"
+targets = [
+    "%LOCALAPPDATA%\\ms-playwright",
+]
+exclude = []
+requires_admin = false
+process_check = []
+service_hook = []
+resolver = "glob_path"
+notes = "Downloaded headless browser binaries; re-downloadable via playwright install."
+
+[[rules]]
+id = "electron-download-cache"
+name = "Electron Download Cache"
+tier = 1
+category = "Dev"
+targets = [
+    "%LOCALAPPDATA%\\electron\\Cache",
+    "%LOCALAPPDATA%\\electron-builder\\Cache",
+]
+exclude = []
+requires_admin = false
+process_check = []
+service_hook = []
+resolver = "glob_path"
+notes = "Cached Electron zip distributions and builder tooling."
+
+# --- App, IDE & AI Tool Caches ---
+
+[[rules]]
+id = "vscode-caches"
+name = "VS Code Caches"
+tier = 1
+category = "IDE"
+targets = [
+    "%APPDATA%\\Code\\CachedExtensionVSIXs",
+    "%APPDATA%\\Code\\CachedData",
+    "%APPDATA%\\Code\\Cache",
+    "%APPDATA%\\Code\\Code Cache",
+    "%APPDATA%\\Code\\GPUCache",
+    "%APPDATA%\\Code\\User\\workspaceStorage",
+    "%APPDATA%\\Code\\Crashpad",
+]
+exclude = []
+requires_admin = false
+process_check = ["Code.exe"]
+service_hook = []
+resolver = "glob_path"
+notes = "Extension VSIX backups, V8 bytecode, GPU, and workspace storage caches."
+
+[[rules]]
+id = "vscode-cpptools-ipch"
+name = "VS Code C++ IntelliSense Cache"
+tier = 1
+category = "IDE"
+targets = [
+    "%LOCALAPPDATA%\\Microsoft\\vscode-cpptools\\ipch",
+]
+exclude = []
+requires_admin = false
+process_check = ["Code.exe", "cpptools.exe"]
+service_hook = []
+resolver = "glob_path"
+notes = "Pre-compiled IntelliSense headers. Rebuilt automatically."
+
+[[rules]]
+id = "t3code-caches"
+name = "T3 Code Caches & Logs"
+tier = 1
+category = "IDE"
+targets = [
+    "%USERPROFILE%\\.t3\\caches",
+    "%USERPROFILE%\\.t3\\logs",
+    "%USERPROFILE%\\.t3\\userdata\\logs",
+    "%APPDATA%\\t3code-v2\\Cache",
+    "%APPDATA%\\t3code-v2\\Code Cache",
+    "%APPDATA%\\t3code-v2\\GPUCache",
+    "%APPDATA%\\t3code-v2\\Crashpad",
+    "%LOCALAPPDATA%\\t3code-v2\\Cache",
+    "%LOCALAPPDATA%\\t3code-v2\\Code Cache",
+    "%LOCALAPPDATA%\\t3code-v2\\GPUCache",
+    "%LOCALAPPDATA%\\t3code-v2-updater",
+]
+exclude = [
+    "%USERPROFILE%\\.t3\\userdata\\statev2.sqlite",
+    "%USERPROFILE%\\.t3\\userdata\\providers\\antigravity",
+]
+requires_admin = false
+process_check = ["t3code.exe", "T3 Code.exe"]
+service_hook = []
+resolver = "glob_path"
+notes = "T3 Code caches and logs only. .t3\\userdata\\state* and providers\\antigravity are hard-blocked."
+
+[[rules]]
+id = "t3code-old-wsl-runtime"
+name = "T3 Code Old WSL Runtimes"
+tier = 1
+category = "Versions"
+targets = [
+    "%USERPROFILE%\\.t3\\wsl-runtime",
+    "%LOCALAPPDATA%\\t3code-v2\\wsl-runtime",
+]
+exclude = []
+requires_admin = false
+process_check = []
+service_hook = []
+resolver = "keep_newest"
+notes = "Keeps the newest / symlinked WSL runtime version and flags older siblings."
+
+[[rules]]
+id = "antigravity-caches"
+name = "Antigravity & Antigravity IDE Caches"
+tier = 1
+category = "IDE"
+targets = [
+    "%APPDATA%\\Antigravity\\CachedData",
+    "%APPDATA%\\Antigravity\\CachedExtensionVSIXs",
+    "%APPDATA%\\Antigravity\\Crashpad",
+    "%APPDATA%\\Antigravity\\Cache",
+    "%APPDATA%\\Antigravity\\Code Cache",
+    "%APPDATA%\\Antigravity\\GPUCache",
+    "%APPDATA%\\Antigravity IDE\\CachedData",
+    "%APPDATA%\\Antigravity IDE\\CachedExtensionVSIXs",
+    "%APPDATA%\\Antigravity IDE\\Crashpad",
+    "%APPDATA%\\Antigravity IDE\\Cache",
+    "%APPDATA%\\Antigravity IDE\\Code Cache",
+    "%APPDATA%\\Antigravity IDE\\GPUCache",
+    "%USERPROFILE%\\.gemini\\antigravity-browser-profile\\*\\Cache",
+    "%LOCALAPPDATA%\\antigravity-updater",
+]
+exclude = []
+requires_admin = false
+process_check = ["Antigravity.exe"]
+service_hook = []
+resolver = "glob_path"
+notes = "Antigravity IDE extension, bytecode, crashpad, browser profile Cache, and Electron caches."
+
+[[rules]]
+id = "claude-desktop-caches"
+name = "Claude Desktop Caches"
+tier = 1
+category = "AI"
+targets = [
+    "%APPDATA%\\Claude\\Shared Dictionary\\cache",
+    "%APPDATA%\\Claude\\Cache",
+    "%APPDATA%\\Claude\\Code Cache",
+    "%APPDATA%\\Claude\\GPUCache",
+    "%APPDATA%\\Claude\\Crashpad",
+    "%LOCALAPPDATA%\\AnthropicClaude\\packages",
+    "%LOCALAPPDATA%\\claude-updater",
+]
+exclude = [
+    "%USERPROFILE%\\.claude\\projects",
+]
+requires_admin = false
+process_check = ["claude.exe", "Claude.exe"]
+service_hook = []
+resolver = "glob_path"
+notes = "Claude Desktop web/GPU/dictionary caches only. .claude\\projects is hard-blocked."
+
+[[rules]]
+id = "hermes-caches"
+name = "Hermes Caches"
+tier = 1
+category = "AI"
+targets = [
+    "%USERPROFILE%\\.hermes\\cache",
+    "%USERPROFILE%\\.hermes\\.cache",
+    "%LOCALAPPDATA%\\Hermes\\Cache",
+    "%LOCALAPPDATA%\\hermes\\cache",
+    "%LOCALAPPDATA%\\hermes\\hermes-agent\\.cache",
+]
+exclude = []
+requires_admin = false
+process_check = []
+service_hook = []
+resolver = "glob_path"
+notes = "Hermes agent temporary and HTTP caches only. config.yaml and SOUL.md are hard-blocked."
+
+[[rules]]
+id = "gather-caches"
+name = "Gather App Caches"
+tier = 1
+category = "Apps"
+targets = [
+    "%APPDATA%\\gather\\smooth-cache",
+    "%APPDATA%\\gather\\thumbs",
+    "%APPDATA%\\gather\\offline-thumbs",
+    "%APPDATA%\\gather\\electron\\Cache",
+    "%APPDATA%\\gather\\electron\\Code Cache",
+    "%APPDATA%\\gather\\electron\\GPUCache",
+    "%USERPROFILE%\\.gather\\smooth-cache",
+    "%USERPROFILE%\\.gather\\thumbs",
+    "%USERPROFILE%\\.gather\\offline-thumbs",
+    "%USERPROFILE%\\.gather\\electron\\Cache",
+]
+exclude = []
+requires_admin = false
+process_check = ["Gather.exe"]
+service_hook = []
+resolver = "glob_path"
+notes = "Explicit Gather thumbnail/smooth/Electron caches only. Gather DB, offline.json, and config files are hard-blocked."
+
+[[rules]]
+id = "misc-app-caches"
+name = "DeepL, Herd & CometUpdater Caches"
+tier = 1
+category = "Apps"
+targets = [
+    "%LOCALAPPDATA%\\DeepL_SE\\cache",
+    "%APPDATA%\\Herd\\Cache",
+    "%LOCALAPPDATA%\\Perplexity\\CometUpdater",
+    "D:\\tmp",
+]
+exclude = []
+requires_admin = false
+process_check = []
+service_hook = []
+resolver = "glob_path"
+notes = "Safe caches for DeepL, Herd, Perplexity CometUpdater, and D:\\tmp."
+
+# --- Older Tool Versions (keep_newest) ---
+
+[[rules]]
+id = "claude-cli-old-versions"
+name = "Old Claude CLI Versions"
+tier = 1
+category = "Versions"
+targets = [
+    "%USERPROFILE%\\.local\\share\\claude\\versions",
+    "%LOCALAPPDATA%\\claude\\versions",
+]
+exclude = []
+requires_admin = false
+process_check = ["claude.exe"]
+service_hook = []
+resolver = "keep_newest"
+notes = "Keeps the highest SemVer / active symlinked Claude CLI binary and removes older versions."
+
+[[rules]]
+id = "factory-droid-old-versions"
+name = "Old Factory Droid Versions"
+tier = 1
+category = "Versions"
+targets = [
+    "%USERPROFILE%\\.factory\\bin\\versions",
+    "%LOCALAPPDATA%\\factory-droid\\versions",
+    "%USERPROFILE%\\.factory-droid\\versions",
+]
+exclude = []
+requires_admin = false
+process_check = ["droid.exe"]
+service_hook = []
+resolver = "keep_newest"
+notes = "Keeps the newest / active Factory Droid version and flags older siblings."
+
+[[rules]]
+id = "codex-old-runtimes"
+name = "Old Codex Runtimes & Releases"
+tier = 1
+category = "Versions"
+targets = [
+    "%USERPROFILE%\\.codex\\packages\\app-server-daemon\\releases",
+    "%USERPROFILE%\\.codex\\runtimes",
+    "%USERPROFILE%\\.codex\\releases",
+    "%LOCALAPPDATA%\\codex\\runtimes",
+    "%LOCALAPPDATA%\\codex\\releases",
+]
+exclude = [
+    "%USERPROFILE%\\.codex\\sessions",
+]
+requires_admin = false
+process_check = ["codex.exe"]
+service_hook = []
+resolver = "keep_newest"
+notes = "Keeps the newest Codex runtime/release only. .codex\\sessions is hard-blocked."
+
+[[rules]]
+id = "codex-previous-runtimes"
+name = "Old Codex Previous & Install Runtimes"
+tier = 1
+category = "Versions"
+targets = [
+    "%USERPROFILE%\\.cache\\codex-runtimes\\*.previous-*",
+    "%USERPROFILE%\\.cache\\codex-runtimes\\codex-runtime-install-*",
+]
+exclude = [
+    "%USERPROFILE%\\.cache\\codex-runtimes\\codex-primary-runtime",
+]
+requires_admin = false
+process_check = ["codex.exe"]
+service_hook = []
+resolver = "glob_path"
+notes = "Leftover Codex previous/staging runtimes. Keeps codex-primary-runtime untouched."
+
+[[rules]]
+id = "kiro-cli-old-versions"
+name = "Old Kiro CLI Binaries"
+tier = 1
+category = "Versions"
+targets = [
+    "%LOCALAPPDATA%\\Kiro-Cli\\run\\chat-cli-*.exe",
+]
+exclude = []
+requires_admin = false
+process_check = ["kiro.exe"]
+service_hook = []
+resolver = "keep_newest"
+notes = "Keeps the newest Kiro chat-cli binary and removes older versioned executables."
+
+[[rules]]
+id = "antigravity-old-binaries"
+name = "Old Antigravity CLI Backups (agy.*.old)"
+tier = 1
+category = "Versions"
+targets = [
+    "%LOCALAPPDATA%\\Programs\\Antigravity\\agy.*.old",
+    "%LOCALAPPDATA%\\antigravity\\agy.*.old",
+    "%USERPROFILE%\\.local\\bin\\agy.*.old",
+]
+exclude = []
+requires_admin = false
+process_check = []
+service_hook = []
+resolver = "keep_newest"
+notes = "Keeps the newest agy backup entry if multiple exist; clears older .old binaries."
+
+[[rules]]
+id = "rustup-old-toolchains"
+name = "Old Rust Toolchains"
+tier = 1
+category = "Versions"
+targets = [
+    "%USERPROFILE%\\.rustup\\toolchains",
+]
+exclude = []
+requires_admin = false
+process_check = ["rustc.exe", "cargo.exe"]
+service_hook = []
+resolver = "keep_newest"
+notes = "Keeps the newest Rust toolchain version (check before cleaning if you pin older toolchains)."
+
+# --- Browser & WebView Caches (Safe Subdirs Only) ---
+
+[[rules]]
+id = "brave-cache"
+name = "Brave Browser Cache"
+tier = 1
+category = "Browser"
+targets = [
+    "%LOCALAPPDATA%\\BraveSoftware\\Brave-Browser\\User Data\\*\\Cache",
+    "%LOCALAPPDATA%\\BraveSoftware\\Brave-Browser\\User Data\\*\\Code Cache",
+    "%LOCALAPPDATA%\\BraveSoftware\\Brave-Browser\\User Data\\*\\GPUCache",
+    "%LOCALAPPDATA%\\BraveSoftware\\Brave-Browser\\User Data\\*\\Service Worker\\CacheStorage",
+    "%LOCALAPPDATA%\\BraveSoftware\\Brave-Browser\\User Data\\component_crx_cache",
+]
+exclude = []
+requires_admin = false
+process_check = ["brave.exe"]
+service_hook = []
+resolver = "glob_path"
+notes = "Safe cache subdirectories and component_crx_cache only. Cookies, logins, bookmarks, IndexedDB, and Local Storage are hard-blocked."
+
+[[rules]]
+id = "chrome-cache"
+name = "Google Chrome Cache"
+tier = 1
+category = "Browser"
+targets = [
+    "%LOCALAPPDATA%\\Google\\Chrome\\User Data\\*\\Cache",
+    "%LOCALAPPDATA%\\Google\\Chrome\\User Data\\*\\Code Cache",
+    "%LOCALAPPDATA%\\Google\\Chrome\\User Data\\*\\GPUCache",
+    "%LOCALAPPDATA%\\Google\\Chrome\\User Data\\*\\Service Worker\\CacheStorage",
+]
+exclude = []
+requires_admin = false
+process_check = ["chrome.exe"]
+service_hook = []
+resolver = "glob_path"
+notes = "Safe cache subdirectories only. Cookies, logins, bookmarks, IndexedDB, and Local Storage are hard-blocked."
+
+[[rules]]
+id = "firefox-cache"
+name = "Firefox Cache (cache2)"
+tier = 1
+category = "Browser"
+targets = [
+    "%LOCALAPPDATA%\\Mozilla\\Firefox\\Profiles\\*\\cache2",
+    "%LOCALAPPDATA%\\Mozilla\\Firefox\\Profiles\\*\\startupCache",
+]
+exclude = []
+requires_admin = false
+process_check = ["firefox.exe"]
+service_hook = []
+resolver = "glob_path"
+notes = "Firefox cache2 and startupCache only. Profiles, cookies, and logins are untouched."
+
+[[rules]]
+id = "comet-cache"
+name = "Comet Browser Cache"
+tier = 1
+category = "Browser"
+targets = [
+    "%LOCALAPPDATA%\\Perplexity\\Comet\\User Data\\*\\Cache",
+    "%LOCALAPPDATA%\\Perplexity\\Comet\\User Data\\*\\Code Cache",
+    "%LOCALAPPDATA%\\Perplexity\\Comet\\User Data\\*\\GPUCache",
+    "%LOCALAPPDATA%\\Perplexity\\Comet\\User Data\\*\\Service Worker\\CacheStorage",
+]
+exclude = []
+requires_admin = false
+process_check = ["comet.exe"]
+service_hook = []
+resolver = "glob_path"
+notes = "Comet browser safe cache subdirectories only."
+
+[[rules]]
+id = "teams-webview-cache"
+name = "Microsoft Teams LocalCache"
+tier = 1
+category = "Apps"
+targets = [
+    "%LOCALAPPDATA%\\Packages\\MSTeams_8wekyb3d8bbwe\\LocalCache",
+    "%APPDATA%\\Microsoft\\Teams\\Cache",
+    "%APPDATA%\\Microsoft\\Teams\\Code Cache",
+    "%APPDATA%\\Microsoft\\Teams\\GPUCache",
+]
+exclude = []
+requires_admin = false
+process_check = ["ms-teams.exe", "Teams.exe"]
+service_hook = []
+resolver = "glob_path"
+notes = "Verified rebuildable Teams cache (explicit carve-out; WhatsAppDesktop and Codex LocalCache remain hard-blocked)."
+
+[[rules]]
+id = "webview-system-caches"
+name = "Outlook, Office, Acrobat, PC Manager, Zoom & MSIX WebView Caches"
+tier = 1
+category = "Apps"
+targets = [
+    "%LOCALAPPDATA%\\Microsoft\\Olk\\EBWebView",
+    "%LOCALAPPDATA%\\Microsoft\\Office\\16.0\\Wef\\webview2",
+    "%LOCALAPPDATA%\\Adobe\\Acrobat\\AVWebview2",
+    "%LOCALAPPDATA%\\Adobe\\Acrobat\\*\\AVWebview2",
+    "%LOCALAPPDATA%\\PC Manager Store\\webview2",
+    "%LOCALAPPDATA%\\Microsoft\\Windows PC Manager\\webview2",
+    "%LOCALAPPDATA%\\Zoom\\data\\WebviewCacheX64",
+    "%APPDATA%\\Zoom\\data\\WebviewCacheX64",
+    "%LOCALAPPDATA%\\Packages\\MicrosoftWindows.Client.CBS_*\\LocalState\\EBWebView",
+    "%LOCALAPPDATA%\\Packages\\MicrosoftWindows.Client.CBS_*\\LocalState\\UDF\\EBWebView",
+    "%LOCALAPPDATA%\\Packages\\E046963F.LenovoCompanion_*\\LocalState\\EBWebView",
+    "%LOCALAPPDATA%\\Packages\\E046963F.LenovoCompanion_*\\LocalState\\UDF\\EBWebView",
+    "%LOCALAPPDATA%\\Packages\\Clipchamp.Clipchamp_*\\LocalState\\EBWebView",
+    "%LOCALAPPDATA%\\Packages\\Clipchamp.Clipchamp_*\\LocalState\\UDF\\EBWebView",
+    "%LOCALAPPDATA%\\Packages\\MicrosoftWindows.Client.WebExperience_*\\LocalState\\EBWebView",
+    "%LOCALAPPDATA%\\Packages\\MicrosoftWindows.Client.WebExperience_*\\LocalState\\UDF\\EBWebView",
+    "%LOCALAPPDATA%\\Packages\\Microsoft.Windows.Photos_*\\LocalState\\EBWebView",
+    "%LOCALAPPDATA%\\Packages\\Microsoft.Windows.Photos_*\\LocalState\\UDF\\EBWebView",
+]
+exclude = []
+requires_admin = false
+process_check = []
+service_hook = []
+resolver = "glob_path"
+notes = "Safe WebView2 / EBWebView caches for Outlook, Office, Acrobat, PC Manager, Zoom, and MSIX apps."
+
+# --- Gaming, Media & Chat ---
+
+[[rules]]
+id = "riot-client-caches"
+name = "Riot Client Caches"
+tier = 1
+category = "Gaming"
+targets = [
+    "%APPDATA%\\Riot Client\\Cache",
+    "%APPDATA%\\riot-client-ux\\Cache",
+    "%LOCALAPPDATA%\\Riot Games\\Riot Client\\Data\\Logs",
+    "%LOCALAPPDATA%\\Riot Games\\Riot Client\\Cache",
+    "%LOCALAPPDATA%\\Riot Games\\Riot Client\\Crashes",
+    "%LOCALAPPDATA%\\Riot Games\\*\\Logs",
+]
+exclude = []
+requires_admin = false
+process_check = ["RiotClientServices.exe"]
+service_hook = []
+resolver = "glob_path"
+notes = "Riot Client logs, crash dumps, and HTTP cache."
+
+[[rules]]
+id = "steam-htmlcache"
+name = "Steam HTML & Web Cache"
+tier = 1
+category = "Gaming"
+targets = [
+    "%LOCALAPPDATA%\\Steam\\htmlcache",
+    "%PROGRAMFILES(X86)%\\Steam\\appcache\\httpcache",
+]
+exclude = []
+requires_admin = false
+process_check = ["steam.exe"]
+service_hook = []
+resolver = "glob_path"
+notes = "Steam embedded browser HTML/HTTP cache."
+
+[[rules]]
+id = "discord-caches"
+name = "Discord Caches"
+tier = 1
+category = "Chat"
+targets = [
+    "%APPDATA%\\discord\\Cache",
+    "%APPDATA%\\discord\\Code Cache",
+    "%APPDATA%\\discord\\GPUCache",
+    "%APPDATA%\\discord\\Crashpad",
+]
+exclude = []
+requires_admin = false
+process_check = ["Discord.exe"]
+service_hook = []
+resolver = "glob_path"
+notes = "Discord Electron cache, code cache, GPU cache, and crash dumps."
+
+[[rules]]
+id = "spotify-caches"
+name = "Spotify Cache & Updates"
+tier = 1
+category = "Media"
+targets = [
+    "%LOCALAPPDATA%\\Spotify\\Default\\Cache",
+    "%LOCALAPPDATA%\\Spotify\\Browser\\Cache",
+    "%LOCALAPPDATA%\\Spotify\\Browser\\Code Cache",
+    "%LOCALAPPDATA%\\Spotify\\Update",
+]
+exclude = []
+requires_admin = false
+process_check = ["Spotify.exe"]
+service_hook = []
+resolver = "glob_path"
+notes = "Spotify browser cache and staged updates (offline streaming Data is separate in Tier 2)."
+
+[[rules]]
+id = "cognosphere-hyp-cache"
+name = "HoYoPlay / Cognosphere HYP Cache"
+tier = 1
+category = "Gaming"
+targets = [
+    "%LOCALAPPDATA%\\Cognosphere\\HYP\\*\\Cache",
+    "%LOCALAPPDATA%\\Cognosphere\\HYP\\*\\webCaches",
+    "%APPDATA%\\Cognosphere\\HYP\\*\\logs",
+    "%APPDATA%\\Cognosphere\\HYP\\*\\fedata\\Cache",
+]
+exclude = []
+requires_admin = false
+process_check = ["HYP.exe"]
+service_hook = []
+resolver = "glob_path"
+notes = "HoYoPlay launcher web caches and logs."
+
+[[rules]]
+id = "d-drive-game-caches"
+name = "D: Game WebCaches & Logs"
+tier = 1
+category = "Gaming"
+targets = [
+    "D:\\Program Files\\Star Rail\\Games\\StarRail_Data\\webCaches",
+    "D:\\Program Files\\Genshin Impact\\Genshin Impact game\\GenshinImpact_Data\\webCaches",
+    "D:\\Program Files\\Wuthering Waves\\Wuthering Waves Game\\Client\\Saved\\Logs",
+    "D:\\Games\\Star Rail\\Games\\StarRail_Data\\webCaches",
+    "D:\\Games\\Genshin Impact\\GenshinImpact_Data\\webCaches",
+    "D:\\Games\\Wuthering Waves\\Wuthering Waves Game\\Client\\Saved\\Logs",
+]
+exclude = []
+requires_admin = true
+process_check = ["StarRail.exe", "GenshinImpact.exe", "Client-Win64-Shipping.exe"]
+service_hook = []
+resolver = "glob_path"
+notes = "Web caches and logs for Star Rail, Genshin Impact, and Wuthering Waves on D: (usually requires Admin under D:\\Program Files)."
+
+[[rules]]
+id = "star-rail-update-program"
+name = "Star Rail updateProgram Cache"
+tier = 1
+category = "Gaming"
+targets = [
+    "D:\\Program Files\\Star Rail\\updateProgram",
+    "D:\\Games\\Star Rail\\Games\\updateProgram",
+]
+exclude = []
+requires_admin = true
+process_check = ["StarRail.exe", "HYP.exe"]
+service_hook = []
+resolver = "glob_path"
+notes = "Leftover Star Rail updater binaries (requires Admin under D:\\Program Files)."
+
+# --- WSL Read-Only VHDX Report ---
+
+[[rules]]
+id = "wsl-vhdx-report"
+name = "WSL Virtual Disks (.vhdx Report)"
+tier = 1
+category = "WSL"
+targets = [
+    "%LOCALAPPDATA%\\Packages\\*\\LocalState\\ext4.vhdx",
+    "%LOCALAPPDATA%\\Docker\\wsl\\disk\\docker_data.vhdx",
+    "%LOCALAPPDATA%\\Docker\\wsl\\data\\ext4.vhdx",
+    "%LOCALAPPDATA%\\wsl\\*\\ext4.vhdx",
+    "D:\\DockerData\\DockerDesktopWSL\\disk\\docker_data.vhdx",
+]
+exclude = []
+requires_admin = false
+process_check = []
+service_hook = []
+resolver = "wsl_report"
+notes = "Read-only report of WSL/Docker .vhdx sizes. Never deleted or auto-compacted (use wsl --export/--import or docker system prune -a manually)."
+
+# =============================================================================
+# TIER 2 — Semi-safe or manual review (default unchecked)
+# =============================================================================
+
+[[rules]]
+id = "downloads-folder"
+name = "Downloads Folder (Manual Review)"
+tier = 2
+category = "User"
+targets = [
+    "%USERPROFILE%\\Downloads",
+]
+exclude = []
+requires_admin = false
+process_check = []
+service_hook = []
+resolver = "glob_path"
+notes = "User Downloads folder. Unchecked by default — review contents before deleting!"
+
+[[rules]]
+id = "wsl-caches-opt-in"
+name = "WSL Internal Caches (Opt-in Guide)"
+tier = 2
+category = "WSL"
+targets = []
+exclude = []
+requires_admin = false
+process_check = []
+service_hook = []
+resolver = "wsl_report"
+notes = "Opt-in WSL commands (run manually via wsl.exe / wsl -u root --): npm cache clean --force; rm -rf ~/.npm/_npx ~/.cache/uv ~/.t3/logs; journalctl --vacuum-size=50M; apt-get clean. Never deletes .vhdx."
+
+[[rules]]
+id = "ai-model-caches"
+name = "AI & ML Model Caches"
+tier = 2
+category = "AI"
+targets = [
+    "%USERPROFILE%\\FlowframesData",
+    "%LOCALAPPDATA%\\FlowframesData",
+    "%APPDATA%\\FlowframesData",
+    "C:\\ProgramData\\NVIDIA\\NGX",
+    "%USERPROFILE%\\.t3\\userdata\\speech",
+    "%USERPROFILE%\\.cache\\rheopulse_models",
+    "%APPDATA%\\Claude\\vm_bundles",
+]
+exclude = []
+requires_admin = true
+process_check = []
+service_hook = []
+resolver = "glob_path"
+notes = "Large downloaded AI/ONNX/speech/NGX/Claude VM bundles. Re-downloading may be slow."
+
+[[rules]]
+id = "spotify-offline-data"
+name = "Spotify Offline & Streaming Data"
+tier = 2
+category = "Media"
+targets = [
+    "%LOCALAPPDATA%\\Spotify\\Data",
+]
+exclude = []
+requires_admin = false
+process_check = ["Spotify.exe"]
+service_hook = []
+resolver = "glob_path"
+notes = "Offline downloaded tracks and streaming audio cache. Spotify will re-download needed tracks."
+
+[[rules]]
+id = "kiro-cli-cache"
+name = "Kiro CLI Data & Cache"
+tier = 2
+category = "Dev"
+targets = [
+    "%LOCALAPPDATA%\\Kiro-Cli",
+    "%USERPROFILE%\\.kiro\\cache",
+]
+exclude = []
+requires_admin = false
+process_check = ["kiro.exe"]
+service_hook = []
+resolver = "glob_path"
+notes = "Kiro CLI cached assets and runtimes."
+
+[[rules]]
+id = "opencode-cache"
+name = "Opencode Cache"
+tier = 2
+category = "Dev"
+targets = [
+    "%LOCALAPPDATA%\\opencode\\cache",
+    "%USERPROFILE%\\.cache\\opencode",
+    "%USERPROFILE%\\.opencode\\cache",
+]
+exclude = []
+requires_admin = false
+process_check = ["opencode.exe"]
+service_hook = []
+resolver = "glob_path"
+notes = "Opencode cached assets and runtime files."
+
+[[rules]]
+id = "android-emulator"
+name = "Android Emulator & System Images"
+tier = 2
+category = "Dev"
+targets = [
+    "%LOCALAPPDATA%\\Android\\Sdk\\system-images",
+    "%LOCALAPPDATA%\\Android\\Sdk\\emulator",
+    "%USERPROFILE%\\.android\\avd",
+]
+exclude = []
+requires_admin = false
+process_check = ["qemu-system-x86_64.exe", "emulator.exe"]
+service_hook = []
+resolver = "glob_path"
+notes = "Android emulator binaries, AVD disks, and system images (safe if not running emulator E2E tests)."
+
+[[rules]]
+id = "android-ndk"
+name = "Android NDK (Warn: Local APK Builds)"
+tier = 2
+category = "Dev"
+targets = [
+    "%LOCALAPPDATA%\\Android\\Sdk\\ndk",
+]
+exclude = []
+requires_admin = false
+process_check = []
+service_hook = []
+resolver = "glob_path"
+notes = "Large Android NDK toolchains (~2+ GB). Warning: required if you compile native Android APKs locally!"
+
+[[rules]]
+id = "wsl-blender-cache"
+name = "Blender Cache (Windows & WSL)"
+tier = 2
+category = "Media"
+targets = [
+    "%LOCALAPPDATA%\\Blender Foundation\\Blender\\Cache",
+    "%APPDATA%\\Blender Foundation\\Blender\\*\\cache",
+]
+exclude = []
+requires_admin = false
+process_check = ["blender.exe"]
+service_hook = []
+resolver = "glob_path"
+notes = "Blender render/shader caches (WSL ~/opt/blender-* can be reviewed manually via wsl.exe)."
+
+[[rules]]
+id = "grabberx-gather-caches"
+name = "GrabberX Mirrors & Gather Extended Caches"
+tier = 2
+category = "Apps"
+targets = [
+    "C:\\gx",
+    "D:\\gxb",
+    "D:\\Photos\\grabber_cache",
+    "%USERPROFILE%\\.gather\\cache",
+    "%USERPROFILE%\\.gather\\media-cache",
+    "%USERPROFILE%\\.gather\\temp",
+    "%LOCALAPPDATA%\\GrabberX\\cache",
+]
+exclude = []
+requires_admin = false
+process_check = ["GrabberX.exe", "Gather.exe"]
+service_hook = []
+resolver = "glob_path"
+notes = "GrabberX build mirrors and extended caches (verify gather\\offline.json enabled:false before clearing grabber_cache). Gather DB/config and D:\\Photos\\scrapper are hard-blocked."
+
+[[rules]]
+id = "project-build-artifacts"
+name = "Project Build Artifacts (node_modules, .next, .venv, target)"
+tier = 2
+category = "Dev"
+targets = [
+    "D:\\Coding\\*\\node_modules",
+    "D:\\Coding\\*\\.next",
+    "D:\\Coding\\*\\.venv",
+    "D:\\Coding\\*\\target",
+    "%USERPROFILE%\\Projects\\*\\node_modules",
+    "%USERPROFILE%\\Projects\\*\\.next",
+    "%USERPROFILE%\\Projects\\*\\.venv",
+    "%USERPROFILE%\\Projects\\*\\target",
+]
+exclude = []
+requires_admin = false
+process_check = []
+service_hook = []
+resolver = "glob_path"
+notes = "Recreateable project dependency/build folders. Unchecked by default — review before deleting active projects."

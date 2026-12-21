@@ -1,0 +1,483 @@
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+
+use crate::core::blocklist::{normalize_for_match, HardBlocklist};
+use crate::core::fs_win32::{
+    file_size_exact, get_attributes, is_reparse_point, measure_path, read_dir_win32,
+    resolve_reparse_target, DirEntryInfo,
+};
+
+pub const DEFAULT_RADAR_THRESHOLD_BYTES: u64 = 500 * 1024 * 1024; // 500 MB
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct VersionKey {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    extra: u64,
+    /// Stable releases sort above pre-release tags with same major.minor.patch.
+    is_release: bool,
+}
+
+fn parse_semver_key(name: &str) -> Option<VersionKey> {
+    let trimmed = name.trim();
+    // Strip common wrappers/prefixes/suffixes (`v`, `agy.`, `chat-cli-`, `.old`, `.exe`).
+    let mut core = trimmed
+        .strip_prefix("agy.")
+        .or_else(|| trimmed.strip_prefix("chat-cli-"))
+        .or_else(|| trimmed.strip_prefix("app-"))
+        .unwrap_or(trimmed);
+    core = core
+        .strip_prefix('v')
+        .or_else(|| core.strip_prefix('V'))
+        .unwrap_or(core);
+    core = core
+        .strip_suffix(".old")
+        .or_else(|| core.strip_suffix(".exe"))
+        .unwrap_or(core);
+
+    let (num_part, has_prerelease) = match core.split_once('-') {
+        Some((a, _)) => (a, true),
+        None => (core, false),
+    };
+
+    let mut nums = Vec::new();
+    for seg in num_part.split('.') {
+        if seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_digit()) {
+            break;
+        }
+        nums.push(seg.parse::<u64>().ok()?);
+    }
+
+    if nums.is_empty() {
+        return None;
+    }
+
+    Some(VersionKey {
+        major: *nums.first().unwrap_or(&0),
+        minor: *nums.get(1).unwrap_or(&0),
+        patch: *nums.get(2).unwrap_or(&0),
+        extra: *nums.get(3).unwrap_or(&0),
+        is_release: !has_prerelease,
+    })
+}
+
+fn is_pinned_runtime_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == "current"
+        || lower == "codex-primary-runtime"
+        || lower.starts_with("stable-")
+        || lower == "stable"
+}
+
+/// Resolves older sibling versions inside `parent_dir`, protecting:
+/// 1. Any sibling targeted by a symlink or junction inside `parent_dir` (e.g. `current` -> `1.2.0`),
+/// 2. The symlink/junction entry itself,
+/// 3. The highest SemVer (or newest mtime) sibling.
+pub fn resolve_keep_newest(parent_dir: &Path, blocklist: &HardBlocklist) -> Vec<PathBuf> {
+    let Ok(entries) = read_dir_win32(parent_dir) else {
+        return Vec::new();
+    };
+    if entries.len() <= 1 {
+        return Vec::new();
+    }
+
+    let mut protected_norms: HashSet<String> = HashSet::new();
+    let mut candidates: Vec<DirEntryInfo> = Vec::new();
+
+    for entry in entries {
+        if entry.is_reparse {
+            // Protect the symlink/junction itself and its resolved target sibling.
+            protected_norms.insert(normalize_for_match(&entry.path));
+            if let Some(target) = resolve_reparse_target(&entry.path) {
+                protected_norms.insert(normalize_for_match(&target));
+            }
+        } else {
+            if is_pinned_runtime_name(&entry.name) {
+                protected_norms.insert(normalize_for_match(&entry.path));
+            }
+            candidates.push(entry);
+        }
+    }
+
+    if candidates.len() <= 1 {
+        return Vec::new();
+    }
+
+    // Determine the newest candidate using SemVer first when all candidates parse, else mtime.
+    let parsed_versions: Vec<Option<VersionKey>> = candidates
+        .iter()
+        .map(|e| parse_semver_key(&e.name))
+        .collect();
+    let all_semver = parsed_versions.iter().all(|v| v.is_some());
+
+    let mut newest_idx = 0usize;
+    for i in 1..candidates.len() {
+        let is_newer = if all_semver {
+            let cur = parsed_versions[i].as_ref().unwrap();
+            let best = parsed_versions[newest_idx].as_ref().unwrap();
+            match cur.cmp(best) {
+                std::cmp::Ordering::Greater => true,
+                std::cmp::Ordering::Equal => candidates[i].mtime > candidates[newest_idx].mtime,
+                std::cmp::Ordering::Less => false,
+            }
+        } else {
+            candidates[i].mtime > candidates[newest_idx].mtime
+        };
+        if is_newer {
+            newest_idx = i;
+        }
+    }
+
+    protected_norms.insert(normalize_for_match(&candidates[newest_idx].path));
+
+    let mut removable = Vec::new();
+    for entry in candidates {
+        let norm = normalize_for_match(&entry.path);
+        if protected_norms.contains(&norm) {
+            continue;
+        }
+        let blocked = if entry.is_dir {
+            blocklist.is_blocked_for_recursive_delete(&entry.path)
+        } else {
+            blocklist.is_blocked(&entry.path)
+        };
+        if blocked.is_none() {
+            removable.push(entry.path);
+        }
+    }
+
+    removable
+}
+
+/// Resolves older entries from an explicit glob-expanded list (e.g. `agy.*.old`).
+pub fn resolve_keep_newest_entries(paths: &[PathBuf], blocklist: &HardBlocklist) -> Vec<PathBuf> {
+    if paths.len() <= 1 {
+        return Vec::new();
+    }
+
+    let mut metas: Vec<(PathBuf, String, Option<VersionKey>, u64, bool)> = Vec::new();
+    for p in paths {
+        let Some(attrs) = get_attributes(p) else {
+            continue;
+        };
+        if is_reparse_point(attrs) {
+            continue;
+        }
+        let name = p
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let ver = parse_semver_key(&name);
+        let mtime = std::fs::metadata(p)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let is_dir = (attrs & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY) != 0;
+        metas.push((p.clone(), name, ver, mtime, is_dir));
+    }
+
+    if metas.len() <= 1 {
+        return Vec::new();
+    }
+
+    let all_semver = metas.iter().all(|m| m.2.is_some());
+    let mut newest_idx = 0usize;
+    for i in 1..metas.len() {
+        let newer = if all_semver {
+            match metas[i].2.as_ref().unwrap().cmp(metas[newest_idx].2.as_ref().unwrap()) {
+                std::cmp::Ordering::Greater => true,
+                std::cmp::Ordering::Equal => metas[i].3 > metas[newest_idx].3,
+                std::cmp::Ordering::Less => false,
+            }
+        } else {
+            metas[i].3 > metas[newest_idx].3
+        };
+        if newer {
+            newest_idx = i;
+        }
+    }
+
+    let mut out = Vec::new();
+    for (i, (p, _, _, _, is_dir)) in metas.into_iter().enumerate() {
+        if i == newest_idx {
+            continue;
+        }
+        let blocked = if is_dir {
+            blocklist.is_blocked_for_recursive_delete(&p)
+        } else {
+            blocklist.is_blocked(&p)
+        };
+        if blocked.is_none() {
+            out.push(p);
+        }
+    }
+    out
+}
+
+fn is_covered(norm: &str, covered: &HashSet<String>) -> bool {
+    if covered.contains(norm) {
+        return true;
+    }
+    // Check if any covered rule target is an ancestor of this candidate.
+    for cov in covered {
+        if norm.len() > cov.len()
+            && norm.starts_with(cov)
+            && norm.as_bytes()[cov.len()] == b'\\'
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_signature_match(dir_name_lower: &str, parent_name_lower: &str) -> bool {
+    if dir_name_lower.ends_with("-updater") {
+        return true;
+    }
+    if matches!(
+        dir_name_lower,
+        "ebwebview"
+            | "webview2"
+            | "cefcache"
+            | "cachedextensionvsixs"
+            | "cacheddata"
+            | "crashpad"
+            | "cache"
+            | "code cache"
+            | "gpucache"
+    ) {
+        return true;
+    }
+    if dir_name_lower == "cachestorage" && parent_name_lower == "service worker" {
+        return true;
+    }
+    false
+}
+
+/// Scoped shallow Signature Discovery (depths 1-4) strictly inside provided roots
+/// (`%LOCALAPPDATA%`, `%APPDATA%`, `%LOCALAPPDATA%\Packages\*\LocalState`).
+/// Passes every candidate through `HardBlocklist` and deduplicates against `covered_paths`.
+pub fn discover_signatures(
+    roots: &[PathBuf],
+    covered_paths: &HashSet<String>,
+    blocklist: &HardBlocklist,
+) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut seen_norms = HashSet::new();
+
+    for root in roots {
+        if get_attributes(root).is_none() {
+            continue;
+        }
+        discover_walk(
+            root,
+            "",
+            1,
+            4,
+            covered_paths,
+            blocklist,
+            &mut seen_norms,
+            &mut found,
+        );
+    }
+
+    found
+}
+
+#[allow(clippy::too_many_arguments)]
+fn discover_walk(
+    dir: &Path,
+    parent_name_lower: &str,
+    depth: usize,
+    max_depth: usize,
+    covered_paths: &HashSet<String>,
+    blocklist: &HardBlocklist,
+    seen_norms: &mut HashSet<String>,
+    found: &mut Vec<PathBuf>,
+) {
+    if depth > max_depth {
+        return;
+    }
+
+    let Ok(entries) = read_dir_win32(dir) else {
+        return;
+    };
+
+    for entry in entries {
+        if !entry.is_dir || entry.is_reparse {
+            continue;
+        }
+
+        let norm = normalize_for_match(&entry.path);
+        let name_lower = entry.name.to_ascii_lowercase();
+
+        // Never descend into blocked leaf directories (e.g., Cookies, Local Storage, IndexedDB).
+        if blocklist.is_blocked(&entry.path).is_some() {
+            continue;
+        }
+
+        // Skip anything already covered by the explicit Rule Bank.
+        if is_covered(&norm, covered_paths) {
+            continue;
+        }
+
+        if is_signature_match(&name_lower, parent_name_lower) {
+            // Final Hard Blocklist check before flagging.
+            if blocklist.is_blocked_for_recursive_delete(&entry.path).is_none()
+                && seen_norms.insert(norm)
+            {
+                found.push(entry.path);
+            }
+            // Do not recurse into matched cache container.
+            continue;
+        }
+
+        if depth < max_depth {
+            discover_walk(
+                &entry.path,
+                &name_lower,
+                depth + 1,
+                max_depth,
+                covered_paths,
+                blocklist,
+                seen_norms,
+                found,
+            );
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WslDiskReport {
+    pub path: PathBuf,
+    pub bytes: u64,
+    pub read_only: bool,
+}
+
+/// Read-only inspection of WSL / Docker `.vhdx` virtual disk sizes.
+/// Never modifies, deletes, or compacts virtual disks.
+pub fn inspect_wsl_vhdx(targets: &[PathBuf]) -> Vec<WslDiskReport> {
+    let mut seen = HashSet::new();
+    let mut reports = Vec::new();
+
+    for path in targets {
+        let norm = normalize_for_match(path);
+        if !seen.insert(norm) {
+            continue;
+        }
+        let lower = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        if !lower.ends_with(".vhdx") {
+            continue;
+        }
+        if let Some(bytes) = file_size_exact(path) {
+            reports.push(WslDiskReport {
+                path: path.clone(),
+                bytes,
+                read_only: true,
+            });
+        }
+    }
+
+    reports.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+    reports
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RadarEntry {
+    pub path: PathBuf,
+    pub bytes: u64,
+    pub files: u64,
+    pub read_only: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RadarReport {
+    pub entries: Vec<RadarEntry>,
+    pub timed_out: bool,
+    pub elapsed_ms: u64,
+    pub threshold_bytes: u64,
+}
+
+/// On-demand, time-capped, parallel read-only Large Folder Radar.
+/// Finds unknown directories under `roots` exceeding `threshold_bytes` that are not already
+/// covered by the Rule Bank or Hard Blocklist. Always marks entries `read_only = true`.
+pub fn scan_large_folder_radar(
+    roots: &[PathBuf],
+    threshold_bytes: u64,
+    time_budget: Duration,
+    covered_paths: &HashSet<String>,
+    blocklist: &HardBlocklist,
+) -> RadarReport {
+    let start = Instant::now();
+    let deadline = start + time_budget;
+
+    let mut candidates = Vec::new();
+    let mut seen = HashSet::new();
+
+    for root in roots {
+        let Ok(entries) = read_dir_win32(root) else {
+            continue;
+        };
+        for entry in entries {
+            if !entry.is_dir || entry.is_reparse {
+                continue;
+            }
+            let norm = normalize_for_match(&entry.path);
+            if !seen.insert(norm.clone()) {
+                continue;
+            }
+            if is_covered(&norm, covered_paths) {
+                continue;
+            }
+            if blocklist.is_blocked_for_recursive_delete(&entry.path).is_some() {
+                continue;
+            }
+            candidates.push(entry.path);
+        }
+    }
+
+    let results: Vec<(Option<RadarEntry>, bool)> = candidates
+        .par_iter()
+        .map(|dir| {
+            let stats = measure_path(dir, &[], blocklist, Some(deadline));
+            let entry = if stats.bytes >= threshold_bytes {
+                Some(RadarEntry {
+                    path: dir.clone(),
+                    bytes: stats.bytes,
+                    files: stats.files,
+                    read_only: true,
+                })
+            } else {
+                None
+            };
+            (entry, stats.timed_out)
+        })
+        .collect();
+
+    let mut timed_out = false;
+    let mut entries = Vec::new();
+    for (maybe_entry, to) in results {
+        timed_out |= to;
+        if let Some(e) = maybe_entry {
+            entries.push(e);
+        }
+    }
+    entries.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+
+    RadarReport {
+        entries,
+        timed_out,
+        elapsed_ms: start.elapsed().as_millis() as u64,
+        threshold_bytes,
+    }
+}

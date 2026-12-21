@@ -1,0 +1,556 @@
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, GetFileAttributesW, SetFileAttributesW, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL,
+    FILE_ATTRIBUTE_READONLY, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+};
+
+use windows_gunk_decimator::core::blocklist::{normalize_for_match, HardBlocklist};
+use windows_gunk_decimator::core::context::UserContext;
+use windows_gunk_decimator::core::engine::{clean_selected, scan_all, ScanItem};
+use windows_gunk_decimator::core::fs_win32::{
+    delete_path, delete_single_entry_win32, get_attributes, measure_path, to_extended_wide,
+};
+use windows_gunk_decimator::core::resolvers::{
+    discover_signatures, resolve_keep_newest, scan_large_folder_radar,
+};
+use windows_gunk_decimator::core::rules::{load_rules, ResolverKind};
+use windows_gunk_decimator::core::system::{ServiceController, ServiceGuard};
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct TempFixture {
+    root: PathBuf,
+}
+
+impl TempFixture {
+    fn new(label: &str) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "wgd-test-{label}-{}-{nanos}-{seq}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).expect("create isolated temp fixture dir");
+        Self { root }
+    }
+
+    fn path(&self) -> &Path {
+        &self.root
+    }
+
+    fn write_bytes(&self, rel: &str, bytes: &[u8]) -> PathBuf {
+        let p = self.root.join(rel);
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&p, bytes).unwrap();
+        p
+    }
+}
+
+impl Drop for TempFixture {
+    fn drop(&mut self) {
+        // Safe cleanup that unlinks junctions without traversing into their targets.
+        let ctx = UserContext::synthetic_for_test(&self.root.join("__cleanup_unused__"));
+        let bl = HardBlocklist::from_context(&ctx);
+        let _ = delete_path(&self.root, true, &[], &bl, false);
+    }
+}
+
+fn create_junction(link: &Path, target: &Path) {
+    let status = Command::new("cmd")
+        .args([
+            "/C",
+            "mklink",
+            "/J",
+            &link.to_string_lossy(),
+            &target.to_string_lossy(),
+        ])
+        .output()
+        .expect("run mklink /J");
+    assert!(
+        status.status.success(),
+        "mklink /J failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&status.stdout),
+        String::from_utf8_lossy(&status.stderr)
+    );
+}
+
+#[test]
+fn test_01_delete_reserved_filename_nul_via_extended_path() {
+    let fx = TempFixture::new("nul");
+    let nul_path = fx.path().join("NUL");
+    let wide = to_extended_wide(&nul_path);
+
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            GENERIC_WRITE,
+            0,
+            std::ptr::null(),
+            CREATE_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        )
+    };
+    assert_ne!(handle, INVALID_HANDLE_VALUE, "failed to create \\\\?\\...\\NUL");
+    unsafe { CloseHandle(handle) };
+
+    assert!(get_attributes(&nul_path).is_some(), "NUL file should exist");
+
+    delete_single_entry_win32(&nul_path, false).expect("delete NUL via FileDispositionInfoEx");
+    assert!(
+        get_attributes(&nul_path).is_none(),
+        "NUL file should be deleted"
+    );
+}
+
+#[test]
+fn test_02_reparse_point_junction_never_traversed() {
+    let fx_scan = TempFixture::new("junction-src");
+    let fx_outside = TempFixture::new("junction-outside");
+
+    let target_file = fx_outside.write_bytes("precious.bin", &vec![42u8; 4096]);
+    let inside_file = fx_scan.write_bytes("local.bin", &vec![1u8; 100]);
+    let junction = fx_scan.path().join("link_out");
+    create_junction(&junction, fx_outside.path());
+
+    let ctx = UserContext::synthetic_for_test(&fx_scan.path().join("__ctx__"));
+    let bl = HardBlocklist::from_context(&ctx);
+
+    // Sizing must NOT include the 4096 bytes behind the junction.
+    let stats = measure_path(fx_scan.path(), &[], &bl, None);
+    assert_eq!(stats.bytes, 100, "scanner must not recurse into junction");
+    assert_eq!(stats.files, 1);
+
+    // Deleting must unlink the junction and delete local.bin, leaving outside target intact.
+    let del = delete_path(fx_scan.path(), false, &[], &bl, false);
+    assert_eq!(del.bytes_freed, 100);
+    assert!(!inside_file.exists(), "local file should be deleted");
+    assert!(
+        get_attributes(&junction).is_none(),
+        "junction link itself should be unlinked"
+    );
+    assert!(
+        target_file.exists(),
+        "file behind junction MUST stay untouched"
+    );
+    assert_eq!(std::fs::metadata(&target_file).unwrap().len(), 4096);
+}
+
+#[test]
+fn test_03_hard_blocklist_comprehensive() {
+    let ctx = UserContext::synthetic_for_test(Path::new(r"C:\SyntheticRoot"));
+    let bl = HardBlocklist::from_context(&ctx);
+
+    let blocked_paths = [
+        r"C:\",
+        r"D:\",
+        r"C:\pagefile.sys",
+        r"C:\hiberfil.sys",
+        r"C:\swapfile.sys",
+        r"C:\Users\alice\AppData\Local\Packages\Ubuntu\LocalState\ext4.vhdx",
+        r"C:\Users\alice\AppData\Local\Docker\wsl\disk\docker_data.vhdx",
+        r"C:\Windows\Installer",
+        r"C:\Windows\Installer\1234.msi",
+        r"C:\ProgramData\Package Cache",
+        r"C:\ProgramData\Package Cache\pkg\setup.exe",
+        r"C:\Users\alice\AppData\Local\Google\Chrome\User Data\Default\Cookies",
+        r"C:\Users\alice\AppData\Local\Google\Chrome\User Data\Default\Login Data",
+        r"C:\Users\alice\AppData\Local\Google\Chrome\User Data\Default\IndexedDB",
+        r"C:\Users\alice\AppData\Local\Google\Chrome\User Data\Default\Local Storage",
+        r"C:\Users\alice\AppData\Local\Google\Chrome\User Data\Default\Service Worker\Database",
+        r"C:\Users\alice\AppData\Local\Packages\WhatsAppDesktop\LocalCache",
+        r"C:\Users\alice\AppData\Local\Packages\WhatsAppDesktop\LocalCache\Roaming\data.bin",
+        r"C:\Users\alice\AppData\Local\Packages\OpenAI.Codex_12345\LocalCache",
+        r"C:\Users\alice\AppData\Local\Microsoft\OneDrive\ListSync",
+        r"C:\Users\alice\AppData\Local\Microsoft\OneDrive\ListSync\settings.db",
+        r"C:\Users\alice\.claude\projects",
+        r"C:\Users\alice\.claude\projects\proj\session.jsonl",
+        r"C:\Users\alice\.codex\sessions",
+        r"C:\Users\alice\.t3\userdata\state.db",
+        r"C:\Users\alice\.t3\userdata\statev2.sqlite",
+        r"C:\Users\alice\.t3\userdata\providers\antigravity",
+        r"C:\Users\alice\.t3\userdata\providers\antigravity\auth.json",
+        r"C:\Users\alice\.cargo\bin",
+        r"C:\Users\alice\.cargo\bin\cargo.exe",
+        r"C:\SyntheticRoot\profile\node_modules",
+        r"C:\SyntheticRoot\profile\node_modules\@openai\codex",
+        r"C:\Users\alice\.gather\app.db",
+        r"C:\Users\alice\.gather\config.json",
+        r"C:\Users\alice\.gather",
+        r"C:\Users\alice\AppData\Roaming\gather\offline.json",
+        r"C:\Users\alice\AppData\Local\hermes\config.yaml",
+        r"C:\Users\alice\AppData\Local\hermes\SOUL.md",
+        r"D:\backupsql",
+        r"D:\Photos\p\scrapper\.gather",
+        r"D:\coding\tesis\results",
+    ];
+
+    for p in blocked_paths {
+        assert!(
+            bl.is_blocked_for_recursive_delete(Path::new(p)).is_some(),
+            "Expected BLOCKED: {p}"
+        );
+    }
+
+    // Ancestor checks for recursive deletion.
+    assert!(bl
+        .is_blocked_for_recursive_delete(Path::new(r"C:\SyntheticRoot\profile"))
+        .is_some());
+    assert!(bl
+        .is_blocked_for_recursive_delete(Path::new(r"C:\Users\alice\.cargo"))
+        .is_some());
+    assert!(bl
+        .is_blocked_for_recursive_delete(Path::new(r"C:\Users\alice\.t3\userdata"))
+        .is_some());
+    assert!(bl
+        .is_blocked_for_recursive_delete(Path::new(r"C:\Users\alice\AppData\Local\Microsoft\OneDrive"))
+        .is_some());
+
+    // Positive checks: safe cache paths must be ALLOWED.
+    let allowed_paths = [
+        r"C:\Users\alice\AppData\Local\Google\Chrome\User Data\Default\Cache",
+        r"C:\Users\alice\AppData\Local\Google\Chrome\User Data\Default\Code Cache",
+        r"C:\Users\alice\AppData\Local\Google\Chrome\User Data\Default\Service Worker\CacheStorage",
+        r"C:\Users\alice\AppData\Local\Microsoft\OneDrive\logs",
+        r"C:\Users\alice\.cargo\registry\cache",
+        r"C:\Users\alice\.gather\thumbs",
+        r"C:\Users\alice\.gather\smooth-cache",
+        r"C:\Users\alice\.gather\electron\Cache",
+        r"C:\Users\alice\AppData\Roaming\gather\thumbs",
+        r"C:\Users\alice\AppData\Roaming\gather\smooth-cache",
+        r"C:\Users\alice\.t3\userdata\logs",
+        r"C:\Users\alice\AppData\Local\Packages\MSTeams_8wekyb3d8bbwe\LocalCache",
+        r"C:\Users\alice\AppData\Local\Temp\random_cache",
+        r"C:\Users\alice\Downloads\installer.zip",
+    ];
+
+    for p in allowed_paths {
+        assert!(
+            bl.is_blocked_for_recursive_delete(Path::new(p)).is_none(),
+            "Expected ALLOWED: {p} (got {:?})",
+            bl.is_blocked_for_recursive_delete(Path::new(p))
+        );
+    }
+}
+
+#[test]
+fn test_04_keep_newest_semver_and_active_symlink_protection() {
+    let fx = TempFixture::new("keep-newest");
+    let v120 = fx.path().join("1.2.0");
+    let v110 = fx.path().join("1.10.0");
+    let v200 = fx.path().join("2.0.0");
+    std::fs::create_dir_all(&v120).unwrap();
+    std::fs::create_dir_all(&v110).unwrap();
+    std::fs::create_dir_all(&v200).unwrap();
+    fx.write_bytes("1.2.0/bin.exe", b"120");
+    fx.write_bytes("1.10.0/bin.exe", b"110");
+    fx.write_bytes("2.0.0/bin.exe", b"200");
+
+    // Active junction `current` points to 1.2.0 -> both 1.2.0 and 2.0.0 must be protected!
+    let current = fx.path().join("current");
+    create_junction(&current, &v120);
+
+    let ctx = UserContext::synthetic_for_test(&fx.path().join("__ctx__"));
+    let bl = HardBlocklist::from_context(&ctx);
+    let removable = resolve_keep_newest(fx.path(), &bl);
+    let norms: HashSet<String> = removable.iter().map(|p| normalize_for_match(p)).collect();
+
+    assert_eq!(removable.len(), 1, "only 1.10.0 should be removable: {removable:?}");
+    assert!(norms.contains(&normalize_for_match(&v110)));
+    assert!(!norms.contains(&normalize_for_match(&v120)));
+    assert!(!norms.contains(&normalize_for_match(&v200)));
+    assert!(!norms.contains(&normalize_for_match(&current)));
+}
+
+#[test]
+fn test_05_signature_discovery_finds_safe_caches_and_skips_auth() {
+    let fx = TempFixture::new("discovery");
+    let local = fx.path().join("Local");
+
+    let updater = fx.write_bytes("Local/foo-updater/pending.exe", b"1").parent().unwrap().to_path_buf();
+    let ebwebview = fx.write_bytes("Local/MyApp/EBWebView/data.bin", b"1").parent().unwrap().to_path_buf();
+    let crashpad = fx.write_bytes("Local/OtherApp/Crashpad/dump.dmp", b"1").parent().unwrap().to_path_buf();
+    let cache = fx.write_bytes("Local/Browser/Default/Cache/f_0001", b"1").parent().unwrap().to_path_buf();
+    let cookies = fx.write_bytes("Local/Browser/Default/Cookies/sqlite", b"1").parent().unwrap().to_path_buf();
+    let local_storage = fx.write_bytes("Local/Browser/Default/Local Storage/leveldb", b"1").parent().unwrap().to_path_buf();
+    let indexed_db = fx.write_bytes("Local/Browser/Default/IndexedDB/db", b"1").parent().unwrap().to_path_buf();
+
+    let ctx = UserContext::synthetic_for_test(&fx.path().join("__ctx__"));
+    let bl = HardBlocklist::from_context(&ctx);
+    let found = discover_signatures(&[local], &HashSet::new(), &bl);
+    let found_norms: HashSet<String> = found.iter().map(|p| normalize_for_match(p)).collect();
+
+    assert!(found_norms.contains(&normalize_for_match(&updater)));
+    assert!(found_norms.contains(&normalize_for_match(&ebwebview)));
+    assert!(found_norms.contains(&normalize_for_match(&crashpad)));
+    assert!(found_norms.contains(&normalize_for_match(&cache)));
+
+    assert!(!found_norms.contains(&normalize_for_match(&cookies)));
+    assert!(!found_norms.contains(&normalize_for_match(&local_storage)));
+    assert!(!found_norms.contains(&normalize_for_match(&indexed_db)));
+}
+
+#[test]
+fn test_06_readonly_file_deletion_via_file_disposition_info_ex() {
+    let fx = TempFixture::new("readonly");
+    let ro_file = fx.write_bytes("readonly.dat", &vec![7u8; 512]);
+    let wide = to_extended_wide(&ro_file);
+
+    unsafe {
+        let attrs = GetFileAttributesW(wide.as_ptr());
+        assert_ne!(attrs, u32::MAX);
+        let ok = SetFileAttributesW(wide.as_ptr(), attrs | FILE_ATTRIBUTE_READONLY);
+        assert_ne!(ok, 0);
+    }
+
+    let ctx = UserContext::synthetic_for_test(&fx.path().join("__ctx__"));
+    let bl = HardBlocklist::from_context(&ctx);
+    let stats = delete_path(&ro_file, false, &[], &bl, false);
+
+    assert_eq!(stats.files_deleted, 1);
+    assert_eq!(stats.bytes_freed, 512);
+    assert!(get_attributes(&ro_file).is_none(), "read-only file should be deleted");
+}
+
+#[test]
+fn test_07_locked_file_skip_and_continue() {
+    let fx = TempFixture::new("locked");
+    let locked = fx.write_bytes("locked.bin", &vec![1u8; 256]);
+    let sibling = fx.write_bytes("sibling.bin", &vec![2u8; 512]);
+    let wide_locked = to_extended_wide(&locked);
+
+    // Hold open handle WITHOUT FILE_SHARE_DELETE so Windows refuses deletion.
+    let handle = unsafe {
+        CreateFileW(
+            wide_locked.as_ptr(),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        )
+    };
+    assert_ne!(handle, INVALID_HANDLE_VALUE, "failed to open lock handle");
+
+    let ctx = UserContext::synthetic_for_test(&fx.path().join("__ctx__"));
+    let bl = HardBlocklist::from_context(&ctx);
+    let stats = delete_path(fx.path(), false, &[], &bl, false);
+
+    unsafe { CloseHandle(handle) };
+
+    assert!(stats.skipped_locked >= 1, "expected skipped_locked >= 1, got {stats:?}");
+    assert_eq!(stats.files_deleted, 1, "sibling file should still be deleted");
+    assert_eq!(stats.bytes_freed, 512);
+    assert!(!sibling.exists(), "sibling should be deleted");
+    assert!(locked.exists(), "locked file should remain");
+}
+
+#[derive(Default)]
+struct MockServiceController {
+    states: RefCell<HashMap<String, bool>>,
+    events: RefCell<Vec<String>>,
+}
+
+impl MockServiceController {
+    fn with_states(pairs: &[(&str, bool)]) -> Self {
+        let mut map = HashMap::new();
+        for &(k, v) in pairs {
+            map.insert(k.to_string(), v);
+        }
+        Self {
+            states: RefCell::new(map),
+            events: RefCell::new(Vec::new()),
+        }
+    }
+
+    fn is_up(&self, name: &str) -> bool {
+        *self.states.borrow().get(name).unwrap_or(&false)
+    }
+
+    fn events(&self) -> Vec<String> {
+        self.events.borrow().clone()
+    }
+}
+
+impl ServiceController for MockServiceController {
+    fn is_running(&self, name: &str) -> Result<bool, String> {
+        Ok(self.is_up(name))
+    }
+
+    fn stop_service(&self, name: &str) -> Result<(), String> {
+        self.events.borrow_mut().push(format!("stop:{name}"));
+        self.states.borrow_mut().insert(name.to_string(), false);
+        Ok(())
+    }
+
+    fn start_service(&self, name: &str) -> Result<(), String> {
+        self.events.borrow_mut().push(format!("start:{name}"));
+        self.states.borrow_mut().insert(name.to_string(), true);
+        Ok(())
+    }
+}
+
+#[test]
+fn test_08_mock_service_guard_stops_running_only_and_restores_on_ok_and_err() {
+    let hooks = vec!["wuauserv".to_string(), "bits".to_string()];
+
+    // Case A: Ok path with explicit restore()
+    let mock_ok = MockServiceController::with_states(&[("wuauserv", true), ("bits", false)]);
+    {
+        let mut guard = ServiceGuard::acquire(&mock_ok, &hooks);
+        assert_eq!(guard.stopped_services(), &["wuauserv"]);
+        assert!(!mock_ok.is_up("wuauserv"));
+        assert!(!mock_ok.is_up("bits"));
+        let errs = guard.restore();
+        assert!(errs.is_empty());
+    }
+    assert!(mock_ok.is_up("wuauserv"));
+    assert!(!mock_ok.is_up("bits"));
+    assert_eq!(mock_ok.events(), vec!["stop:wuauserv", "start:wuauserv"]);
+
+    // Case B: Err / early-return path relying on Drop
+    let mock_err = MockServiceController::with_states(&[("wuauserv", true), ("bits", true)]);
+    let res: Result<(), &str> = (|| {
+        let _guard = ServiceGuard::acquire(&mock_err, &hooks);
+        assert!(!mock_err.is_up("wuauserv"));
+        assert!(!mock_err.is_up("bits"));
+        Err("simulated failure")
+    })();
+    assert!(res.is_err());
+    assert!(mock_err.is_up("wuauserv"));
+    assert!(mock_err.is_up("bits"));
+    assert_eq!(
+        mock_err.events(),
+        vec!["stop:wuauserv", "stop:bits", "start:bits", "start:wuauserv"]
+    );
+}
+
+#[test]
+fn test_09_dry_run_clean_deletes_zero_files_and_reports_expected_counts() {
+    let fx = TempFixture::new("dry-run");
+    let f1 = fx.write_bytes("cache/a.bin", &vec![1u8; 300]);
+    let f2 = fx.write_bytes("cache/sub/b.bin", &vec![2u8; 700]);
+    let cache_dir = fx.path().join("cache");
+
+    let ctx = UserContext::synthetic_for_test(&fx.path().join("__ctx__"));
+    let item = ScanItem {
+        rule_id: "test-cache".to_string(),
+        name: "Test Cache".to_string(),
+        tier: 1,
+        category: "Test".to_string(),
+        resolver: ResolverKind::GlobPath,
+        paths: vec![cache_dir],
+        excludes: Vec::new(),
+        bytes: 1000,
+        files: 2,
+        dirs: 2,
+        requires_admin: false,
+        process_check: Vec::new(),
+        service_hook: Vec::new(),
+        running_processes: Vec::new(),
+        read_only: false,
+        checked_default: true,
+        status: "Ready".to_string(),
+        notes: String::new(),
+        skipped_blocked: 0,
+        delete_root_dirs: false,
+    };
+
+    let mut selected = HashSet::new();
+    selected.insert("test-cache".to_string());
+    let mock = MockServiceController::default();
+
+    let report = clean_selected(&ctx, &[item], &selected, true, false, &mock, None, |_, _, _| {});
+    assert!(report.dry_run);
+    assert_eq!(report.total_files_deleted, 2);
+    assert_eq!(report.total_bytes_freed, 1000);
+    assert!(f1.exists(), "dry run MUST NOT delete a.bin");
+    assert!(f2.exists(), "dry run MUST NOT delete b.bin");
+}
+
+#[test]
+fn test_10_large_folder_radar_threshold_exclusion_and_readonly() {
+    let fx = TempFixture::new("radar");
+    fx.write_bytes("unknown_big/data.bin", &vec![9u8; 4096]);
+    fx.write_bytes("unknown_small/data.bin", &vec![9u8; 128]);
+    let covered_dir = fx
+        .write_bytes("covered_big/data.bin", &vec![9u8; 8192])
+        .parent()
+        .unwrap()
+        .to_path_buf();
+
+    let ctx = UserContext::synthetic_for_test(&fx.path().join("__ctx__"));
+    let bl = HardBlocklist::from_context(&ctx);
+    let mut covered = HashSet::new();
+    covered.insert(normalize_for_match(&covered_dir));
+
+    let radar = scan_large_folder_radar(
+        &[fx.path().to_path_buf()],
+        1024,
+        Duration::from_secs(5),
+        &covered,
+        &bl,
+    );
+
+    assert!(!radar.timed_out);
+    assert_eq!(radar.entries.len(), 1, "expected only unknown_big: {radar:?}");
+    let entry = &radar.entries[0];
+    assert_eq!(entry.path, fx.path().join("unknown_big"));
+    assert_eq!(entry.bytes, 4096);
+    assert_eq!(entry.files, 1);
+    assert!(entry.read_only, "radar entries must always be read-only");
+}
+
+#[test]
+fn test_embedded_rules_parse_and_scan_synthetic_profile() {
+    let rules = load_rules(None).expect("embedded default_rules.toml must parse cleanly");
+    assert!(rules.len() >= 25, "expected comprehensive rule bank, got {}", rules.len());
+
+    let fx = TempFixture::new("synthetic-profile");
+    let ctx = UserContext::synthetic_for_test(fx.path());
+    let temp_file = ctx.temp.join("junk.tmp");
+    std::fs::create_dir_all(&ctx.temp).unwrap();
+    std::fs::write(&temp_file, vec![0u8; 2048]).unwrap();
+
+    let report = scan_all(&ctx, &rules, &HashSet::new(), |_, _, _| {});
+    let temp_item = report
+        .items
+        .iter()
+        .find(|i| i.rule_id == "windows-user-temp")
+        .expect("windows-user-temp rule must exist");
+    assert_eq!(temp_item.bytes, 2048);
+    assert_eq!(temp_item.files, 1);
+}
+
+#[test]
+fn test_12_wsl_utf16le_decoder() {
+    use windows_gunk_decimator::core::system::decode_wsl_output;
+    let text = "Ubuntu-24.04 Running 2";
+    let mut utf16le_bom = vec![0xFFu8, 0xFEu8];
+    for cu in text.encode_utf16() {
+        utf16le_bom.extend_from_slice(&cu.to_le_bytes());
+    }
+    assert_eq!(decode_wsl_output(&utf16le_bom), text);
+
+    let mut utf16le_nobom = Vec::new();
+    for cu in text.encode_utf16() {
+        utf16le_nobom.extend_from_slice(&cu.to_le_bytes());
+    }
+    assert_eq!(decode_wsl_output(&utf16le_nobom), text);
+    assert_eq!(decode_wsl_output(text.as_bytes()), text);
+}

@@ -1,0 +1,227 @@
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::core::context::UserContext;
+use crate::core::fs_win32::{get_attributes, read_dir_win32};
+
+pub const EMBEDDED_RULES_TOML: &str = include_str!("../../rules/default_rules.toml");
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ResolverKind {
+    #[default]
+    GlobPath,
+    KeepNewest,
+    SignatureDiscovery,
+    WslReport,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Rule {
+    pub id: String,
+    pub name: String,
+    #[serde(default = "default_tier")]
+    pub tier: u8,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub targets: Vec<String>,
+    #[serde(default)]
+    pub exclude: Vec<String>,
+    #[serde(default)]
+    pub requires_admin: bool,
+    #[serde(default)]
+    pub process_check: Vec<String>,
+    #[serde(default)]
+    pub service_hook: Vec<String>,
+    #[serde(default)]
+    pub resolver: ResolverKind,
+    #[serde(default)]
+    pub notes: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_tier() -> u8 {
+    2
+}
+
+#[derive(Debug, Deserialize)]
+struct RuleFile {
+    #[serde(default)]
+    rules: Vec<Rule>,
+}
+
+/// Loads the embedded default rule bank and optionally merges external `wgd-rules.toml`
+/// from `exe_dir` by rule `id` (override matching `id`, append new `id`, disable via `enabled = false`).
+/// External rules can never bypass the Hard Blocklist.
+pub fn load_rules(exe_dir: Option<&Path>) -> Result<Vec<Rule>, String> {
+    let mut rules = parse_rules_toml(EMBEDDED_RULES_TOML)?;
+
+    if let Some(dir) = exe_dir {
+        let override_path = dir.join("wgd-rules.toml");
+        if override_path.is_file() {
+            let content = std::fs::read_to_string(&override_path)
+                .map_err(|e| format!("Failed to read {}: {e}", override_path.display()))?;
+            let overrides = parse_rules_toml(&content)?;
+            merge_rules(&mut rules, overrides);
+        }
+    }
+
+    rules.retain(|r| r.enabled);
+    Ok(rules)
+}
+
+pub fn parse_rules_toml(toml_str: &str) -> Result<Vec<Rule>, String> {
+    let parsed: RuleFile =
+        toml::from_str(toml_str).map_err(|e| format!("Invalid rule TOML: {e}"))?;
+    Ok(parsed.rules)
+}
+
+pub fn merge_rules(base: &mut Vec<Rule>, overrides: Vec<Rule>) {
+    for ov in overrides {
+        if let Some(existing) = base.iter_mut().find(|r| r.id == ov.id) {
+            *existing = ov;
+        } else {
+            base.push(ov);
+        }
+    }
+}
+
+/// Expands `%VAR%` placeholders using `UserContext`. Returns `None` if a variable is unknown.
+pub fn expand_env(template: &str, ctx: &UserContext) -> Option<String> {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after_start = &rest[start + 1..];
+        let Some(end) = after_start.find('%') else {
+            out.push('%');
+            out.push_str(after_start);
+            return Some(out);
+        };
+        let var_name = &after_start[..end];
+        if var_name.is_empty() {
+            out.push('%');
+            rest = &after_start[1..];
+            continue;
+        }
+        let val = ctx.lookup_env(var_name)?;
+        out.push_str(&val.to_string_lossy());
+        rest = &after_start[end + 1..];
+    }
+
+    out.push_str(rest);
+    Some(out)
+}
+
+/// Case-insensitive wildcard matcher supporting `*` (any sequence of chars) and `?` (single char).
+pub fn wildcard_match_ci(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().map(|c| c.to_ascii_lowercase()).collect();
+    let t: Vec<char> = text.chars().map(|c| c.to_ascii_lowercase()).collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti: usize = 0;
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+
+    pi == p.len()
+}
+
+/// Expands `%ENV%` placeholders and `*` / `?` wildcard segments to existing filesystem paths.
+pub fn expand_env_and_globs(pattern: &str, ctx: &UserContext) -> Vec<PathBuf> {
+    let Some(expanded) = expand_env(pattern, ctx) else {
+        return Vec::new();
+    };
+    let normalized = expanded.replace('/', "\\");
+    if normalized.is_empty() {
+        return Vec::new();
+    }
+
+    // Fast path: no wildcards.
+    if !normalized.contains('*') && !normalized.contains('?') {
+        let p = PathBuf::from(&normalized);
+        return if get_attributes(&p).is_some() {
+            vec![p]
+        } else {
+            Vec::new()
+        };
+    }
+
+    // Split root prefix (`C:\` or `\\server\share\`) and remaining segments.
+    let (root, rest) = split_windows_root(&normalized);
+    let segments: Vec<&str> = rest.split('\\').filter(|s| !s.is_empty()).collect();
+    if segments.is_empty() {
+        return Vec::new();
+    }
+
+    let mut current = vec![PathBuf::from(root)];
+    for seg in segments {
+        let has_glob = seg.contains('*') || seg.contains('?');
+        let mut next = Vec::new();
+
+        for base in current {
+            if has_glob {
+                if let Ok(entries) = read_dir_win32(&base) {
+                    for entry in entries {
+                        if wildcard_match_ci(seg, &entry.name) {
+                            next.push(entry.path);
+                        }
+                    }
+                }
+            } else {
+                let candidate = base.join(seg);
+                if get_attributes(&candidate).is_some() {
+                    next.push(candidate);
+                }
+            }
+        }
+
+        if next.is_empty() {
+            return Vec::new();
+        }
+        current = next;
+    }
+
+    current
+}
+
+fn split_windows_root(path: &str) -> (String, &str) {
+    let bytes = path.as_bytes();
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
+        (path[..3].to_string(), &path[3..])
+    } else if let Some(rest) = path.strip_prefix(r"\\") {
+        let mut parts = rest.splitn(3, '\\');
+        let server = parts.next().unwrap_or("");
+        let share = parts.next().unwrap_or("");
+        let tail = parts.next().unwrap_or("");
+        (format!(r"\\{server}\{share}\"), tail)
+    } else {
+        (String::new(), path)
+    }
+}
