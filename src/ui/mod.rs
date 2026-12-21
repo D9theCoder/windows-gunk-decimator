@@ -31,12 +31,13 @@ use windows_sys::Win32::UI::Controls::{
     ICC_TREEVIEW_CLASSES, INITCOMMONCONTROLSEX, LVCFMT_LEFT, LVCFMT_RIGHT, LVCF_FMT, LVCF_TEXT,
     LVCF_WIDTH, LVCOLUMNW, LVIF_STATE, LVIF_TEXT, LVIS_FOCUSED, LVIS_SELECTED, LVIS_STATEIMAGEMASK,
     LVITEMW, LVM_DELETEALLITEMS, LVM_ENSUREVISIBLE, LVM_GETHEADER, LVM_GETNEXTITEM,
-    LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE,
-    LVM_SETITEMSTATE, LVM_SETITEMTEXTW, LVNI_SELECTED, LVN_COLUMNCLICK, LVN_ITEMCHANGED,
-    LVS_EX_CHECKBOXES, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_REPORT, LVS_SHOWSELALWAYS,
-    NMCUSTOMDRAW, NMHDR, NMITEMACTIVATE, NMLISTVIEW, NMLVCUSTOMDRAW, NMTREEVIEWW, NM_CUSTOMDRAW,
+    LVM_GETTOOLTIPS, LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETCOLUMNWIDTH,
+    LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMSTATE, LVM_SETITEMTEXTW, LVNI_SELECTED,
+    LVN_COLUMNCLICK, LVN_GETINFOTIPW, LVN_ITEMCHANGED, LVS_EX_CHECKBOXES, LVS_EX_DOUBLEBUFFER,
+    LVS_EX_FULLROWSELECT, LVS_EX_INFOTIP, LVS_REPORT, LVS_SHOWSELALWAYS, NMCUSTOMDRAW, NMHDR,
+    NMITEMACTIVATE, NMLISTVIEW, NMLVCUSTOMDRAW, NMLVGETINFOTIPW, NMTREEVIEWW, NM_CUSTOMDRAW,
     NM_DBLCLK, NM_RCLICK, PBM_SETPOS, PBM_SETRANGE32, SBARS_SIZEGRIP, SB_SETPARTS, SB_SETTEXTW,
-    TVN_ITEMEXPANDINGW,
+    TTM_SETMAXTIPWIDTH, TVN_ITEMEXPANDINGW,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, GetFocus, GetKeyState, IsWindowEnabled, SetFocus, VK_CONTROL, VK_ESCAPE, VK_F5,
@@ -45,21 +46,22 @@ use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SHELLEXECUTEINFOW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CheckMenuItem, CreateMenu, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, EnableMenuItem, EnumChildWindows,
-    GetClientRect, GetCursorPos, GetMenu, GetMessageW, GetWindowLongPtrW, GetWindowRect,
-    IsDialogMessageW, LoadCursorW, LoadImageW, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SendMessageW, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage,
-    BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, CBN_SELCHANGE, CBS_AUTOHSCROLL, CBS_DROPDOWN,
-    CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CB_SETEDITSEL, CREATESTRUCTW,
-    CW_USEDEFAULT, EN_CHANGE, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY,
-    GWLP_USERDATA, HICON, HMENU, ICON_BIG, ICON_SMALL, IDCANCEL, IDC_ARROW, IDYES, IMAGE_ICON,
-    LR_DEFAULTCOLOR, MB_DEFBUTTON2, MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING, MB_OK,
-    MB_YESNO, MF_CHECKED, MF_ENABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
-    MINMAXINFO, MSG, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOWNORMAL, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX,
-    WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_ERASEBKGND, WM_GETMINMAXINFO,
-    WM_KEYDOWN, WM_NCACTIVATE, WM_NCDESTROY, WM_NCPAINT, WM_NOTIFY, WM_SETFONT, WM_SETICON,
-    WM_SETREDRAW, WM_SIZE, WNDCLASSEXW, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
-    WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    GetClientRect, GetCursorPos, GetMenu, GetMessageW, GetWindowLongPtrW, GetWindowPlacement,
+    GetWindowRect, IsDialogMessageW, LoadCursorW, LoadImageW, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SendMessageW, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu,
+    TranslateMessage, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, CBN_SELCHANGE, CBS_AUTOHSCROLL,
+    CBS_DROPDOWN, CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CB_SETEDITSEL,
+    CREATESTRUCTW, CW_USEDEFAULT, EN_CHANGE, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE,
+    ES_READONLY, GWLP_USERDATA, HICON, HMENU, ICON_BIG, ICON_SMALL, IDCANCEL, IDC_ARROW, IDYES,
+    IMAGE_ICON, LR_DEFAULTCOLOR, MB_DEFBUTTON2, MB_ICONINFORMATION, MB_ICONQUESTION,
+    MB_ICONWARNING, MB_OK, MB_YESNO, MF_CHECKED, MF_ENABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR,
+    MF_STRING, MF_UNCHECKED, MINMAXINFO, MSG, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOWMAXIMIZED,
+    SW_SHOWNORMAL, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOWPLACEMENT, WM_APP, WM_CLOSE, WM_COMMAND,
+    WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY,
+    WM_DPICHANGED, WM_DRAWITEM, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_NCACTIVATE,
+    WM_NCDESTROY, WM_NCPAINT, WM_NOTIFY, WM_SETFONT, WM_SETICON, WM_SETREDRAW, WM_SIZE,
+    WNDCLASSEXW, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE,
+    WS_VSCROLL,
 };
 
 use crate::core::blocklist::{normalize_for_match, HardBlocklist};
@@ -74,7 +76,7 @@ use crate::core::resolvers::{
     scan_large_folder_radar_ex, RadarReport, WslDiskReport, DEFAULT_RADAR_THRESHOLD_BYTES,
 };
 use crate::core::rules::{load_rules_layered_all, ResolverKind};
-use crate::core::system::{list_running_processes, UserState, Win32ServiceController};
+use crate::core::system::{list_running_processes, UiSettings, UserState, Win32ServiceController};
 use crate::core::wsl::{
     build_wsl_commands, execute_wsl_cleanup, RealWslExecutor, WslCleanupOptions, WslCleanupSummary,
 };
@@ -130,6 +132,7 @@ const IDM_TOGGLE_TREE: usize = 2106;
 const IDM_REFRESH_DRIVES: usize = 2107;
 const IDM_AUDIT_EMBEDDED: usize = 2108;
 const IDM_ABOUT: usize = 2109;
+const IDM_TOGGLE_EMPTY: usize = 2110;
 
 const MIN_WINDOW_WIDTH: i32 = 900;
 const MIN_WINDOW_HEIGHT: i32 = 600;
@@ -209,6 +212,8 @@ struct UiRow {
     requires_admin: bool,
     read_only: bool,
     is_radar: bool,
+    /// The scan found nothing here.
+    empty: bool,
     scan_item: Option<ScanItem>,
 }
 
@@ -255,6 +260,7 @@ struct RowFilter {
     /// Lowercase; matches name, category, status, rule id, and target paths.
     text: String,
     kind: RowKind,
+    show_empty: bool,
 }
 
 impl RowFilter {
@@ -268,6 +274,7 @@ impl RowFilter {
         };
         let contains = |s: &str| s.to_lowercase().contains(&self.text);
         kind_matches
+            && (self.show_empty || !row.empty)
             && (self.text.is_empty()
                 || contains(&row.name)
                 || contains(&row.category)
@@ -408,6 +415,9 @@ struct WindowState {
     exe_dir: Option<PathBuf>,
     state_dir: PathBuf,
     ignore_dirs: Vec<PathBuf>,
+    settings: UiSettings,
+    /// Set after the user picks a theme; otherwise the system theme is used at every start.
+    theme_choice: Cell<Option<bool>>,
     enumeration_engine: &'static str,
     theme: Theme,
     icon_big: HICON,
@@ -457,7 +467,11 @@ impl Drop for WindowState {
 
 pub fn run_gui(ctx: UserContext, exe_dir: Option<PathBuf>) -> i32 {
     unsafe {
-        let state = match create_main_window(ctx, exe_dir, theme::detect_system_dark_mode()) {
+        let state_dir = UserState::resolve_state_dir(exe_dir.as_deref(), &ctx);
+        let dark = UserState::load_settings(&state_dir)
+            .dark
+            .unwrap_or_else(theme::detect_system_dark_mode);
+        let state = match create_main_window(ctx, exe_dir, dark) {
             Ok(state) => state,
             Err(text) => {
                 message_box(null_mut(), &text, "wgd Error", MB_OK | MB_ICONWARNING);
@@ -465,7 +479,12 @@ pub fn run_gui(ctx: UserContext, exe_dir: Option<PathBuf>) -> i32 {
             }
         };
         let hwnd = state.hwnd.get();
-        ShowWindow(hwnd, SW_SHOWNORMAL);
+        let show = if state.settings.maximized {
+            SW_SHOWMAXIMIZED
+        } else {
+            SW_SHOWNORMAL
+        };
+        ShowWindow(hwnd, show);
         UpdateWindow(hwnd);
 
         let mut msg: MSG = std::mem::zeroed();
@@ -529,6 +548,17 @@ unsafe fn create_main_window(
     let ignore_dirs = UserState::ignore_dirs(exe_dir.as_deref(), &state_dir, &ctx);
     // An invalid list is reported in the log here, and it stops every scan until it is repaired.
     let ignore_list = UserState::load_ignore_lists(&ignore_dirs).unwrap_or_default();
+    let settings = UserState::load_settings(&state_dir);
+    let sort = settings
+        .sort_column
+        .filter(|column| *column < COLUMNS.len())
+        .map(|column| SortOrder {
+            column,
+            ascending: settings.sort_ascending,
+        });
+    let (window_width, window_height) = settings
+        .window_size
+        .unwrap_or((DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT));
     let enumeration_engine = if read_dir_nt(&ctx.user_profile).is_ok() {
         "NtQueryDirectoryFileEx"
     } else {
@@ -550,6 +580,12 @@ unsafe fn create_main_window(
         exe_dir,
         state_dir,
         ignore_dirs,
+        theme_choice: Cell::new(settings.dark),
+        filter: RefCell::new(RowFilter {
+            show_empty: settings.show_empty,
+            ..Default::default()
+        }),
+        settings,
         enumeration_engine,
         theme: Theme::new(dark),
         icon_big: load_icon(32),
@@ -564,8 +600,7 @@ unsafe fn create_main_window(
         rows: RefCell::default(),
         visible_indices: RefCell::default(),
         next_uid: Cell::new(1),
-        filter: RefCell::default(),
-        sort: Cell::new(None),
+        sort: Cell::new(sort),
         bar_scale: Cell::default(),
         drives: RefCell::default(),
         tree: TreePanel::new(),
@@ -606,8 +641,8 @@ unsafe fn create_main_window(
         work_area(hwnd),
         rc.left,
         rc.top,
-        scale(DEFAULT_WINDOW_WIDTH, state.dpi.get()),
-        scale(DEFAULT_WINDOW_HEIGHT, state.dpi.get()),
+        scale(window_width.max(MIN_WINDOW_WIDTH), state.dpi.get()),
+        scale(window_height.max(MIN_WINDOW_HEIGHT), state.dpi.get()),
     );
     SetWindowPos(
         hwnd,
@@ -673,6 +708,7 @@ unsafe fn create_menu_bar() -> HMENU {
         "&View",
         &[
             (IDM_TOGGLE_TREE, "Toggle &Directory Tree Panel"),
+            (IDM_TOGGLE_EMPTY, "Show &Empty Items"),
             (IDC_BTN_THEME, "Toggle Dark/Light &Theme"),
             (IDM_REFRESH_DRIVES, "&Refresh Drive Gauges"),
         ],
@@ -800,6 +836,7 @@ impl WindowState {
                 result
             }
             WM_DESTROY => {
+                self.save_settings();
                 PostQuitMessage(0);
                 0
             }
@@ -845,6 +882,30 @@ impl WindowState {
             }
         }
         DestroyWindow(hwnd);
+    }
+
+    unsafe fn save_settings(&self) {
+        let hwnd = self.hwnd.get();
+        let mut placement: WINDOWPLACEMENT = std::mem::zeroed();
+        placement.length = size_of::<WINDOWPLACEMENT>() as u32;
+        if GetWindowPlacement(hwnd, &mut placement) == 0 {
+            return;
+        }
+        let rc = placement.rcNormalPosition;
+        let unscale = |v: i32| (v as f64 * 96.0 / self.dpi.get() as f64).round() as i32;
+        let sort = self.sort.get();
+        let settings = UiSettings {
+            dark: self.theme_choice.get(),
+            window_size: Some((unscale(rc.right - rc.left), unscale(rc.bottom - rc.top))),
+            maximized: placement.showCmd == SW_SHOWMAXIMIZED as u32,
+            sort_column: sort.map(|s| s.column),
+            sort_ascending: sort.is_some_and(|s| s.ascending),
+            show_empty: self.filter.borrow().show_empty,
+        };
+        if settings != self.settings {
+            // The window is closing, so there is no place left to show an error.
+            let _ = UserState::save_settings(&self.state_dir, &settings);
+        }
     }
 
     /// Returns `true` if the message was a keyboard shortcut.
@@ -926,6 +987,7 @@ impl WindowState {
         self.theme.apply(hwnd);
         self.install_check_images();
         self.enable_cancel(false);
+        self.sync_empty_check();
         self.sync_theme_label();
         self.update_totals();
         self.update_activity();
@@ -1059,7 +1121,16 @@ impl WindowState {
         fill_combo(c.cmb_filter, ROW_KINDS.iter().map(|(label, _)| *label));
         custom_draw::install_filter_hint(c.edt_filter, &self.theme);
 
-        let ex_style = LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER;
+        let ex_style =
+            LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_INFOTIP;
+        // Without a maximum width, a tooltip ignores line breaks.
+        let tooltip = SendMessageW(c.listview, LVM_GETTOOLTIPS, 0, 0) as HWND;
+        SendMessageW(
+            tooltip,
+            TTM_SETMAXTIPWIDTH,
+            0,
+            scale(560, self.dpi.get()) as LPARAM,
+        );
         SendMessageW(
             c.listview,
             LVM_SETEXTENDEDLISTVIEWSTYLE,
@@ -1095,6 +1166,19 @@ impl WindowState {
             self.theme.palette(),
             self.dpi.get(),
         );
+    }
+
+    unsafe fn sync_empty_check(&self) {
+        let show = self.filter.borrow().show_empty;
+        let check = if show { MF_CHECKED } else { MF_UNCHECKED };
+        CheckMenuItem(GetMenu(self.hwnd.get()), IDM_TOGGLE_EMPTY as u32, check);
+    }
+
+    unsafe fn toggle_empty_rows(&self) {
+        let show = !self.filter.borrow().show_empty;
+        self.filter.borrow_mut().show_empty = show;
+        self.sync_empty_check();
+        self.rebuild_list(self.selected_uid());
     }
 
     unsafe fn log_welcome(&self) {
@@ -1361,6 +1445,7 @@ impl WindowState {
             .borrow()
             .clone()
             .or_else(|| self.tree_activity.borrow().clone())
+            .or_else(|| self.selected_details())
             .unwrap_or_else(|| {
                 format!(
                     "Idle — Ready ({} + FileDispositionInfoEx)",
@@ -1368,6 +1453,14 @@ impl WindowState {
                 )
             });
         set_text(self.controls().activity, &text);
+    }
+
+    /// The status column is often too narrow for the notes of a row.
+    unsafe fn selected_details(&self) -> Option<String> {
+        let index = self.selected_master_index()?;
+        let rows = self.rows.borrow();
+        let row = rows.get(index)?;
+        Some(format!("{}: {}", row.name, row.status))
     }
 
     unsafe fn set_operation(&self, text: String) {
@@ -1443,6 +1536,7 @@ impl WindowState {
 
     unsafe fn toggle_theme(&self) {
         self.theme.set_dark(!self.theme.is_dark());
+        self.theme_choice.set(Some(self.theme.is_dark()));
         self.theme.apply(self.hwnd.get());
         self.install_check_images();
         self.sync_theme_label();
@@ -1460,7 +1554,12 @@ impl WindowState {
         let text = window_text(c.edt_filter).trim().to_lowercase();
         let index = SendMessageW(c.cmb_filter, CB_GETCURSEL, 0, 0).max(0) as usize;
         let kind = ROW_KINDS.get(index).map_or(RowKind::All, |(_, kind)| *kind);
-        self.filter.replace(RowFilter { text, kind });
+        let show_empty = self.filter.borrow().show_empty;
+        self.filter.replace(RowFilter {
+            text,
+            kind,
+            show_empty,
+        });
         self.rebuild_list(self.selected_uid());
     }
 
@@ -1577,6 +1676,7 @@ impl WindowState {
             IDC_BTN_RADAR => self.start_radar(),
             // Escape arrives as IDCANCEL.
             IDC_BTN_CANCEL | IDC_ESCAPE => self.cancel_operation(),
+            IDM_TOGGLE_EMPTY => self.toggle_empty_rows(),
             IDC_BTN_ADMIN => self.restart_as_admin(),
             IDC_BTN_SEL_T1 => {
                 let elevated = self.ctx.is_elevated;
@@ -1660,6 +1760,9 @@ impl WindowState {
             (IDC_LISTVIEW, LVN_ITEMCHANGED) if !self.updating_list.get() => {
                 self.on_item_changed(&*(lparam as *const NMLISTVIEW));
             }
+            (IDC_LISTVIEW, LVN_GETINFOTIPW) => {
+                self.fill_tooltip(&*(lparam as *const NMLVGETINFOTIPW));
+            }
             (IDC_LISTVIEW, LVN_COLUMNCLICK) => {
                 let info = &*(lparam as *const NMLISTVIEW);
                 if let Ok(column) = usize::try_from(info.iSubItem) {
@@ -1682,6 +1785,31 @@ impl WindowState {
         0
     }
 
+    unsafe fn fill_tooltip(&self, info: &NMLVGETINFOTIPW) {
+        const MAX_PATHS: usize = 8;
+        let rows = self.rows.borrow();
+        let row = usize::try_from(info.iItem)
+            .ok()
+            .and_then(|position| self.master_index(position))
+            .and_then(|index| rows.get(index));
+        let (Some(row), Ok(capacity)) = (row, usize::try_from(info.cchTextMax)) else {
+            return;
+        };
+        if capacity == 0 || info.pszText.is_null() {
+            return;
+        }
+        let mut text = format!("{}\r\n{}", row.name, row.status);
+        for path in row.paths.iter().take(MAX_PATHS) {
+            text.push_str(&format!("\r\n{}", path.display()));
+        }
+        if row.paths.len() > MAX_PATHS {
+            text.push_str(&format!("\r\n(+{} more)", row.paths.len() - MAX_PATHS));
+        }
+        let mut wide: Vec<u16> = text.encode_utf16().take(capacity - 1).collect();
+        wide.push(0);
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), info.pszText, wide.len());
+    }
+
     unsafe fn on_item_changed(&self, change: &NMLISTVIEW) {
         let Ok(position) = usize::try_from(change.iItem) else {
             return;
@@ -1694,6 +1822,7 @@ impl WindowState {
         }
         if change.uNewState & LVIS_SELECTED != 0 && change.uOldState & LVIS_SELECTED == 0 {
             self.inspect_row(index);
+            self.update_activity();
         }
 
         let old_image = (change.uOldState & LVIS_STATEIMAGEMASK) >> 12;
@@ -1915,6 +2044,7 @@ impl WindowState {
                 requires_admin: item.requires_admin,
                 read_only: item.read_only,
                 is_radar: false,
+                empty: item.bytes == 0 && item.files == 0,
                 scan_item: Some(item),
             });
         }
@@ -1946,10 +2076,15 @@ impl WindowState {
             ));
         }
 
+        let empty = rows.iter().filter(|r| r.empty).count();
+        if empty > 0 && !self.filter.borrow().show_empty {
+            self.log(&format!(
+                "{empty} empty item(s) are hidden. Use View > Show Empty Items to see them."
+            ));
+        }
         self.rows.replace(rows);
         self.covered_paths.replace(report.covered_paths);
         self.wsl_reports.replace(report.wsl_reports);
-        self.sort.set(None);
         self.rebuild_list(None);
         self.reset_tree("select a row to see its folders");
     }
@@ -1979,6 +2114,7 @@ impl WindowState {
             requires_admin: false,
             read_only: true,
             is_radar: kind == "Radar",
+            empty: false,
             scan_item: None,
         }
     }

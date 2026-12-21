@@ -39,6 +39,7 @@ fn row(uid: u64, name: &str, tier: u8, bytes: u64) -> UiRow {
         requires_admin: false,
         read_only: false,
         is_radar: false,
+        empty: false,
         scan_item: None,
     }
 }
@@ -60,6 +61,7 @@ fn filter(text: &str, kind: RowKind) -> RowFilter {
     RowFilter {
         text: text.to_string(),
         kind,
+        show_empty: false,
     }
 }
 

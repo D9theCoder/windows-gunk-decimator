@@ -301,6 +301,20 @@ struct IgnoreFile {
 }
 
 const IGNORE_FILE: &str = "wgd-ignore.json";
+const SETTINGS_FILE: &str = "wgd-settings.json";
+
+/// Window preferences. `None` uses the default.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiSettings {
+    pub dark: Option<bool>,
+    /// Window size at 96 DPI.
+    pub window_size: Option<(i32, i32)>,
+    pub maximized: bool,
+    pub sort_column: Option<usize>,
+    pub sort_ascending: bool,
+    pub show_empty: bool,
+}
 
 /// Replaces the file in one step, so that a crash cannot leave half of it.
 fn write_atomic(path: &Path, content: &str) -> Result<(), String> {
@@ -414,6 +428,22 @@ impl UserState {
             }
         }
         Ok(())
+    }
+
+    /// Settings are a convenience, so a damaged file only resets them.
+    pub fn load_settings(dir: &Path) -> UiSettings {
+        std::fs::read_to_string(dir.join(SETTINGS_FILE))
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_settings(dir: &Path, settings: &UiSettings) -> Result<(), String> {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("Failed to create state dir {}: {e}", dir.display()))?;
+        let json = serde_json::to_string_pretty(settings)
+            .map_err(|e| format!("Failed to serialize settings: {e}"))?;
+        write_atomic(&dir.join(SETTINGS_FILE), &json)
     }
 
     pub fn local_timestamp_compact() -> String {

@@ -32,7 +32,7 @@ Start `wgd.exe` without options.
 | Results list | Size bars, tier colors, and column sorting. Filter by text or by type (Tier 1, Tier 2, Admin Required, Read-Only / Radar). A filter never changes which items are checked. |
 | Drive gauges | Free space of each fixed drive, and the projected gain of the checked items. |
 | Directory tree panel | Read-only folder sizes inside the selected row. |
-| Activity line | The current operation and the engine that does it. |
+| Activity line | The current operation, or the full notes of the selected row. |
 | Stop | Stops a scan, a Radar run, or a cleanup (also `Esc`). A stopped cleanup restarts the services that it paused. |
 | Shortcuts | `F5` scans, `Ctrl+F` goes to the filter, `Esc` stops. |
 | Large Folder Radar | Finds folders larger than 500 MB that no rule covers. Protected folders are shown and marked. Results are read-only. Double-click a result to open it in Explorer. |
@@ -43,7 +43,7 @@ Start `wgd.exe` without options.
 | **Tools > Cleanup History** | Lists previous runs and the change in free space. |
 | **Tools > WSL VHDX Repack Assistant** | Shows the manual commands to shrink a WSL or Docker disk. It never runs them. |
 | **Tools > Opt-In WSL Cache Cleanup** | Cleans caches inside WSL after two confirmations. It supports Dry Run and never deletes a `.vhdx` file. |
-| **View** | Shows or hides the tree panel, changes the dark or light theme, and refreshes the drive gauges. |
+| **View** | Shows or hides the tree panel and the empty items, changes the dark or light theme, and refreshes the drive gauges. |
 | **Help > Audit Embedded Rules** | Checks the built-in rules against the Hard Blocklist. |
 
 If a file is locked, `wgd` skips it, shows which program uses it when Windows can tell, and continues.
@@ -92,7 +92,7 @@ A rule with the `id` of an existing rule replaces the full rule. Set `enabled = 
 
 `min_age_hours = 24` keeps files that are newer than 24 hours. An unknown field or an `exclude` that is not an absolute path is an error, because the rule would run without that protection.
 
-`wgd` stores `wgd-rules.toml`, `wgd-ignore.json`, and the `wgd-log-*` files next to `wgd.exe`. It uses `%LOCALAPPDATA%\wgd` if that folder is not writable, if that folder already holds your state, or in an Administrator session without existing state. Ignore lists in both folders apply. If an ignore list is not valid, `wgd` does not scan.
+`wgd` stores `wgd-rules.toml`, `wgd-ignore.json`, `wgd-settings.json`, and the `wgd-log-*` files next to `wgd.exe`. It uses `%LOCALAPPDATA%\wgd` if that folder is not writable, if that folder already holds your state, or in an Administrator session without existing state. Ignore lists in both folders apply. If an ignore list is not valid, `wgd` does not scan.
 
 ## Safety
 

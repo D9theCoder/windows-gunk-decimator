@@ -14,7 +14,9 @@ use windows_gunk_decimator::core::engine::{
 };
 use windows_gunk_decimator::core::fs_win32::{delete_path, delete_path_with, WalkLimits};
 use windows_gunk_decimator::core::rules::{parse_rules_toml, Rule, EMBEDDED_RULES_TOML};
-use windows_gunk_decimator::core::system::{ServiceController, ServiceGuard, UserState};
+use windows_gunk_decimator::core::system::{
+    ServiceController, ServiceGuard, UiSettings, UserState,
+};
 
 struct Fixture(PathBuf);
 
@@ -370,4 +372,18 @@ fn minimum_age_keeps_new_files_and_hard_links_free_space_once() {
     assert_eq!((stats.files_deleted, stats.bytes_freed), (1, 0));
     let stats = delete_path(&fx.0.join("outside"), false, &[], &blocklist, false);
     assert_eq!((stats.files_deleted, stats.bytes_freed), (1, 10));
+}
+
+#[test]
+fn settings_round_trip_and_survive_damage() {
+    let fx = Fixture::new("settings");
+    let settings = UiSettings {
+        dark: Some(true),
+        window_size: Some((1200, 800)),
+        ..Default::default()
+    };
+    UserState::save_settings(&fx.0, &settings).unwrap();
+    assert_eq!(UserState::load_settings(&fx.0), settings);
+    std::fs::write(fx.0.join("wgd-settings.json"), "{").unwrap();
+    assert_eq!(UserState::load_settings(&fx.0), UiSettings::default());
 }
