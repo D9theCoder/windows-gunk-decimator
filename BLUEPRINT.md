@@ -223,7 +223,7 @@ Enforced in `src/core/blocklist.rs` at **both** resolution time and right before
 +----------------------------------------------------------------------------------+
 | [Scan] [Clean Selected] [Large Folder Radar] [x] Dry Run      [Restart as Admin] |
 | [Select Tier 1] [Select None] [Ignore Selected] [WSL Cleanup...] [Theme: Dark]   |
-| Radar Root: [C:\Users\kevin                                                 v]   |
+| Radar Root: [C:\Users\user                                                  v]   |
 | C: [##########=====.....] 82 GB free (+6 GB)    D: [####............] 310 GB     |
 +----------------------------------------------------------------------------------+
 | Filter: [Name, category, or path ] [All          v]  | Directory Inspector       |

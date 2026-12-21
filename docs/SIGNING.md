@@ -2,11 +2,12 @@
 
 `wgd` works without a signature. A signature adds a publisher name to the UAC prompt and lets Windows detect a changed file.
 
-| Situation | Use |
-| :--- | :--- |
-| Personal use on your own PC | [Self-signed certificate](#1-self-signed-certificate-personal-use) |
-| Public releases | [Certificate from a trusted CA](#3-sign-releases-in-github-actions) |
-| Download of a release | [Check the SHA-256 hash](#5-verify-a-download) |
+| Situation | Use | Cost |
+| :--- | :--- | :--- |
+| Public open-source releases (recommended) | [SignPath Foundation](#3-free-open-source-signing-signpath-foundation) + [GitHub Attestation](#6-verify-a-download) | Free |
+| Personal use on your own PC | [Self-signed certificate](#1-self-signed-certificate-personal-use) | Free |
+| Bring-your-own commercial CA certificate | [PFX signing in GitHub Actions](#4-sign-releases-with-a-pfx-certificate) | Paid |
+| Download of a release | [Check SHA-256 + Attestation](#6-verify-a-download) | Free |
 
 Use PowerShell 7 for the commands in this guide.
 
@@ -65,9 +66,26 @@ $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\10.*\x64
 - `/tr` and `/td SHA256` add an RFC 3161 timestamp. The signature then stays valid after the certificate expires.
 - `verify /pa` fails if this PC does not trust the certificate.
 
-## 3. Sign releases in GitHub Actions
+## 3. Free open-source signing (SignPath Foundation)
 
-[`release.yml`](../.github/workflows/release.yml) signs `wgd.exe` only if both secrets exist. If one is missing, the workflow skips the step and publishes an unsigned binary.
+[`release.yml`](../.github/workflows/release.yml) is pre-wired for **[SignPath Foundation](https://signpath.org/open-source)**, which provides free trusted Windows code signing for public MIT-licensed projects built on GitHub Actions. [`SECURITY.md`](../SECURITY.md) already includes the required Code Signing Policy.
+
+1. Apply at `https://signpath.org/open-source` with this public repository URL (`https://github.com/D9theCoder/windows-gunk-decimator`).
+2. After approval (typically 1–2 business days), link this GitHub repository as a Trusted Build System in SignPath and create project slug `windows-gunk-decimator` with signing policy `release-signing`.
+3. Add the SignPath credentials to GitHub Actions (`Settings > Secrets and variables > Actions`):
+
+```powershell
+gh secret set SIGNPATH_API_TOKEN                                 # paste API token from SignPath
+gh variable set SIGNPATH_ORGANIZATION_ID --body "<org-guid>"     # organization GUID from SignPath
+```
+
+Optional override variables if you use different slugs: `SIGNPATH_PROJECT_SLUG`, `SIGNPATH_POLICY_SLUG`, `SIGNPATH_ARTIFACT_SLUG`.
+
+Once set, pushing a tag (`git tag v0.1.0 && git push origin v0.1.0`) automatically builds, submits `wgd-x86_64-windows.exe` to SignPath, verifies the Authenticode signature, generates `SHA256SUMS.txt` and a GitHub Build Provenance Attestation, and publishes the signed release.
+
+## 4. Sign releases with a `.pfx` certificate
+
+If SignPath is not configured, [`release.yml`](../.github/workflows/release.yml) falls back to PFX signing when both secrets exist. If neither SignPath nor PFX secrets are set, the workflow skips Authenticode signing and publishes an unsigned binary with `SHA256SUMS.txt` and GitHub Build Provenance Attestation.
 
 | Secret | Content |
 | :--- | :--- |
@@ -89,7 +107,7 @@ Never commit a `.pfx` file. The workflow writes it to a temporary file and alway
 - Since June 2023, public CAs must keep new code signing keys on certified hardware. Most CAs therefore do not supply a `.pfx` file for a new certificate.
 - If you have no exportable certificate, use a cloud signing service, for example Azure Artifact Signing (formerly Trusted Signing) or SignPath. Replace the signing step in `release.yml` with the action of that service.
 
-## 4. SmartScreen basics
+## 5. SmartScreen basics
 
 - SmartScreen checks files that have the "Mark of the Web", which browsers add to downloads. A binary that you build on your own PC does not have this mark.
 - The warning "Windows protected your PC" means that the file or the publisher has little reputation. It does not mean that malware was found.
@@ -97,15 +115,23 @@ Never commit a `.pfx` file. The workflow writes it to a temporary file and alway
 - A new certificate also starts without reputation. This includes EV certificates, which no longer skip the warning.
 - A self-signed certificate gives no SmartScreen reputation.
 
-If the hash is correct (section 5), you can remove the mark:
+If the hash is correct (section 6), you can remove the mark:
 
 ```powershell
 Unblock-File .\wgd-x86_64-windows.exe
 ```
 
-## 5. Verify a download
+## 6. Verify a download
 
-Each release has a `SHA256SUMS.txt` file. Put it in the same folder as the binary, then run:
+Every public release includes `SHA256SUMS.txt` and a **GitHub Build Provenance Attestation** (cryptographically proving the binary was built by GitHub Actions from this exact repository).
+
+Verify GitHub build provenance with the GitHub CLI:
+
+```powershell
+gh attestation verify .\wgd-x86_64-windows.exe --repo D9theCoder/windows-gunk-decimator
+```
+
+Verify the SHA-256 hash:
 
 ```powershell
 $expected = (Get-Content .\SHA256SUMS.txt).Split(' ')[0]

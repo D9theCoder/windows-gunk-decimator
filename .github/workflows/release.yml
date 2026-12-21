@@ -7,6 +7,8 @@ on:
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 env:
   CARGO_TERM_COLOR: always
@@ -19,7 +21,8 @@ jobs:
       run:
         shell: pwsh
     env:
-      HAS_CODESIGN: ${{ secrets.CODESIGN_PFX_BASE64 != '' && secrets.CODESIGN_PFX_PASSWORD != '' }}
+      HAS_SIGNPATH: ${{ secrets.SIGNPATH_API_TOKEN != '' && vars.SIGNPATH_ORGANIZATION_ID != '' }}
+      HAS_PFX_CODESIGN: ${{ secrets.CODESIGN_PFX_BASE64 != '' && secrets.CODESIGN_PFX_PASSWORD != '' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -42,14 +45,53 @@ jobs:
       - name: Build release
         run: cargo build --release --locked
 
-      # Signing changes the file, so it runs before the size gate, smoke checks, and checksum.
-      - name: Sign wgd.exe (Authenticode)
-        if: ${{ env.HAS_CODESIGN == 'true' }}
+      - name: Stage release binary
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target\release\wgd.exe dist\wgd-x86_64-windows.exe
+
+      # Option A (recommended free OSS signing): SignPath Foundation
+      - name: Upload unsigned artifact for SignPath
+        id: upload-unsigned
+        if: ${{ env.HAS_SIGNPATH == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: wgd-unsigned
+          path: dist/wgd-x86_64-windows.exe
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Sign wgd.exe via SignPath Foundation
+        if: ${{ env.HAS_SIGNPATH == 'true' }}
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'windows-gunk-decimator' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_POLICY_SLUG || 'release-signing' }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_ARTIFACT_SLUG || 'default' }}
+          github-artifact-id: ${{ steps.upload-unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: dist/signed
+
+      - name: Apply SignPath signed binary
+        if: ${{ env.HAS_SIGNPATH == 'true' }}
+        run: |
+          $signed = Get-ChildItem dist\signed -Filter *.exe -Recurse | Select-Object -First 1
+          if (-not $signed) { throw 'SignPath returned no signed .exe artifact' }
+          Copy-Item $signed.FullName dist\wgd-x86_64-windows.exe -Force
+          $sig = Get-AuthenticodeSignature dist\wgd-x86_64-windows.exe
+          Write-Host "Signature status: $($sig.Status) | Subject: $($sig.SignerCertificate.Subject)"
+          if ($sig.Status -ne 'Valid') { throw "Signed binary failed Authenticode check: $($sig.Status)" }
+
+      # Option B (bring-your-own certificate): PFX Authenticode signing
+      - name: Sign wgd.exe via PFX (Authenticode)
+        if: ${{ env.HAS_SIGNPATH != 'true' && env.HAS_PFX_CODESIGN == 'true' }}
         env:
           CODESIGN_PFX_BASE64: ${{ secrets.CODESIGN_PFX_BASE64 }}
           CODESIGN_PFX_PASSWORD: ${{ secrets.CODESIGN_PFX_PASSWORD }}
         run: |
-          $exe = 'target\release\wgd.exe'
+          $exe = 'dist\wgd-x86_64-windows.exe'
           $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\10.*\x64\signtool.exe" |
             Sort-Object { [version]$_.Directory.Parent.Name } -Descending |
             Select-Object -First 1 -ExpandProperty FullName
@@ -66,9 +108,10 @@ jobs:
             Remove-Item $pfx -Force -ErrorAction SilentlyContinue
           }
 
+      # Size gate, smoke checks, checksum, and provenance always run on the exact file that ships.
       - name: Verify binary size (< 5 MB)
         run: |
-          $exe = 'target\release\wgd.exe'
+          $exe = 'dist\wgd-x86_64-windows.exe'
           if (-not (Test-Path $exe)) { throw "$exe not found" }
           $size = (Get-Item $exe).Length
           Write-Host ("{0}: {1} bytes ({2:N2} MB)" -f $exe, $size, ($size / 1MB))
@@ -77,20 +120,24 @@ jobs:
       # wgd.exe is a GUI-subsystem binary: the pipe makes PowerShell wait for it and set $LASTEXITCODE.
       - name: Read-only smoke checks
         run: |
-          .\target\release\wgd.exe --version | Out-String
+          .\dist\wgd-x86_64-windows.exe --version | Out-String
           if ($LASTEXITCODE -ne 0) { throw "--version exited with $LASTEXITCODE" }
-          .\target\release\wgd.exe --audit-rules | Out-String
+          .\dist\wgd-x86_64-windows.exe --audit-rules | Out-String
           if ($LASTEXITCODE -ne 0) { throw "--audit-rules exited with $LASTEXITCODE" }
 
-      - name: Package
+      - name: Generate SHA256SUMS.txt
         run: |
           $name = 'wgd-x86_64-windows.exe'
-          New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item target\release\wgd.exe "dist\$name"
           $hash = (Get-FileHash "dist\$name" -Algorithm SHA256).Hash.ToLowerInvariant()
           # LF only: `sha256sum -c` treats a CR as part of the file name.
           Set-Content dist\SHA256SUMS.txt "$hash  $name`n" -NoNewline -Encoding ascii
           Get-Content dist\SHA256SUMS.txt
+
+      # Free cryptographic SLSA build provenance attestation on public repositories.
+      - name: Generate GitHub Build Provenance Attestation
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/wgd-x86_64-windows.exe
 
       - name: Publish GitHub Release
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')

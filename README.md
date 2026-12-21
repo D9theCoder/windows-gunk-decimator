@@ -10,7 +10,7 @@ See [BLUEPRINT.md](BLUEPRINT.md) for the architecture, the research, and the ful
 
 ## Install
 
-Download `wgd-x86_64-windows.exe` and `SHA256SUMS.txt` from the [Releases](https://github.com/D9theCoder/windows-gunk-decimator/releases) page. No installer is necessary. [docs/SIGNING.md](docs/SIGNING.md#5-verify-a-download) shows how to check the hash and explains the SmartScreen warning.
+Download `wgd-x86_64-windows.exe` and `SHA256SUMS.txt` from the [Releases](https://github.com/D9theCoder/windows-gunk-decimator/releases) page. No installer is necessary. [docs/SIGNING.md](docs/SIGNING.md#6-verify-a-download) shows how to verify the GitHub build provenance attestation and SHA-256 hash.
 
 To build from source, you need Rust (MSVC toolchain) and the Windows SDK:
 
@@ -112,6 +112,12 @@ The workflow runs the tests, builds the binary, checks the size limit, and publi
 | :--- | :--- |
 | [`packaging/scoop/wgd.json`](packaging/scoop/wgd.json) | Scoop manifest template |
 | [`packaging/winget/D9theCoder.wgd.yaml`](packaging/winget/D9theCoder.wgd.yaml) | WinGet manifest template (portable, schema 1.6.0) |
-| [`docs/SIGNING.md`](docs/SIGNING.md) | Code signing, GitHub secrets, SmartScreen, and hash checks |
+| [`docs/SIGNING.md`](docs/SIGNING.md) | Free SignPath Foundation setup, GitHub attestation, SmartScreen, and hash checks |
+| [`SECURITY.md`](SECURITY.md) | Security reporting and SignPath Foundation Code Signing Policy |
+| [`LICENSE`](LICENSE) | MIT License |
 
-The manifests contain a placeholder hash of zeros. After each release, set the version, the URL, and the hash from `SHA256SUMS.txt`. The package managers can download the binary only if the release is public.
+The release workflow automatically generates a free **GitHub Build Provenance Attestation** (`gh attestation verify`) and supports free open-source Windows code signing via **SignPath Foundation** once `SIGNPATH_API_TOKEN` and `SIGNPATH_ORGANIZATION_ID` are configured.
+
+## License
+
+MIT — see [LICENSE](LICENSE). Free code signing policy is documented in [SECURITY.md](SECURITY.md).
