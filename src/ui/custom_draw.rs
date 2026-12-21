@@ -1,26 +1,28 @@
 //! Owner-drawn and custom-drawn pieces: ListView cells, drive gauges, status bar, dark checkbox.
 
-use std::ptr::null;
+use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreatePen, CreateSolidBrush,
-    DeleteDC, DeleteObject, DrawFocusRect, DrawTextW, EndPaint, FillRect, InvalidateRect, Polyline,
-    SelectObject, SetBkMode, SetTextColor, DRAW_TEXT_FORMAT, DT_CALCRECT, DT_END_ELLIPSIS, DT_LEFT,
-    DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HDC, HFONT, PAINTSTRUCT, PS_SOLID, SRCCOPY,
-    TRANSPARENT,
+    DeleteDC, DeleteObject, DrawFocusRect, DrawTextW, EndPaint, FillRect, GetDC, InvalidateRect,
+    Polyline, ReleaseDC, SelectObject, SetBkMode, SetTextColor, DRAW_TEXT_FORMAT, DT_CALCRECT,
+    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HDC, HFONT,
+    PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 use windows_sys::Win32::UI::Controls::{
-    BST_CHECKED, CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDDS_SUBITEM, CDIS_DISABLED, CDIS_FOCUS,
-    CDIS_HOT, CDIS_SELECTED, CDRF_DODEFAULT, CDRF_NEWFONT, CDRF_NOTIFYITEMDRAW,
-    CDRF_NOTIFYSUBITEMDRAW, CDRF_SKIPDEFAULT, DRAWITEMSTRUCT, LVIR_BOUNDS, LVIS_SELECTED,
-    LVM_GETITEMSTATE, LVM_GETSUBITEMRECT, NMCUSTOMDRAW, NMHDR, NMLVCUSTOMDRAW, NM_CUSTOMDRAW,
-    SB_GETPARTS, SB_GETRECT, SB_GETTEXTLENGTHW, SB_GETTEXTW,
+    ImageList_AddMasked, ImageList_Create, ImageList_Destroy, BST_CHECKED, CDDS_ITEMPREPAINT,
+    CDDS_PREPAINT, CDDS_SUBITEM, CDIS_DISABLED, CDIS_FOCUS, CDIS_HOT, CDIS_SELECTED,
+    CDRF_DODEFAULT, CDRF_NEWFONT, CDRF_NOTIFYITEMDRAW, CDRF_NOTIFYSUBITEMDRAW, CDRF_SKIPDEFAULT,
+    DRAWITEMSTRUCT, EM_GETRECT, ILC_COLOR24, ILC_MASK, LVIR_BOUNDS, LVIS_SELECTED,
+    LVM_GETITEMSTATE, LVM_GETSUBITEMRECT, LVM_SETIMAGELIST, LVSIL_STATE, NMCUSTOMDRAW, NMHDR,
+    NMLVCUSTOMDRAW, NM_CUSTOMDRAW, SB_GETPARTS, SB_GETRECT, SB_GETTEXTLENGTHW, SB_GETTEXTW,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus;
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    SendMessageW, BM_GETCHECK, WM_ERASEBKGND, WM_GETFONT, WM_NCDESTROY, WM_NOTIFY, WM_PAINT,
+    GetWindowTextLengthW, SendMessageW, BM_GETCHECK, WM_ERASEBKGND, WM_GETFONT, WM_NCDESTROY,
+    WM_NOTIFY, WM_PAINT,
 };
 
 use super::theme::{Palette, Theme};
@@ -395,6 +397,124 @@ unsafe fn draw_gauges(hdc: HDC, area: &RECT, gauges: &[DriveGauge], palette: &Pa
     }
 }
 
+unsafe fn draw_check_box(
+    hdc: HDC,
+    outer: &RECT,
+    checked: bool,
+    border: u32,
+    palette: &Palette,
+    dpi: u32,
+) {
+    let size = outer.right - outer.left;
+    fill(hdc, outer, border);
+    if checked {
+        let pen = CreatePen(PS_SOLID, scale(2, dpi), palette.surface);
+        let old_pen = SelectObject(hdc, pen);
+        let at = |x: i32, y: i32| POINT {
+            x: outer.left + size * x / 13,
+            y: outer.top + size * y / 13,
+        };
+        let mark = [at(3, 6), at(5, 9), at(10, 3)];
+        Polyline(hdc, mark.as_ptr(), mark.len() as i32);
+        SelectObject(hdc, old_pen);
+        DeleteObject(pen);
+    } else {
+        let inner = RECT {
+            left: outer.left + 1,
+            top: outer.top + 1,
+            right: outer.right - 1,
+            bottom: outer.bottom - 1,
+        };
+        fill(hdc, &inner, palette.surface);
+    }
+}
+
+/// Replaces the check boxes of the ListView, which stay bright white in dark mode. A theme change
+/// restores the default images, so call this after every change.
+pub unsafe fn install_check_images(listview: HWND, palette: &Palette, dpi: u32) {
+    const TRANSPARENT_KEY: u32 = 0x00FF_00FF;
+    let cell = scale(16, dpi);
+    let size = scale(13, dpi);
+    let images = ImageList_Create(cell, cell, ILC_COLOR24 | ILC_MASK, 2, 0);
+    if images == 0 {
+        return;
+    }
+    let screen = GetDC(null_mut());
+    let dc = CreateCompatibleDC(screen);
+    let bitmap = CreateCompatibleBitmap(screen, cell * 2, cell);
+    let old_bitmap = SelectObject(dc, bitmap);
+    let strip = RECT {
+        left: 0,
+        top: 0,
+        right: cell * 2,
+        bottom: cell,
+    };
+    fill(dc, &strip, TRANSPARENT_KEY);
+    for (index, checked) in [false, true].into_iter().enumerate() {
+        let left = index as i32 * cell + (cell - size) / 2;
+        let top = (cell - size) / 2;
+        let outer = RECT {
+            left,
+            top,
+            right: left + size,
+            bottom: top + size,
+        };
+        let border = if checked {
+            palette.accent
+        } else {
+            palette.muted
+        };
+        draw_check_box(dc, &outer, checked, border, palette, dpi);
+    }
+    SelectObject(dc, old_bitmap);
+    ImageList_AddMasked(images, bitmap, TRANSPARENT_KEY);
+    DeleteObject(bitmap);
+    DeleteDC(dc);
+    ReleaseDC(null_mut(), screen);
+
+    let previous = SendMessageW(
+        listview,
+        LVM_SETIMAGELIST,
+        LVSIL_STATE as WPARAM,
+        images as LPARAM,
+    );
+    if previous != 0 {
+        ImageList_Destroy(previous);
+    }
+}
+
+const FILTER_HINT: &str = "Name, category, or path (Ctrl+F)";
+
+/// The standard cue banner is almost unreadable in dark mode. `theme` must outlive the window.
+pub unsafe fn install_filter_hint(edit: HWND, theme: *const Theme) {
+    SetWindowSubclass(edit, Some(filter_hint_subclass), 1, theme as usize);
+}
+
+unsafe extern "system" fn filter_hint_subclass(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    id: usize,
+    theme: usize,
+) -> LRESULT {
+    let result = DefSubclassProc(hwnd, msg, wparam, lparam);
+    if msg == WM_PAINT && GetWindowTextLengthW(hwnd) == 0 {
+        let theme = &*(theme as *const Theme);
+        let mut rc: RECT = std::mem::zeroed();
+        SendMessageW(hwnd, EM_GETRECT, 0, &mut rc as *mut _ as LPARAM);
+        let hdc = GetDC(hwnd);
+        let old_font = SelectObject(hdc, SendMessageW(hwnd, WM_GETFONT, 0, 0) as HFONT);
+        let format = DT_LEFT | DT_END_ELLIPSIS;
+        draw_text(hdc, FILTER_HINT, &rc, theme.palette().muted, format);
+        SelectObject(hdc, old_font);
+        ReleaseDC(hwnd, hdc);
+    } else if msg == WM_NCDESTROY {
+        RemoveWindowSubclass(hwnd, Some(filter_hint_subclass), id);
+    }
+    result
+}
+
 /// Themed checkboxes always use black text, which is unreadable on a dark window.
 pub unsafe fn draw_dark_checkbox(cd: &NMCUSTOMDRAW, theme: &Theme, dpi: u32) -> LRESULT {
     if !theme.is_dark() || cd.dwDrawStage != CDDS_PREPAINT {
@@ -421,27 +541,7 @@ pub unsafe fn draw_dark_checkbox(cd: &NMCUSTOMDRAW, theme: &Theme, dpi: u32) -> 
     } else {
         palette.muted
     };
-    fill(hdc, &outer, border);
-    if checked {
-        let pen = CreatePen(PS_SOLID, scale(2, dpi), palette.bg);
-        let old_pen = SelectObject(hdc, pen);
-        let at = |x: i32, y: i32| POINT {
-            x: outer.left + size * x / 13,
-            y: outer.top + size * y / 13,
-        };
-        let mark = [at(3, 6), at(5, 9), at(10, 3)];
-        Polyline(hdc, mark.as_ptr(), mark.len() as i32);
-        SelectObject(hdc, old_pen);
-        DeleteObject(pen);
-    } else {
-        let inner = RECT {
-            left: outer.left + 1,
-            top: outer.top + 1,
-            right: outer.right - 1,
-            bottom: outer.bottom - 1,
-        };
-        fill(hdc, &inner, palette.surface);
-    }
+    draw_check_box(hdc, &outer, checked, border, palette, dpi);
 
     let text_rc = RECT {
         left: outer.right + scale(5, dpi),

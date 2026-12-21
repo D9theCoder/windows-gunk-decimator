@@ -25,17 +25,17 @@ use windows_sys::Win32::System::SystemServices::{
 };
 use windows_sys::Win32::UI::Controls::{
     InitCommonControlsEx, BCM_SETSHIELD, BST_CHECKED, DRAWITEMSTRUCT, EM_REPLACESEL,
-    EM_SETCUEBANNER, EM_SETLIMITTEXT, EM_SETSEL, HDF_SORTDOWN, HDF_SORTUP, HDITEMW, HDI_FORMAT,
-    HDM_GETITEMW, HDM_SETITEMW, ICC_BAR_CLASSES, ICC_LISTVIEW_CLASSES, ICC_PROGRESS_CLASS,
-    ICC_STANDARD_CLASSES, ICC_TREEVIEW_CLASSES, INITCOMMONCONTROLSEX, LVCFMT_LEFT, LVCFMT_RIGHT,
-    LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCOLUMNW, LVIF_STATE, LVIF_TEXT, LVIS_FOCUSED, LVIS_SELECTED,
-    LVIS_STATEIMAGEMASK, LVITEMW, LVM_DELETEALLITEMS, LVM_ENSUREVISIBLE, LVM_GETHEADER,
-    LVM_GETNEXTITEM, LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETCOLUMNWIDTH,
-    LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMSTATE, LVM_SETITEMTEXTW, LVNI_SELECTED,
-    LVN_COLUMNCLICK, LVN_ITEMCHANGED, LVS_EX_CHECKBOXES, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT,
-    LVS_REPORT, LVS_SHOWSELALWAYS, NMCUSTOMDRAW, NMHDR, NMITEMACTIVATE, NMLISTVIEW, NMLVCUSTOMDRAW,
-    NMTREEVIEWW, NM_CUSTOMDRAW, NM_DBLCLK, NM_RCLICK, PBM_SETPOS, PBM_SETRANGE32, SBARS_SIZEGRIP,
-    SB_SETPARTS, SB_SETTEXTW, TVN_ITEMEXPANDINGW,
+    EM_SETLIMITTEXT, EM_SETSEL, HDF_SORTDOWN, HDF_SORTUP, HDITEMW, HDI_FORMAT, HDM_GETITEMW,
+    HDM_SETITEMW, ICC_BAR_CLASSES, ICC_LISTVIEW_CLASSES, ICC_PROGRESS_CLASS, ICC_STANDARD_CLASSES,
+    ICC_TREEVIEW_CLASSES, INITCOMMONCONTROLSEX, LVCFMT_LEFT, LVCFMT_RIGHT, LVCF_FMT, LVCF_TEXT,
+    LVCF_WIDTH, LVCOLUMNW, LVIF_STATE, LVIF_TEXT, LVIS_FOCUSED, LVIS_SELECTED, LVIS_STATEIMAGEMASK,
+    LVITEMW, LVM_DELETEALLITEMS, LVM_ENSUREVISIBLE, LVM_GETHEADER, LVM_GETNEXTITEM,
+    LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE,
+    LVM_SETITEMSTATE, LVM_SETITEMTEXTW, LVNI_SELECTED, LVN_COLUMNCLICK, LVN_ITEMCHANGED,
+    LVS_EX_CHECKBOXES, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_REPORT, LVS_SHOWSELALWAYS,
+    NMCUSTOMDRAW, NMHDR, NMITEMACTIVATE, NMLISTVIEW, NMLVCUSTOMDRAW, NMTREEVIEWW, NM_CUSTOMDRAW,
+    NM_DBLCLK, NM_RCLICK, PBM_SETPOS, PBM_SETRANGE32, SBARS_SIZEGRIP, SB_SETPARTS, SB_SETTEXTW,
+    TVN_ITEMEXPANDINGW,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, VK_ESCAPE};
 use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SHELLEXECUTEINFOW};
@@ -863,6 +863,7 @@ impl WindowState {
         self.init_controls();
         self.layout();
         self.theme.apply(hwnd);
+        self.install_check_images();
         self.sync_theme_label();
         self.update_totals();
         self.update_activity();
@@ -992,8 +993,7 @@ impl WindowState {
         }
         fill_combo(c.cmb_radar, roots.iter().map(String::as_str));
         fill_combo(c.cmb_filter, ROW_KINDS.iter().map(|(label, _)| *label));
-        let cue = to_wide("Name, category, or path");
-        SendMessageW(c.edt_filter, EM_SETCUEBANNER, 1, cue.as_ptr() as LPARAM);
+        custom_draw::install_filter_hint(c.edt_filter, &self.theme);
 
         let ex_style = LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER;
         SendMessageW(
@@ -1023,6 +1023,14 @@ impl WindowState {
         SendMessageW(c.progress, PBM_SETRANGE32, 0, 100);
         // The default limit of 32 KB also applies to appended log lines.
         SendMessageW(c.log, EM_SETLIMITTEXT, 0x7FFF_FFFE, 0);
+    }
+
+    unsafe fn install_check_images(&self) {
+        custom_draw::install_check_images(
+            self.controls().listview,
+            self.theme.palette(),
+            self.dpi.get(),
+        );
     }
 
     unsafe fn log_welcome(&self) {
@@ -1062,6 +1070,7 @@ impl WindowState {
         let hwnd = self.hwnd.get();
         EnumChildWindows(hwnd, Some(apply_font), self.font.get() as LPARAM);
         DeleteObject(old_font);
+        self.install_check_images();
         for (index, (_, width, _)) in COLUMNS.iter().enumerate() {
             SendMessageW(
                 self.controls().listview,
@@ -1357,6 +1366,7 @@ impl WindowState {
     unsafe fn toggle_theme(&self) {
         self.theme.set_dark(!self.theme.is_dark());
         self.theme.apply(self.hwnd.get());
+        self.install_check_images();
         self.sync_theme_label();
         self.log(&format!("Switched theme to {}.", self.theme.label()));
     }
