@@ -222,6 +222,7 @@ fn main() {
             &report.covered_paths,
             &blocklist,
             ctx.is_elevated,
+            None,
         );
         if json_mode {
             println!("{}", serde_json::to_string_pretty(&radar).unwrap());
@@ -243,9 +244,14 @@ fn main() {
             } else {
                 for e in &radar.entries {
                     println!(
-                        "  {:>10}  {:>8} files  [read-only]  {}",
+                        "  {:>10}  {:>8} files  {:<11}  {}",
                         format_bytes(e.bytes),
                         e.files,
+                        if e.protected {
+                            "[protected]"
+                        } else {
+                            "[read-only]"
+                        },
                         e.path.display()
                     );
                 }

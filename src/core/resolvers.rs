@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
@@ -9,8 +10,8 @@ use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 use crate::core::blocklist::{normalize_for_match, HardBlocklist};
 use crate::core::fs_win32::{
     blocked_reason, canonicalize_drive_root, file_mtime_exact, file_size_exact, get_attributes,
-    is_reparse_point, measure_path, read_dir_win32, resolve_reparse_target, strip_extended_prefix,
-    DirEntryInfo,
+    is_reparse_point, measure_path_with, read_dir_win32, resolve_reparse_target,
+    strip_extended_prefix, DirEntryInfo, WalkLimits,
 };
 
 pub const DEFAULT_RADAR_THRESHOLD_BYTES: u64 = 500 * 1024 * 1024; // 500 MB
@@ -593,6 +594,9 @@ pub struct RadarEntry {
     pub bytes: u64,
     pub files: u64,
     pub read_only: bool,
+    /// The Hard Blocklist protects this folder or something inside it.
+    #[serde(default)]
+    pub protected: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -629,7 +633,9 @@ fn extract_local_volume_path(root: &Path) -> Option<String> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Folder name -> `(path, bytes, files)`, or `None` for a covered folder.
+type RadarBuckets = HashMap<String, Option<(PathBuf, u64, u64)>>;
+
 fn accumulate_mft_entry(
     root: &Path,
     clean_root: &Path,
@@ -637,13 +643,9 @@ fn accumulate_mft_entry(
     entry_path: &Path,
     size_bytes: u64,
     covered_paths: &HashSet<String>,
-    blocklist: &HardBlocklist,
-    buckets: &mut HashMap<String, Option<(PathBuf, u64, u64)>>,
+    buckets: &mut RadarBuckets,
 ) {
     let clean_entry = strip_device_or_extended_prefix(entry_path);
-    if blocklist.is_blocked(&clean_entry).is_some() {
-        return;
-    }
     let entry_norm = normalize_for_match(&clean_entry);
     let rel_norm = if root_norm.ends_with('\\') {
         entry_norm.strip_prefix(root_norm)
@@ -679,11 +681,7 @@ fn accumulate_mft_entry(
     let bucket_path = root.join(display_bucket);
     let bucket_norm = normalize_for_match(&bucket_path);
 
-    if is_covered(&bucket_norm, covered_paths)
-        || blocklist
-            .is_blocked_for_recursive_delete(&bucket_path)
-            .is_some()
-    {
+    if is_covered(&bucket_norm, covered_paths) {
         buckets.insert(bucket_key.to_string(), None);
         return;
     }
@@ -692,8 +690,9 @@ fn accumulate_mft_entry(
 }
 
 fn finalize_mft_buckets(
-    buckets: HashMap<String, Option<(PathBuf, u64, u64)>>,
+    buckets: RadarBuckets,
     threshold_bytes: u64,
+    blocklist: &HardBlocklist,
 ) -> Vec<RadarEntry> {
     let mut entries: Vec<RadarEntry> = buckets
         .into_values()
@@ -701,6 +700,7 @@ fn finalize_mft_buckets(
         .filter_map(|(path, bytes, files)| {
             if bytes >= threshold_bytes {
                 Some(RadarEntry {
+                    protected: blocklist.is_blocked_for_recursive_delete(&path).is_some(),
                     path,
                     bytes,
                     files,
@@ -727,7 +727,7 @@ pub fn aggregate_mft_entries<'a>(
 ) -> Vec<RadarEntry> {
     let clean_root = strip_device_or_extended_prefix(root);
     let root_norm = normalize_for_match(&clean_root);
-    let mut buckets: HashMap<String, Option<(PathBuf, u64, u64)>> = HashMap::new();
+    let mut buckets: RadarBuckets = HashMap::new();
 
     for (path, size_bytes, is_dir, is_reparse) in entries {
         if is_dir || is_reparse {
@@ -740,12 +740,15 @@ pub fn aggregate_mft_entries<'a>(
             path,
             size_bytes,
             covered_paths,
-            blocklist,
             &mut buckets,
         );
     }
 
-    finalize_mft_buckets(buckets, threshold_bytes)
+    finalize_mft_buckets(buckets, threshold_bytes, blocklist)
+}
+
+fn is_canceled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|c| c.load(Ordering::Relaxed))
 }
 
 /// Attempts an elevated streaming `$MFT` scan for a single local NTFS drive root.
@@ -756,6 +759,7 @@ pub fn try_scan_radar_mft(
     time_budget: Duration,
     covered_paths: &HashSet<String>,
     blocklist: &HardBlocklist,
+    cancel: Option<&AtomicBool>,
 ) -> Option<RadarReport> {
     let start = Instant::now();
     let deadline = start + time_budget;
@@ -767,16 +771,17 @@ pub fn try_scan_radar_mft(
 
     let clean_root = strip_device_or_extended_prefix(root);
     let root_norm = normalize_for_match(&clean_root);
-    let mut buckets: HashMap<String, Option<(PathBuf, u64, u64)>> = HashMap::new();
+    let mut buckets: RadarBuckets = HashMap::new();
     let mut timed_out = false;
+    let stopped = || Instant::now() >= deadline || is_canceled(cancel);
 
     while let Some(chunk) = scan.next_chunk().ok()? {
-        if Instant::now() >= deadline {
+        if stopped() {
             timed_out = true;
             break;
         }
         for (idx, file) in chunk.files().enumerate() {
-            if (idx & 4095) == 0 && Instant::now() >= deadline {
+            if (idx & 4095) == 0 && stopped() {
                 timed_out = true;
                 break;
             }
@@ -795,7 +800,6 @@ pub fn try_scan_radar_mft(
                     p,
                     info.size,
                     covered_paths,
-                    blocklist,
                     &mut buckets,
                 );
             }
@@ -805,7 +809,7 @@ pub fn try_scan_radar_mft(
         }
     }
 
-    let entries = finalize_mft_buckets(buckets, threshold_bytes);
+    let entries = finalize_mft_buckets(buckets, threshold_bytes, blocklist);
     Some(RadarReport {
         entries,
         timed_out,
@@ -817,7 +821,7 @@ pub fn try_scan_radar_mft(
 
 /// On-demand, time-capped, parallel read-only Large Folder Radar.
 /// Finds unknown directories under `roots` exceeding `threshold_bytes` that are not already
-/// covered by the Rule Bank or Hard Blocklist. Always marks entries `read_only = true`.
+/// covered by the Rule Bank, and marks the ones that the Hard Blocklist protects. Always marks entries `read_only = true`.
 pub fn scan_large_folder_radar(
     roots: &[PathBuf],
     threshold_bytes: u64,
@@ -832,6 +836,7 @@ pub fn scan_large_folder_radar(
         covered_paths,
         blocklist,
         false,
+        None,
     )
 }
 
@@ -844,6 +849,7 @@ pub fn scan_large_folder_radar_ex(
     covered_paths: &HashSet<String>,
     blocklist: &HardBlocklist,
     allow_mft: bool,
+    cancel: Option<&AtomicBool>,
 ) -> RadarReport {
     let canonical_roots: Vec<PathBuf> = roots.iter().map(|r| canonicalize_drive_root(r)).collect();
 
@@ -854,6 +860,7 @@ pub fn scan_large_folder_radar_ex(
             time_budget,
             covered_paths,
             blocklist,
+            cancel,
         ) {
             return report;
         }
@@ -880,23 +887,25 @@ pub fn scan_large_folder_radar_ex(
             if is_covered(&norm, covered_paths) {
                 continue;
             }
-            if blocklist
-                .is_blocked_for_recursive_delete(&entry.path)
-                .is_some()
-            {
-                continue;
-            }
             candidates.push(entry.path);
         }
     }
 
+    // Protected folders are often the largest ones, so they are measured and marked, not hidden.
+    let measure_all = HardBlocklist::measure_only();
+    let limits = WalkLimits {
+        deadline: Some(deadline),
+        cancel,
+        ..Default::default()
+    };
     let results: Vec<(Option<RadarEntry>, bool)> = candidates
         .par_iter()
         .map(|dir| {
-            let stats = measure_path(dir, &[], blocklist, Some(deadline));
+            let stats = measure_path_with(dir, &[], &measure_all, &limits);
             let entry = if stats.bytes >= threshold_bytes {
                 Some(RadarEntry {
                     path: dir.clone(),
+                    protected: blocklist.is_blocked_for_recursive_delete(dir).is_some(),
                     bytes: stats.bytes,
                     files: stats.files,
                     read_only: true,

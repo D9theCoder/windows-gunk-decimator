@@ -33,7 +33,7 @@ Start `wgd.exe` without options.
 | Drive gauges | Free space of each fixed drive, and the projected gain of the checked items. |
 | Directory tree panel | Read-only folder sizes inside the selected row. |
 | Activity line | The current operation and the engine that does it. |
-| Large Folder Radar | Finds unknown folders larger than 500 MB. Results are read-only. Double-click a result to open it in Explorer. |
+| Large Folder Radar | Finds folders larger than 500 MB that no rule covers. Protected folders are shown and marked. Results are read-only. Double-click a result to open it in Explorer. |
 | Right-click menu | Open in Explorer, inspect the directory tree, copy paths, show the target paths in the log, add to the ignore list. |
 | Restart as Admin | Starts again with Administrator rights for system items, and keeps your user profile as the target. |
 | **File > Import & Audit Rule Pack** | Checks a rule pack against the Hard Blocklist, then merges it into `wgd-rules.toml`. |

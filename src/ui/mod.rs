@@ -1914,7 +1914,8 @@ impl WindowState {
         ));
 
         let ctx = self.ctx.clone();
-        let covered = self.covered_paths.borrow().clone();
+        let mut covered = self.covered_paths.borrow().clone();
+        covered.extend(self.ignore_list.borrow().iter().cloned());
         let queue = self.queue();
         thread::spawn(move || {
             let report = scan_large_folder_radar_ex(
@@ -1924,6 +1925,7 @@ impl WindowState {
                 &covered,
                 &HardBlocklist::from_context(&ctx),
                 ctx.is_elevated,
+                None,
             );
             queue.push(UiEvent::RadarComplete { root, report });
         });
@@ -1931,7 +1933,7 @@ impl WindowState {
 
     unsafe fn show_radar_report(&self, root: &Path, report: RadarReport) {
         self.log(&format!(
-            "Radar complete [{}] for {} in {:.2}s (timed_out={}): {} unknown folder(s) >= {}.",
+            "Radar complete [{}] for {} in {:.2}s (timed_out={}): {} folder(s) >= {} outside the known rules.",
             if report.used_mft {
                 "MFT Fast-Path"
             } else {
@@ -1953,7 +1955,11 @@ impl WindowState {
                     e.path,
                     e.bytes,
                     e.files,
-                    "Read-only (double-click to open)",
+                    if e.protected {
+                        "Protected, read-only (double-click to open)"
+                    } else {
+                        "Read-only (double-click to open)"
+                    },
                 )
             })
             .collect();

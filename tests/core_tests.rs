@@ -799,6 +799,8 @@ fn test_14_mft_radar_aggregation_and_exclusions() {
         &bl,
     );
 
+    let (protected, entries): (Vec<_>, Vec<_>) = entries.into_iter().partition(|e| e.protected);
+    assert_eq!(protected.len(), 2, "shown and marked: {protected:?}");
     assert_eq!(
         entries.len(),
         2,
