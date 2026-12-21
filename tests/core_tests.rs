@@ -139,7 +139,7 @@ fn test_02_reparse_point_junction_never_traversed() {
     let fx_outside = TempFixture::new("junction-outside");
 
     let target_file = fx_outside.write_bytes("precious.bin", &vec![42u8; 4096]);
-    let inside_file = fx_scan.write_bytes("local.bin", &vec![1u8; 100]);
+    let inside_file = fx_scan.write_bytes("local.bin", &[1u8; 100]);
     let junction = fx_scan.path().join("link_out");
     create_junction(&junction, fx_outside.path());
 
@@ -487,12 +487,12 @@ fn test_08_mock_service_guard_stops_running_only_and_restores_on_ok_and_err() {
 
     // Case B: Err / early-return path relying on Drop
     let mock_err = MockServiceController::with_states(&[("wuauserv", true), ("bits", true)]);
-    let res: Result<(), &str> = (|| {
+    let res: Result<(), &str> = {
         let _guard = ServiceGuard::acquire(&mock_err, &hooks);
         assert!(!mock_err.is_up("wuauserv"));
         assert!(!mock_err.is_up("bits"));
         Err("simulated failure")
-    })();
+    };
     assert!(res.is_err());
     assert!(mock_err.is_up("wuauserv"));
     assert!(mock_err.is_up("bits"));
@@ -558,7 +558,7 @@ fn test_09_dry_run_clean_deletes_zero_files_and_reports_expected_counts() {
 fn test_10_large_folder_radar_threshold_exclusion_and_readonly() {
     let fx = TempFixture::new("radar");
     fx.write_bytes("unknown_big/data.bin", &vec![9u8; 4096]);
-    fx.write_bytes("unknown_small/data.bin", &vec![9u8; 128]);
+    fx.write_bytes("unknown_small/data.bin", &[9u8; 128]);
     let covered_dir = fx
         .write_bytes("covered_big/data.bin", &vec![9u8; 8192])
         .parent()
@@ -906,7 +906,7 @@ fn test_16_inspect_directory_tree_depth_and_reparse_safety() {
     fx.write_bytes("big/deep/nested.bin", &vec![1u8; 3000]);
     fx.write_bytes("big/top.bin", &vec![1u8; 1000]);
     fx.write_bytes("medium/m.bin", &vec![1u8; 2000]);
-    fx.write_bytes("small.bin", &vec![1u8; 100]);
+    fx.write_bytes("small.bin", &[1u8; 100]);
     fx.write_bytes("Cookies/session.sqlite", &vec![1u8; 9000]);
     create_junction(&fx.path().join("link_out"), fx_outside.path());
 

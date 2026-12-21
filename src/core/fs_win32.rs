@@ -303,7 +303,7 @@ fn resolve_nt_query_directory_file_ex() -> Option<NtQueryDirectoryFileExFn> {
         if hmod.is_null() {
             return None;
         }
-        let proc = GetProcAddress(hmod, b"NtQueryDirectoryFileEx\0".as_ptr())?;
+        let proc = GetProcAddress(hmod, c"NtQueryDirectoryFileEx".as_ptr().cast())?;
         Some(std::mem::transmute::<
             unsafe extern "system" fn() -> isize,
             NtQueryDirectoryFileExFn,
@@ -405,7 +405,7 @@ pub fn read_dir_nt(dir: &Path) -> Result<Vec<DirEntryInfo>, u32> {
                 let name_len_bytes =
                     u32::from_le_bytes(raw[offset + 60..offset + 64].try_into().unwrap()) as usize;
 
-                if name_len_bytes % 2 != 0 {
+                if !name_len_bytes.is_multiple_of(2) {
                     return Err(ERROR_INVALID_PARAMETER);
                 }
                 let Some(name_end) = hdr_end.checked_add(name_len_bytes) else {
@@ -418,7 +418,9 @@ pub fn read_dir_nt(dir: &Path) -> Result<Vec<DirEntryInfo>, u32> {
                 let name_bytes = &raw[hdr_end..name_end];
                 if !is_dot_or_dotdot_utf16le(name_bytes) {
                     let u16_iter = name_bytes
-                        .chunks_exact(2)
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
                         .map(|c| u16::from_le_bytes([c[0], c[1]]));
                     let name: String = std::char::decode_utf16(u16_iter)
                         .map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER))

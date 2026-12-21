@@ -35,10 +35,7 @@ pub fn normalize_str(raw: &str) -> String {
     for (i, ch) in s.chars().enumerate() {
         let lower = ch.to_ascii_lowercase();
         if lower == '\\' {
-            if is_unc && i < 2 {
-                out.push('\\');
-                prev_sep = true;
-            } else if !prev_sep {
+            if !prev_sep || (is_unc && i < 2) {
                 out.push('\\');
                 prev_sep = true;
             }

@@ -82,6 +82,7 @@ const fn button(id: usize, label: &'static str, width: i32) -> Button {
     Button { id, label, width }
 }
 
+#[allow(clippy::type_complexity)]
 /// Every dialog is a header text, an optional combo box, one large body, and a button row.
 struct Dialog<'a> {
     state: &'a WindowState,

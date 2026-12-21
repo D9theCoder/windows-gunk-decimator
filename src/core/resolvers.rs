@@ -523,7 +523,7 @@ pub fn inspect_wsl_vhdx(targets: &[PathBuf]) -> Vec<WslDiskReport> {
         }
     }
 
-    reports.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+    reports.sort_by_key(|e| std::cmp::Reverse(e.bytes));
     reports
 }
 
@@ -651,7 +651,7 @@ fn finalize_mft_buckets(
             }
         })
         .collect();
-    entries.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+    entries.sort_by_key(|e| std::cmp::Reverse(e.bytes));
     entries
 }
 
@@ -856,7 +856,7 @@ pub fn scan_large_folder_radar_ex(
             entries.push(e);
         }
     }
-    entries.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+    entries.sort_by_key(|e| std::cmp::Reverse(e.bytes));
 
     RadarReport {
         entries,

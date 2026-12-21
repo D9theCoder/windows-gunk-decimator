@@ -32,13 +32,15 @@ pub fn decode_wsl_output(bytes: &[u8]) -> String {
     let has_utf16_bom = bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE;
     let looks_utf16le = has_utf16_bom
         || (bytes.len() >= 4
-            && bytes.len() % 2 == 0
+            && bytes.len().is_multiple_of(2)
             && bytes.iter().skip(1).step_by(2).filter(|&&b| b == 0).count() * 2 >= bytes.len() / 3);
 
     if looks_utf16le {
         let slice = if has_utf16_bom { &bytes[2..] } else { bytes };
         let u16s: Vec<u16> = slice
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .filter(|&c| c != 0)
             .collect();

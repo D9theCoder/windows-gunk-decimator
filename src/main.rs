@@ -206,7 +206,7 @@ fn main() {
         let root = canonicalize_drive_root(&root);
         let blocklist = HardBlocklist::from_context(&ctx);
         let radar = scan_large_folder_radar_ex(
-            &[root.clone()],
+            std::slice::from_ref(&root),
             DEFAULT_RADAR_THRESHOLD_BYTES,
             Duration::from_secs(30),
             &report.covered_paths,
