@@ -82,23 +82,29 @@ fn strip_segment_trailing_dots_spaces(norm: &str) -> String {
 }
 
 fn collapse_dot_segments(norm: &str) -> String {
-    if !norm.contains(r"\.") && norm != "." && norm != ".." && !norm.starts_with(r".\") && !norm.starts_with(r"..\") {
+    if !norm.contains(r"\.")
+        && norm != "."
+        && norm != ".."
+        && !norm.starts_with(r".\")
+        && !norm.starts_with(r"..\")
+    {
         return norm.to_string();
     }
 
     let b = norm.as_bytes();
-    let (prefix, rest) = if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' {
-        (&norm[..3], &norm[3..])
-    } else if let Some(after_unc) = norm.strip_prefix(r"\\") {
-        let mut parts = after_unc.splitn(3, '\\');
-        let server = parts.next().unwrap_or("");
-        let share = parts.next().unwrap_or("");
-        let tail = parts.next().unwrap_or("");
-        let prefix_len = 2 + server.len() + usize::from(!share.is_empty()) + share.len();
-        (&norm[..prefix_len], tail)
-    } else {
-        ("", norm)
-    };
+    let (prefix, rest) =
+        if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' {
+            (&norm[..3], &norm[3..])
+        } else if let Some(after_unc) = norm.strip_prefix(r"\\") {
+            let mut parts = after_unc.splitn(3, '\\');
+            let server = parts.next().unwrap_or("");
+            let share = parts.next().unwrap_or("");
+            let tail = parts.next().unwrap_or("");
+            let prefix_len = 2 + server.len() + usize::from(!share.is_empty()) + share.len();
+            (&norm[..prefix_len], tail)
+        } else {
+            ("", norm)
+        };
 
     let mut stack: Vec<&str> = Vec::new();
     for seg in rest.split('\\') {
@@ -158,8 +164,7 @@ pub fn is_unsafe_device_namespace(raw: &str) -> bool {
         let lower_rest = rest.to_ascii_lowercase();
         let is_unc = lower_rest.starts_with(r"unc\");
         let b = rest.as_bytes();
-        let is_drive =
-            b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\';
+        let is_drive = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\';
         return !is_unc && !is_drive;
     }
     false
@@ -389,7 +394,12 @@ impl HardBlocklist {
             normalize_for_match(&ctx.user_profile.join("Documents")),
             normalize_for_match(&ctx.user_profile.join("Pictures")),
             normalize_for_match(&ctx.user_profile.join("Videos")),
-            normalize_for_match(&ctx.local_app_data.join("Microsoft").join("OneDrive").join("ListSync")),
+            normalize_for_match(
+                &ctx.local_app_data
+                    .join("Microsoft")
+                    .join("OneDrive")
+                    .join("ListSync"),
+            ),
             normalize_for_match(&ctx.user_profile.join(".claude").join("projects")),
             normalize_for_match(&ctx.user_profile.join(".codex").join("sessions")),
             normalize_for_match(&ctx.user_profile.join(".cargo").join("bin")),
@@ -509,14 +519,35 @@ impl HardBlocklist {
             (r"windows\installer", "Protected Windows Installer cache"),
             (r"programdata\package cache", "Protected Package Cache"),
             (r"onedrive\listsync", "Protected OneDrive ListSync database"),
-            (r"microsoft\tokenbroker", "Protected Windows WAM authentication token cache"),
-            (r"microsoft\identity", "Protected Microsoft Identity authentication cache"),
-            (r"microsoft\onenote", "Protected OneNote local notebook cache"),
-            (r"microsoft\credentials", "Protected Windows Credential Manager store"),
+            (
+                r"microsoft\tokenbroker",
+                "Protected Windows WAM authentication token cache",
+            ),
+            (
+                r"microsoft\identity",
+                "Protected Microsoft Identity authentication cache",
+            ),
+            (
+                r"microsoft\onenote",
+                "Protected OneNote local notebook cache",
+            ),
+            (
+                r"microsoft\credentials",
+                "Protected Windows Credential Manager store",
+            ),
             (r"microsoft\protect", "Protected Windows DPAPI master keys"),
-            (r"microsoft\vault", "Protected Windows Web Credentials vault"),
-            (r"microsoft\crypto", "Protected Windows user cryptographic keys"),
-            (r"microsoft\systemcertificates", "Protected Windows user certificates"),
+            (
+                r"microsoft\vault",
+                "Protected Windows Web Credentials vault",
+            ),
+            (
+                r"microsoft\crypto",
+                "Protected Windows user cryptographic keys",
+            ),
+            (
+                r"microsoft\systemcertificates",
+                "Protected Windows user certificates",
+            ),
             (r".claude\projects", "Protected Claude projects directory"),
             (r".codex\sessions", "Protected Codex sessions directory"),
             (r".cargo\bin", "Protected Cargo binaries directory"),
@@ -530,7 +561,10 @@ impl HardBlocklist {
             (r"local storage", "Protected browser Local Storage"),
             (r"session storage", "Protected browser Session Storage"),
             (r"sessions", "Protected browser Sessions"),
-            (r"service worker\database", "Protected Service Worker Database"),
+            (
+                r"service worker\database",
+                "Protected Service Worker Database",
+            ),
             (r"thesis", "Protected thesis directory"),
             (r"tesis", "Protected thesis directory"),
             (r"photos\scrapper", "Protected Photos\\scrapper directory"),

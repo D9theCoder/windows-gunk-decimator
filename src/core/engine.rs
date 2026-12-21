@@ -10,13 +10,13 @@ use crate::core::diagnostics::{compute_drive_deltas, query_fixed_drives, DriveSp
 use crate::core::fs_win32::{
     delete_path, get_attributes, measure_path, DeleteStats, ScanStats, MAX_ERROR_SAMPLES,
 };
-use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
 use crate::core::resolvers::{
     discover_signatures, inspect_wsl_vhdx, resolve_keep_newest, resolve_keep_newest_entries,
     WslDiskReport,
 };
 use crate::core::rules::{expand_env, expand_env_and_globs, ResolverKind, Rule};
 use crate::core::system::{list_running_processes, ServiceController, ServiceGuard, UserState};
+use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScanItem {
@@ -87,10 +87,7 @@ fn is_ignored(norm: &str, ignore_list: &HashSet<String>) -> bool {
         return true;
     }
     for ign in ignore_list {
-        if norm.len() > ign.len()
-            && norm.starts_with(ign)
-            && norm.as_bytes()[ign.len()] == b'\\'
-        {
+        if norm.len() > ign.len() && norm.starts_with(ign) && norm.as_bytes()[ign.len()] == b'\\' {
             return true;
         }
     }
@@ -162,8 +159,8 @@ pub fn scan_all(
                         if is_ignored(&norm, ignore_list) || !seen.insert(norm.clone()) {
                             continue;
                         }
-                        let is_dir = get_attributes(&p)
-                            .is_some_and(|a| (a & FILE_ATTRIBUTE_DIRECTORY) != 0);
+                        let is_dir =
+                            get_attributes(&p).is_some_and(|a| (a & FILE_ATTRIBUTE_DIRECTORY) != 0);
                         let blocked = if is_dir {
                             blocklist.is_blocked_for_recursive_delete(&p)
                         } else {
@@ -436,7 +433,13 @@ pub fn clean_selected<C: ServiceController>(
         };
 
         for p in &item.paths {
-            let s = delete_path(p, item.delete_root_dirs, &item.excludes, &blocklist, dry_run);
+            let s = delete_path(
+                p,
+                item.delete_root_dirs,
+                &item.excludes,
+                &blocklist,
+                dry_run,
+            );
             agg.merge(s);
         }
 

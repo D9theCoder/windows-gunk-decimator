@@ -339,10 +339,7 @@ fn is_covered(norm: &str, covered: &HashSet<String>) -> bool {
     }
     // Check if any covered rule target is an ancestor of this candidate.
     for cov in covered {
-        if norm.len() > cov.len()
-            && norm.starts_with(cov)
-            && norm.as_bytes()[cov.len()] == b'\\'
-        {
+        if norm.len() > cov.len() && norm.starts_with(cov) && norm.as_bytes()[cov.len()] == b'\\' {
             return true;
         }
     }
@@ -466,7 +463,9 @@ fn discover_walk(
 
         if is_signature_match(&name_lower, parent_name_lower, depth) {
             // Final Hard Blocklist check before flagging.
-            if blocklist.is_blocked_for_recursive_delete(&entry.path).is_none()
+            if blocklist
+                .is_blocked_for_recursive_delete(&entry.path)
+                .is_none()
                 && seen_norms.insert(norm)
             {
                 found.push(entry.path);
@@ -621,7 +620,9 @@ fn accumulate_mft_entry(
     let bucket_norm = normalize_for_match(&bucket_path);
 
     if is_covered(&bucket_norm, covered_paths)
-        || blocklist.is_blocked_for_recursive_delete(&bucket_path).is_some()
+        || blocklist
+            .is_blocked_for_recursive_delete(&bucket_path)
+            .is_some()
     {
         buckets.insert(bucket_key.to_string(), None);
         return;
@@ -819,7 +820,10 @@ pub fn scan_large_folder_radar_ex(
             if is_covered(&norm, covered_paths) {
                 continue;
             }
-            if blocklist.is_blocked_for_recursive_delete(&entry.path).is_some() {
+            if blocklist
+                .is_blocked_for_recursive_delete(&entry.path)
+                .is_some()
+            {
                 continue;
             }
             candidates.push(entry.path);

@@ -107,7 +107,9 @@ pub const ALLOWED_SERVICE_HOOKS: &[&str] = &["wuauserv", "bits", "dosvc"];
 
 pub fn is_allowed_service_hook(name: &str) -> bool {
     let lower = name.trim().to_ascii_lowercase();
-    ALLOWED_SERVICE_HOOKS.iter().any(|allowed| *allowed == lower)
+    ALLOWED_SERVICE_HOOKS
+        .iter()
+        .any(|allowed| *allowed == lower)
 }
 
 pub struct Win32ServiceController;
@@ -167,7 +169,9 @@ impl ServiceController for Win32ServiceController {
             if err == ERROR_SERVICE_NOT_ACTIVE {
                 return Ok(());
             }
-            return Err(format!("ControlService(STOP) failed for '{name}' (err={err})"));
+            return Err(format!(
+                "ControlService(STOP) failed for '{name}' (err={err})"
+            ));
         }
 
         let deadline = Instant::now() + Duration::from_secs(15);
@@ -324,8 +328,7 @@ impl UserState {
         let json = serde_json::to_string_pretty(&data)
             .map_err(|e| format!("Failed to serialize ignore list: {e}"))?;
         let path = dir.join("wgd-ignore.json");
-        std::fs::write(&path, json)
-            .map_err(|e| format!("Failed to write {}: {e}", path.display()))
+        std::fs::write(&path, json).map_err(|e| format!("Failed to write {}: {e}", path.display()))
     }
 
     pub fn local_timestamp_compact() -> String {
@@ -346,7 +349,10 @@ impl UserState {
         )
     }
 
-    pub fn write_cleanup_log(dir: &Path, report: &CleanupReport) -> Result<(PathBuf, PathBuf), String> {
+    pub fn write_cleanup_log(
+        dir: &Path,
+        report: &CleanupReport,
+    ) -> Result<(PathBuf, PathBuf), String> {
         std::fs::create_dir_all(dir)
             .map_err(|e| format!("Failed to create log dir {}: {e}", dir.display()))?;
         let stamp = Self::local_timestamp_compact();

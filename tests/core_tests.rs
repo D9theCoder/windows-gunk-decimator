@@ -118,7 +118,10 @@ fn test_01_delete_reserved_filename_nul_via_extended_path() {
             std::ptr::null_mut(),
         )
     };
-    assert_ne!(handle, INVALID_HANDLE_VALUE, "failed to create \\\\?\\...\\NUL");
+    assert_ne!(
+        handle, INVALID_HANDLE_VALUE,
+        "failed to create \\\\?\\...\\NUL"
+    );
     unsafe { CloseHandle(handle) };
 
     assert!(get_attributes(&nul_path).is_some(), "NUL file should exist");
@@ -230,7 +233,9 @@ fn test_03_hard_blocklist_comprehensive() {
         .is_blocked_for_recursive_delete(Path::new(r"C:\Users\alice\.t3\userdata"))
         .is_some());
     assert!(bl
-        .is_blocked_for_recursive_delete(Path::new(r"C:\Users\alice\AppData\Local\Microsoft\OneDrive"))
+        .is_blocked_for_recursive_delete(Path::new(
+            r"C:\Users\alice\AppData\Local\Microsoft\OneDrive"
+        ))
         .is_some());
 
     // Positive checks: safe cache paths must be ALLOWED.
@@ -285,7 +290,11 @@ fn test_04_keep_newest_semver_and_active_symlink_protection() {
     let removable = resolve_keep_newest(fx.path(), &bl);
     let norms: HashSet<String> = removable.iter().map(|p| normalize_for_match(p)).collect();
 
-    assert_eq!(removable.len(), 1, "only 1.10.0 should be removable: {removable:?}");
+    assert_eq!(
+        removable.len(),
+        1,
+        "only 1.10.0 should be removable: {removable:?}"
+    );
     assert!(norms.contains(&normalize_for_match(&v110)));
     assert!(!norms.contains(&normalize_for_match(&v120)));
     assert!(!norms.contains(&normalize_for_match(&v200)));
@@ -297,13 +306,41 @@ fn test_05_signature_discovery_finds_safe_caches_and_skips_auth() {
     let fx = TempFixture::new("discovery");
     let local = fx.path().join("Local");
 
-    let updater = fx.write_bytes("Local/foo-updater/pending.exe", b"1").parent().unwrap().to_path_buf();
-    let ebwebview = fx.write_bytes("Local/MyApp/EBWebView/data.bin", b"1").parent().unwrap().to_path_buf();
-    let crashpad = fx.write_bytes("Local/OtherApp/Crashpad/dump.dmp", b"1").parent().unwrap().to_path_buf();
-    let cache = fx.write_bytes("Local/Browser/Default/Cache/f_0001", b"1").parent().unwrap().to_path_buf();
-    let cookies = fx.write_bytes("Local/Browser/Default/Cookies/sqlite", b"1").parent().unwrap().to_path_buf();
-    let local_storage = fx.write_bytes("Local/Browser/Default/Local Storage/leveldb", b"1").parent().unwrap().to_path_buf();
-    let indexed_db = fx.write_bytes("Local/Browser/Default/IndexedDB/db", b"1").parent().unwrap().to_path_buf();
+    let updater = fx
+        .write_bytes("Local/foo-updater/pending.exe", b"1")
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let ebwebview = fx
+        .write_bytes("Local/MyApp/EBWebView/data.bin", b"1")
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let crashpad = fx
+        .write_bytes("Local/OtherApp/Crashpad/dump.dmp", b"1")
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let cache = fx
+        .write_bytes("Local/Browser/Default/Cache/f_0001", b"1")
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let cookies = fx
+        .write_bytes("Local/Browser/Default/Cookies/sqlite", b"1")
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let local_storage = fx
+        .write_bytes("Local/Browser/Default/Local Storage/leveldb", b"1")
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let indexed_db = fx
+        .write_bytes("Local/Browser/Default/IndexedDB/db", b"1")
+        .parent()
+        .unwrap()
+        .to_path_buf();
 
     let ctx = UserContext::synthetic_for_test(&fx.path().join("__ctx__"));
     let bl = HardBlocklist::from_context(&ctx);
@@ -339,7 +376,10 @@ fn test_06_readonly_file_deletion_via_file_disposition_info_ex() {
 
     assert_eq!(stats.files_deleted, 1);
     assert_eq!(stats.bytes_freed, 512);
-    assert!(get_attributes(&ro_file).is_none(), "read-only file should be deleted");
+    assert!(
+        get_attributes(&ro_file).is_none(),
+        "read-only file should be deleted"
+    );
 }
 
 #[test]
@@ -369,8 +409,14 @@ fn test_07_locked_file_skip_and_continue() {
 
     unsafe { CloseHandle(handle) };
 
-    assert!(stats.skipped_locked >= 1, "expected skipped_locked >= 1, got {stats:?}");
-    assert_eq!(stats.files_deleted, 1, "sibling file should still be deleted");
+    assert!(
+        stats.skipped_locked >= 1,
+        "expected skipped_locked >= 1, got {stats:?}"
+    );
+    assert_eq!(
+        stats.files_deleted, 1,
+        "sibling file should still be deleted"
+    );
     assert_eq!(stats.bytes_freed, 512);
     assert!(!sibling.exists(), "sibling should be deleted");
     assert!(locked.exists(), "locked file should remain");
@@ -491,7 +537,16 @@ fn test_09_dry_run_clean_deletes_zero_files_and_reports_expected_counts() {
     selected.insert("test-cache".to_string());
     let mock = MockServiceController::default();
 
-    let report = clean_selected(&ctx, &[item], &selected, true, false, &mock, None, |_, _, _| {});
+    let report = clean_selected(
+        &ctx,
+        &[item],
+        &selected,
+        true,
+        false,
+        &mock,
+        None,
+        |_, _, _| {},
+    );
     assert!(report.dry_run);
     assert_eq!(report.total_files_deleted, 2);
     assert_eq!(report.total_bytes_freed, 1000);
@@ -524,7 +579,11 @@ fn test_10_large_folder_radar_threshold_exclusion_and_readonly() {
     );
 
     assert!(!radar.timed_out);
-    assert_eq!(radar.entries.len(), 1, "expected only unknown_big: {radar:?}");
+    assert_eq!(
+        radar.entries.len(),
+        1,
+        "expected only unknown_big: {radar:?}"
+    );
     let entry = &radar.entries[0];
     assert_eq!(entry.path, fx.path().join("unknown_big"));
     assert_eq!(entry.bytes, 4096);
@@ -535,7 +594,11 @@ fn test_10_large_folder_radar_threshold_exclusion_and_readonly() {
 #[test]
 fn test_embedded_rules_parse_and_scan_synthetic_profile() {
     let rules = load_rules(None).expect("embedded default_rules.toml must parse cleanly");
-    assert!(rules.len() >= 25, "expected comprehensive rule bank, got {}", rules.len());
+    assert!(
+        rules.len() >= 25,
+        "expected comprehensive rule bank, got {}",
+        rules.len()
+    );
 
     let fx = TempFixture::new("synthetic-profile");
     let ctx = UserContext::synthetic_for_test(fx.path());
@@ -603,7 +666,11 @@ fn test_13_nt_query_directory_parity_and_benchmark() {
         ff_elapsed.as_secs_f64() * 1000.0
     );
 
-    assert_eq!(nt_entries.len(), 3003, "expected 3000 files + 2 subdirs + 1 junction");
+    assert_eq!(
+        nt_entries.len(),
+        3003,
+        "expected 3000 files + 2 subdirs + 1 junction"
+    );
     assert_eq!(nt_entries.len(), ff_entries.len());
 
     nt_entries.sort_by(|a, b| a.name.cmp(&b.name));
@@ -613,7 +680,11 @@ fn test_13_nt_query_directory_parity_and_benchmark() {
         assert_eq!(nt.name, ff.name);
         assert_eq!(nt.size, ff.size, "size mismatch for {}", nt.name);
         assert_eq!(nt.is_dir, ff.is_dir, "is_dir mismatch for {}", nt.name);
-        assert_eq!(nt.is_reparse, ff.is_reparse, "is_reparse mismatch for {}", nt.name);
+        assert_eq!(
+            nt.is_reparse, ff.is_reparse,
+            "is_reparse mismatch for {}",
+            nt.name
+        );
     }
 
     let j = nt_entries
@@ -635,36 +706,97 @@ fn test_14_mft_radar_aggregation_and_exclusions() {
 
     let sample: Vec<(PathBuf, u64, bool, bool)> = vec![
         // Unknown big folder across multiple nested files (bucket into BigApp = 1,500)
-        (PathBuf::from(r"\\.\C:\Users\alice\BigApp\a.bin"), 900, false, false),
-        (PathBuf::from(r"\\.\C:\Users\alice\BigApp\sub\b.bin"), 600, false, false),
+        (
+            PathBuf::from(r"\\.\C:\Users\alice\BigApp\a.bin"),
+            900,
+            false,
+            false,
+        ),
+        (
+            PathBuf::from(r"\\.\C:\Users\alice\BigApp\sub\b.bin"),
+            600,
+            false,
+            false,
+        ),
         // Directory record itself must be ignored
-        (PathBuf::from(r"\\.\C:\Users\alice\BigApp\sub"), 0, true, false),
+        (
+            PathBuf::from(r"\\.\C:\Users\alice\BigApp\sub"),
+            0,
+            true,
+            false,
+        ),
         // Reparse point must be skipped even if large
-        (PathBuf::from(r"\\.\C:\Users\alice\BigApp\link.bin"), 5000, false, true),
+        (
+            PathBuf::from(r"\\.\C:\Users\alice\BigApp\link.bin"),
+            5000,
+            false,
+            true,
+        ),
         // Loose file directly under root must be ignored (no child dir bucket)
-        (PathBuf::from(r"\\.\C:\Users\alice\loose.bin"), 9999, false, false),
+        (
+            PathBuf::from(r"\\.\C:\Users\alice\loose.bin"),
+            9999,
+            false,
+            false,
+        ),
         // Below threshold (500 < 1000)
-        (PathBuf::from(r"\\.\C:\Users\alice\SmallApp\x.bin"), 500, false, false),
+        (
+            PathBuf::from(r"\\.\C:\Users\alice\SmallApp\x.bin"),
+            500,
+            false,
+            false,
+        ),
         // Second valid bucket (sorted descending: BigApp2 = 2,000 first)
-        (PathBuf::from(r"\\.\C:\Users\alice\BigApp2\data.pak"), 2000, false, false),
+        (
+            PathBuf::from(r"\\.\C:\Users\alice\BigApp2\data.pak"),
+            2000,
+            false,
+            false,
+        ),
         // Covered path excluded
-        (PathBuf::from(r"\\.\C:\Users\alice\CoveredApp\cache\c.bin"), 8000, false, false),
+        (
+            PathBuf::from(r"\\.\C:\Users\alice\CoveredApp\cache\c.bin"),
+            8000,
+            false,
+            false,
+        ),
         // Hard Blocklist exclusions
-        (PathBuf::from(r"\\.\C:\Users\alice\.claude\projects\p\session.jsonl"), 9000, false, false),
-        (PathBuf::from(r"\\.\C:\Users\alice\Cookies\cookies.sqlite"), 7000, false, false),
+        (
+            PathBuf::from(r"\\.\C:\Users\alice\.claude\projects\p\session.jsonl"),
+            9000,
+            false,
+            false,
+        ),
+        (
+            PathBuf::from(r"\\.\C:\Users\alice\Cookies\cookies.sqlite"),
+            7000,
+            false,
+            false,
+        ),
         // Sibling prefix trick (must NOT match alice)
-        (PathBuf::from(r"\\.\C:\Users\alice2\Other\huge.bin"), 10000, false, false),
+        (
+            PathBuf::from(r"\\.\C:\Users\alice2\Other\huge.bin"),
+            10000,
+            false,
+            false,
+        ),
     ];
 
     let entries = aggregate_mft_entries(
         root,
-        sample.iter().map(|(p, sz, d, r)| (p.as_path(), *sz, *d, *r)),
+        sample
+            .iter()
+            .map(|(p, sz, d, r)| (p.as_path(), *sz, *d, *r)),
         1000,
         &covered,
         &bl,
     );
 
-    assert_eq!(entries.len(), 2, "expected BigApp2 and BigApp only: {entries:?}");
+    assert_eq!(
+        entries.len(),
+        2,
+        "expected BigApp2 and BigApp only: {entries:?}"
+    );
 
     assert_eq!(entries[0].path, PathBuf::from(r"C:\Users\alice\BigApp2"));
     assert_eq!(entries[0].bytes, 2000);
@@ -783,7 +915,10 @@ fn test_16_inspect_directory_tree_depth_and_reparse_safety() {
 
     let tree = inspect_directory_tree(fx.path(), 2, 10, &bl, None).expect("tree root");
     assert!(tree.is_dir);
-    assert_eq!(tree.bytes, 6100, "blocked and junction content must not be counted");
+    assert_eq!(
+        tree.bytes, 6100,
+        "blocked and junction content must not be counted"
+    );
     assert_eq!(tree.files, 4);
     assert_eq!(tree.truncated_children, 0);
     let names: Vec<&str> = tree.children.iter().map(|c| c.name.as_str()).collect();
@@ -791,11 +926,18 @@ fn test_16_inspect_directory_tree_depth_and_reparse_safety() {
     assert!(tree.children.windows(2).all(|w| w[0].bytes >= w[1].bytes));
 
     let deep = &tree.children[0].children[0];
-    assert_eq!((deep.name.as_str(), deep.bytes, deep.files), ("deep", 3000, 1));
+    assert_eq!(
+        (deep.name.as_str(), deep.bytes, deep.files),
+        ("deep", 3000, 1)
+    );
     assert!(deep.children.is_empty(), "max_depth must stop expansion");
 
     let cookies = &tree.children[3];
-    assert!(cookies.blocked_reason.as_deref().unwrap().contains("Cookies"));
+    assert!(cookies
+        .blocked_reason
+        .as_deref()
+        .unwrap()
+        .contains("Cookies"));
     assert_eq!(cookies.bytes, 0);
     assert!(cookies.children.is_empty());
 
@@ -806,10 +948,16 @@ fn test_16_inspect_directory_tree_depth_and_reparse_safety() {
     let truncated = inspect_directory_tree(fx.path(), 1, 2, &bl, None).unwrap();
     assert_eq!(truncated.children.len(), 2);
     assert_eq!(truncated.truncated_children, 3);
-    assert_eq!(truncated.bytes, 6100, "totals must include truncated children");
+    assert_eq!(
+        truncated.bytes, 6100,
+        "totals must include truncated children"
+    );
 
     let expired = inspect_directory_tree(fx.path(), 2, 10, &bl, Some(Instant::now())).unwrap();
-    assert!(expired.children.is_empty(), "expired deadline must stop enumeration");
+    assert!(
+        expired.children.is_empty(),
+        "expired deadline must stop enumeration"
+    );
     assert!(inspect_directory_tree(&fx.path().join("missing"), 1, 1, &bl, None).is_none());
 }
 
@@ -833,7 +981,10 @@ fn test_17_restart_manager_detects_current_process_lock() {
                     std::ptr::null_mut(),
                 )
             };
-            assert_ne!(handle, INVALID_HANDLE_VALUE, "failed to open exclusive handle");
+            assert_ne!(
+                handle, INVALID_HANDLE_VALUE,
+                "failed to open exclusive handle"
+            );
             handle
         })
         .collect();
@@ -850,7 +1001,9 @@ fn test_17_restart_manager_detects_current_process_lock() {
 
     let pid_label = format!("(PID {})", std::process::id());
     assert!(
-        owners.iter().any(|o| o.contains(&pid_label) && o.contains(".exe")),
+        owners
+            .iter()
+            .any(|o| o.contains(&pid_label) && o.contains(".exe")),
         "expected current process in {owners:?}"
     );
     assert_eq!(single.skipped_locked, 1);
@@ -860,8 +1013,16 @@ fn test_17_restart_manager_detects_current_process_lock() {
         single.errors
     );
     assert_eq!(folder.skipped_locked, 12);
-    let hinted = folder.errors.iter().filter(|e| e.contains("locked by: ")).count();
-    assert_eq!(hinted, 5, "owner lookups must be capped: {:?}", folder.errors);
+    let hinted = folder
+        .errors
+        .iter()
+        .filter(|e| e.contains("locked by: "))
+        .count();
+    assert_eq!(
+        hinted, 5,
+        "owner lookups must be capped: {:?}",
+        folder.errors
+    );
     assert!(locked.iter().all(|p| p.exists()));
 }
 
@@ -930,7 +1091,10 @@ fn test_19_rule_audit_validator_blocks_unsafe_pack_and_passes_default_rules() {
     );
     assert!(default_report.total_rules >= 25);
     assert!(default_report.accepted_targets > 0);
-    assert!(default_report.read_only_targets > 0, "wsl_report counts as read-only");
+    assert!(
+        default_report.read_only_targets > 0,
+        "wsl_report counts as read-only"
+    );
 
     let unsafe_toml = r#"
 [[rules]]
@@ -987,7 +1151,12 @@ targets = ['%LOCALAPPDATA%\foo-*', '%LOCALAPPDATA%\Foo\Cache', '%WGD_UNKNOWN_VAR
     assert!(unsafe_hits[0].ends_with("Installer"));
     assert!(unsafe_hits[1].ends_with("Cookies"));
     assert!(unsafe_hits[2].ends_with("ext4.vhdx"));
-    assert_eq!(blocked("unsafe-wildcards").len(), 4, "{:?}", report.blocked_targets);
+    assert_eq!(
+        blocked("unsafe-wildcards").len(),
+        4,
+        "{:?}",
+        report.blocked_targets
+    );
     assert_eq!(blocked("unsafe-discovery").len(), 1);
     assert_eq!(
         blocked("unsafe-ancestor-and-traversal").len(),
@@ -1027,7 +1196,10 @@ fn test_20_wsl_repack_guide_generator_readonly() {
         position("wsl --unregister <Distro>"),
         position(r"wsl --import <Distro> <InstallDir> D:\wsl-backup.tar --version 2"),
     ];
-    assert!(order.windows(2).all(|w| w[0] < w[1]), "backup must precede unregister");
+    assert!(
+        order.windows(2).all(|w| w[0] < w[1]),
+        "backup must precede unregister"
+    );
 
     let docker_guides = [
         r"C:\Users\alice\AppData\Local\Docker\wsl\disk\docker_data.vhdx",
@@ -1036,13 +1208,23 @@ fn test_20_wsl_repack_guide_generator_readonly() {
     .map(|p| generate_wsl_repack_guide(Path::new(p), 1024));
     for guide in &docker_guides {
         assert!(guide.is_docker);
-        assert_eq!(guide.commands, ["docker system df", "docker system prune -a"]);
+        assert_eq!(
+            guide.commands,
+            ["docker system df", "docker system prune -a"]
+        );
         assert!(guide.instructions.contains("Docker Desktop > Settings"));
     }
 
     for cmd in docker_guides.iter().chain([&wsl]).flat_map(|g| &g.commands) {
         let lower = cmd.to_ascii_lowercase();
-        for forbidden in [".vhdx", "remove-item", "del ", "rm ", "diskpart", "--volumes"] {
+        for forbidden in [
+            ".vhdx",
+            "remove-item",
+            "del ",
+            "rm ",
+            "diskpart",
+            "--volumes",
+        ] {
             assert!(!lower.contains(forbidden), "destructive command: {cmd}");
         }
     }
@@ -1061,13 +1243,24 @@ fn test_21_install_rule_pack_merges_backs_up_and_refuses_blocked_targets() {
     };
     let safe = r"%LOCALAPPDATA%\vendor\cache";
 
-    let blocked = format!("{}{}", rule("a", "A", safe), rule("b", "B", r"C:\Windows\System32"));
+    let blocked = format!(
+        "{}{}",
+        rule("a", "A", safe),
+        rule("b", "B", r"C:\Windows\System32")
+    );
     assert!(install_rule_pack(&state_dir, &blocked, &ctx).is_err());
     assert!(install_rule_pack(&state_dir, "", &ctx).is_err());
     assert!(!rules_path.exists(), "a refused pack must not write a file");
 
-    let first = format!("# comment\n{}{}", rule("a", "Old", safe), rule("b", "B", safe));
-    assert_eq!(install_rule_pack(&state_dir, &first, &ctx).unwrap(), rules_path);
+    let first = format!(
+        "# comment\n{}{}",
+        rule("a", "Old", safe),
+        rule("b", "B", safe)
+    );
+    assert_eq!(
+        install_rule_pack(&state_dir, &first, &ctx).unwrap(),
+        rules_path
+    );
     let first_file = std::fs::read_to_string(&rules_path).unwrap();
     install_rule_pack(&state_dir, &rule("a", "New", safe), &ctx).unwrap();
 
@@ -1097,7 +1290,11 @@ fn test_22_example_rule_pack_passes_audit() {
     let ctx = UserContext::synthetic_for_test(fix.path());
 
     let report = audit_rules_toml(pack, &ctx).unwrap();
-    assert!(report.blocked_targets.is_empty(), "{:?}", report.blocked_targets);
+    assert!(
+        report.blocked_targets.is_empty(),
+        "{:?}",
+        report.blocked_targets
+    );
     assert!(report.warnings.is_empty(), "{:?}", report.warnings);
 
     let rules = parse_rules_toml(pack).unwrap();
@@ -1131,7 +1328,10 @@ fn test_23_scoop_manifest_is_valid_json_for_the_release_asset() {
     assert_eq!(manifest["bin"], serde_json::json!([[asset, "wgd"]]));
     assert_eq!(manifest["checkver"], "github");
     let autoupdate_url = &manifest["autoupdate"]["architecture"]["64bit"]["url"];
-    assert!(autoupdate_url.as_str().unwrap().ends_with(&format!("/v$version/{asset}")));
+    assert!(autoupdate_url
+        .as_str()
+        .unwrap()
+        .ends_with(&format!("/v$version/{asset}")));
 }
 
 #[test]
@@ -1183,8 +1383,14 @@ fn test_25_delete_path_refuses_protected_ancestor_even_when_delete_root_false() 
     let stats = delete_path(&claude_dir, false, &[], &bl, false);
     assert!(stats.skipped_blocked >= 1, "{stats:?}");
     assert_eq!(stats.files_deleted, 0);
-    assert!(settings.exists(), "sibling settings.json must NOT be deleted");
-    assert!(project_log.exists(), "protected projects/session.jsonl must NOT be deleted");
+    assert!(
+        settings.exists(),
+        "sibling settings.json must NOT be deleted"
+    );
+    assert!(
+        project_log.exists(),
+        "protected projects/session.jsonl must NOT be deleted"
+    );
 }
 
 #[test]
@@ -1209,7 +1415,9 @@ fn test_26_glob_expansion_never_crosses_intermediate_junction() {
 
     // Relative paths and `..` traversal must always expand to empty.
     assert!(expand_env_and_globs(r"relative\path\target", &ctx).is_empty());
-    assert!(expand_env_and_globs(r"%USERPROFILE%\Coding\..\Coding\real_proj\target", &ctx).is_empty());
+    assert!(
+        expand_env_and_globs(r"%USERPROFILE%\Coding\..\Coding\real_proj\target", &ctx).is_empty()
+    );
 }
 
 #[test]
@@ -1340,7 +1548,10 @@ fn test_30_signature_discovery_skips_node_modules_auth_tokens_and_onenote() {
 
     // Must NOT be discovered:
     let npm_pkg = fx
-        .write_bytes("Local/hermes/agent/node_modules/electron-updater/index.js", b"1")
+        .write_bytes(
+            "Local/hermes/agent/node_modules/electron-updater/index.js",
+            b"1",
+        )
         .parent()
         .unwrap()
         .to_path_buf();
@@ -1433,7 +1644,10 @@ fn test_31_delete_path_preserves_root_junction_when_delete_root_false() {
         get_attributes(&relocated_dir).is_some(),
         "root junction must be preserved when delete_root_dir == false"
     );
-    assert!(precious.exists(), "junction target file must stay untouched");
+    assert!(
+        precious.exists(),
+        "junction target file must stay untouched"
+    );
 }
 
 #[test]
@@ -1446,10 +1660,17 @@ fn test_32_keep_newest_entries_groups_by_parent_and_protects_pinned() {
     let ctx = UserContext::synthetic_for_test(Path::new(r"C:\SyntheticRoot"));
     let bl = HardBlocklist::from_context(&ctx);
 
-    let removable = resolve_keep_newest_entries(&[app_a_old.clone(), app_a_new.clone(), app_b_only.clone()], &bl);
+    let removable = resolve_keep_newest_entries(
+        &[app_a_old.clone(), app_a_new.clone(), app_b_only.clone()],
+        &bl,
+    );
     let norms: HashSet<String> = removable.iter().map(|p| normalize_for_match(p)).collect();
 
-    assert_eq!(removable.len(), 1, "only app_a's older binary may be flagged: {removable:?}");
+    assert_eq!(
+        removable.len(),
+        1,
+        "only app_a's older binary may be flagged: {removable:?}"
+    );
     assert!(norms.contains(&normalize_for_match(&app_a_old)));
     assert!(!norms.contains(&normalize_for_match(&app_a_new)));
     assert!(

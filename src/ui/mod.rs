@@ -2002,7 +2002,9 @@ impl WindowState {
                 self.visible_indices
                     .borrow()
                     .iter()
-                    .filter(|&&i| rows[i].checked && remaining_ids.contains(rows[i].rule_id.as_str()))
+                    .filter(|&&i| {
+                        rows[i].checked && remaining_ids.contains(rows[i].rule_id.as_str())
+                    })
                     .count()
             };
             let hidden = items.len().saturating_sub(shown_remaining);

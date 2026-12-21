@@ -6,16 +6,16 @@ use std::time::Instant;
 
 use rayon::prelude::*;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_DIR_NOT_EMPTY, ERROR_FILE_NOT_FOUND,
+    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_DIR_NOT_EMPTY, ERROR_FILE_NOT_FOUND,
     ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_LOCK_VIOLATION, ERROR_NOT_SUPPORTED,
-    ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION, ERROR_USER_MAPPED_FILE, GetLastError, HANDLE,
+    ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION, ERROR_USER_MAPPED_FILE, HANDLE,
     INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, DeleteFileW, FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW,
-    FindNextFileW, GetFileAttributesW, GetFinalPathNameByHandleW, RemoveDirectoryW,
-    SetFileAttributesW, SetFileInformationByHandle, FileDispositionInfoEx, DELETE,
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT,
+    CreateFileW, DeleteFileW, FileDispositionInfoEx, FindClose, FindExInfoBasic,
+    FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, GetFileAttributesW,
+    GetFinalPathNameByHandleW, RemoveDirectoryW, SetFileAttributesW, SetFileInformationByHandle,
+    DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
     FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
@@ -387,7 +387,8 @@ pub fn read_dir_nt(dir: &Path) -> Result<Vec<DirEntryInfo>, u32> {
             let mut offset = 0usize;
 
             loop {
-                let Some(hdr_end) = offset.checked_add(FILE_DIRECTORY_INFORMATION_HEADER_LEN) else {
+                let Some(hdr_end) = offset.checked_add(FILE_DIRECTORY_INFORMATION_HEADER_LEN)
+                else {
                     return Err(ERROR_INVALID_PARAMETER);
                 };
                 if hdr_end > valid_len {
@@ -424,11 +425,7 @@ pub fn read_dir_nt(dir: &Path) -> Result<Vec<DirEntryInfo>, u32> {
                         .collect();
                     let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
                     let is_reparse = is_reparse_point(attrs);
-                    let size = if is_dir {
-                        0
-                    } else {
-                        end_of_file.max(0) as u64
-                    };
+                    let size = if is_dir { 0 } else { end_of_file.max(0) as u64 };
                     let mtime = last_write_time as u64;
                     entries.push(DirEntryInfo {
                         path: dir.join(&name),
@@ -1055,10 +1052,7 @@ fn delete_dir_inner(
                 if is_lock_or_perm_error(err) {
                     stats.skipped_locked += 1;
                 }
-                stats.push_error(format!(
-                    "Skip reparse {} (err={err})",
-                    entry.path.display()
-                ));
+                stats.push_error(format!("Skip reparse {} (err={err})", entry.path.display()));
             }
         }
     }

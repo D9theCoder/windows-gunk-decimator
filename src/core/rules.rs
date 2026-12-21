@@ -93,7 +93,10 @@ pub fn load_rules_layered(exe_dir: Option<&Path>, state_dir: &Path) -> Result<Ve
 /// Loads embedded + external rules from `exe_dir` and `state_dir`, keeping disabled rules
 /// (`enabled = false`) so `scan_all` can add their targets to `covered_paths` and prevent
 /// Signature Discovery or Large Folder Radar from re-flagging explicitly disabled rules.
-pub fn load_rules_layered_all(exe_dir: Option<&Path>, state_dir: &Path) -> Result<Vec<Rule>, String> {
+pub fn load_rules_layered_all(
+    exe_dir: Option<&Path>,
+    state_dir: &Path,
+) -> Result<Vec<Rule>, String> {
     let mut rules = parse_rules_toml(EMBEDDED_RULES_TOML)?;
 
     if let Some(dir) = exe_dir {

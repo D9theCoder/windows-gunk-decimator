@@ -14,7 +14,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 #[derive(Debug, Clone)]
 pub struct WslCleanupOptions {
     pub distro: Option<String>,
-    pub clean_user_caches: bool,      // npm, npx, uv, t3code, ~/.t3/userdata/logs/*
+    pub clean_user_caches: bool, // npm, npx, uv, t3code, ~/.t3/userdata/logs/*
     pub clean_root_maintenance: bool, // journalctl --vacuum-size=50M, apt-get clean
 }
 
@@ -101,7 +101,9 @@ fn spawn_stream_reader<R: std::io::Read + Send + 'static>(
                         }
                     }
                     let decoded = decode_wsl_output(&buf);
-                    let line = decoded.trim_end_matches(&['\r', '\n', '\0'][..]).to_string();
+                    let line = decoded
+                        .trim_end_matches(&['\r', '\n', '\0'][..])
+                        .to_string();
                     if tx.send(line).is_err() {
                         break;
                     }
