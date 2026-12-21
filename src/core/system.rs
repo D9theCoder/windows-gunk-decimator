@@ -194,6 +194,11 @@ impl ServiceController for Win32ServiceController {
 
     fn start_service(&self, name: &str) -> Result<(), String> {
         let (_scm, svc) = Self::open_service(name, SERVICE_QUERY_STATUS | SERVICE_START)?;
+        // Windows refuses to start a service that is still stopping.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Self::query_state(svc.0)? == SERVICE_STOP_PENDING && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(150));
+        }
         let ok = unsafe { StartServiceW(svc.0, 0, std::ptr::null()) };
         if ok == 0 {
             let err = unsafe { GetLastError() };
@@ -237,10 +242,13 @@ impl<'a, C: ServiceController> ServiceGuard<'a, C> {
 
         for svc in services {
             match controller.is_running(svc) {
-                Ok(true) => match controller.stop_service(svc) {
-                    Ok(()) => stopped.push(svc.clone()),
-                    Err(e) => errors.push(format!("stop {svc}: {e}")),
-                },
+                Ok(true) => {
+                    // Also restart it after an error: a stop that timed out can still finish later.
+                    stopped.push(svc.clone());
+                    if let Err(e) = controller.stop_service(svc) {
+                        errors.push(format!("stop {svc}: {e}"));
+                    }
+                }
                 Ok(false) => {
                     // Already stopped; leave stopped when restoring.
                 }

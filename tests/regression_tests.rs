@@ -1,5 +1,6 @@
 //! Regression tests for data-loss and safety bugs. Every test works in its own temporary folder.
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -7,6 +8,7 @@ use windows_gunk_decimator::core::blocklist::HardBlocklist;
 use windows_gunk_decimator::core::context::UserContext;
 use windows_gunk_decimator::core::diagnostics::audit_rules_toml;
 use windows_gunk_decimator::core::fs_win32::{delete_path, delete_path_with, WalkLimits};
+use windows_gunk_decimator::core::system::{ServiceController, ServiceGuard};
 
 struct Fixture(PathBuf);
 
@@ -33,6 +35,31 @@ impl Fixture {
 impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Records calls. With `stop_fails`, a stop request is sent but does not finish in time.
+#[derive(Default)]
+struct Services {
+    stop_fails: bool,
+    events: RefCell<Vec<String>>,
+}
+
+impl ServiceController for Services {
+    fn is_running(&self, _: &str) -> Result<bool, String> {
+        Ok(true)
+    }
+    fn stop_service(&self, name: &str) -> Result<(), String> {
+        self.events.borrow_mut().push(format!("stop {name}"));
+        if self.stop_fails {
+            Err("timed out".to_string())
+        } else {
+            Ok(())
+        }
+    }
+    fn start_service(&self, name: &str) -> Result<(), String> {
+        self.events.borrow_mut().push(format!("start {name}"));
+        Ok(())
     }
 }
 
@@ -102,6 +129,19 @@ fn blocklist_covers_more_user_and_system_data() {
     let file = Path::new(r"C:\Synthetic\x");
     let refused = delete_path(file, true, &[], &HardBlocklist::measure_only(), false);
     assert_eq!(refused.skipped_blocked, 1);
+}
+
+#[test]
+fn service_is_restarted_after_a_stop_timeout() {
+    let services = Services {
+        stop_fails: true,
+        ..Default::default()
+    };
+    ServiceGuard::acquire(&services, &["wuauserv".to_string()]).restore();
+    assert_eq!(
+        *services.events.borrow(),
+        ["stop wuauserv", "start wuauserv"]
+    );
 }
 
 #[test]
