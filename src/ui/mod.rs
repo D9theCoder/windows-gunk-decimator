@@ -14,6 +14,7 @@ use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
@@ -37,7 +38,9 @@ use windows_sys::Win32::UI::Controls::{
     NM_DBLCLK, NM_RCLICK, PBM_SETPOS, PBM_SETRANGE32, SBARS_SIZEGRIP, SB_SETPARTS, SB_SETTEXTW,
     TVN_ITEMEXPANDINGW,
 };
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, VK_ESCAPE};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    EnableWindow, GetFocus, GetKeyState, IsWindowEnabled, SetFocus, VK_CONTROL, VK_ESCAPE, VK_F5,
+};
 use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SHELLEXECUTEINFOW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CheckMenuItem, CreateMenu, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
@@ -48,7 +51,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, CBN_SELCHANGE, CBS_AUTOHSCROLL, CBS_DROPDOWN,
     CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CB_SETEDITSEL, CREATESTRUCTW,
     CW_USEDEFAULT, EN_CHANGE, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY,
-    GWLP_USERDATA, HICON, HMENU, ICON_BIG, ICON_SMALL, IDC_ARROW, IDYES, IMAGE_ICON,
+    GWLP_USERDATA, HICON, HMENU, ICON_BIG, ICON_SMALL, IDCANCEL, IDC_ARROW, IDYES, IMAGE_ICON,
     LR_DEFAULTCOLOR, MB_DEFBUTTON2, MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING, MB_OK,
     MB_YESNO, MF_CHECKED, MF_ENABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
     MINMAXINFO, MSG, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOWNORMAL, TPM_RETURNCMD, TPM_RIGHTBUTTON,
@@ -63,8 +66,8 @@ use crate::core::blocklist::{normalize_for_match, HardBlocklist};
 use crate::core::context::UserContext;
 use crate::core::diagnostics::{query_fixed_drives, DriveSpaceInfo};
 use crate::core::engine::{
-    apply_ignore_list, clean_selected, format_bytes, running_hits, scan_all, CleanupReport,
-    ScanItem, ScanReport,
+    apply_ignore_list, clean_selected_with, format_bytes, running_hits, scan_all_with,
+    CleanupReport, ScanItem, ScanReport,
 };
 use crate::core::fs_win32::{canonicalize_drive_root, read_dir_nt, strip_extended_prefix};
 use crate::core::resolvers::{
@@ -109,6 +112,8 @@ const IDC_CMB_FILTER: usize = 1020;
 const IDC_ACTIVITY: usize = 1021;
 const IDC_TREE: usize = 1022;
 const IDC_TREE_HEADER: usize = 1023;
+const IDC_BTN_CANCEL: usize = 1024;
+const IDC_ESCAPE: usize = IDCANCEL as usize;
 
 const IDM_CTX_OPEN_EXPLORER: usize = 2001;
 const IDM_CTX_COPY_PATHS: usize = 2002;
@@ -374,6 +379,7 @@ struct WindowControls {
     btn_scan: HWND,
     btn_clean: HWND,
     btn_radar: HWND,
+    btn_cancel: HWND,
     chk_dry_run: HWND,
     btn_admin: HWND,
     btn_sel_t1: HWND,
@@ -427,6 +433,10 @@ struct WindowState {
     busy: Cell<bool>,
     /// A live cleanup is deleting files, so the inspector must not open folders.
     deleting: Cell<bool>,
+    /// Stops the running operation. Every operation gets a new flag.
+    cancel: RefCell<Arc<AtomicBool>>,
+    /// Close the window as soon as the running cleanup has stopped.
+    close_pending: Cell<bool>,
     updating_list: Cell<bool>,
 }
 
@@ -468,7 +478,7 @@ pub fn run_gui(ctx: UserContext, exe_dir: Option<PathBuf>) -> i32 {
             let escape_in_log = msg.message == WM_KEYDOWN
                 && msg.wParam == VK_ESCAPE as WPARAM
                 && state.controls.get().is_some_and(|c| c.log == msg.hwnd);
-            if escape_in_log || IsDialogMessageW(hwnd, &msg) != 0 {
+            if escape_in_log || state.handle_shortcut(&msg) || IsDialogMessageW(hwnd, &msg) != 0 {
                 continue;
             }
             TranslateMessage(&msg);
@@ -564,6 +574,8 @@ unsafe fn create_main_window(
         events: Arc::default(),
         busy: Cell::new(false),
         deleting: Cell::new(false),
+        cancel: RefCell::default(),
+        close_pending: Cell::new(false),
         updating_list: Cell::new(false),
     });
 
@@ -635,8 +647,9 @@ unsafe fn create_menu_bar() -> HMENU {
         bar,
         "&File",
         &[
-            (IDC_BTN_SCAN, "&Scan"),
+            (IDC_BTN_SCAN, "&Scan\tF5"),
             (IDC_BTN_RADAR, "Run Large Folder &Radar"),
+            (IDC_BTN_CANCEL, "S&top Current Operation\tEsc"),
             (IDM_IMPORT_RULES, "&Import && Audit Rule Pack..."),
             (0, ""),
             (IDM_EXIT, "E&xit"),
@@ -763,16 +776,7 @@ impl WindowState {
                 0
             }
             WM_CLOSE => {
-                let confirmed = !self.busy.get()
-                    || message_box(
-                        hwnd,
-                        "An operation is currently running in the background.\n\nExit anyway?",
-                        "Operation in Progress",
-                        MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
-                    ) == IDYES;
-                if confirmed {
-                    DestroyWindow(hwnd);
-                }
+                self.on_close();
                 0
             }
             WM_ERASEBKGND => {
@@ -820,6 +824,63 @@ impl WindowState {
         }
     }
 
+    unsafe fn on_close(&self) {
+        let hwnd = self.hwnd.get();
+        if self.busy.get() {
+            let text = if self.deleting.get() {
+                "A cleanup is running.\n\nStop it and exit? wgd closes after it has restarted the services that it paused."
+            } else {
+                "An operation is currently running in the background.\n\nExit anyway?"
+            };
+            let flags = MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2;
+            if message_box(hwnd, text, "Operation in Progress", flags) != IDYES {
+                return;
+            }
+            // Checked after the message box, because it pumps messages. Exiting during a deletion
+            // would leave paused services stopped.
+            if self.deleting.get() {
+                self.close_pending.set(true);
+                self.cancel_operation();
+                return;
+            }
+        }
+        DestroyWindow(hwnd);
+    }
+
+    /// Returns `true` if the message was a keyboard shortcut.
+    unsafe fn handle_shortcut(&self, msg: &MSG) -> bool {
+        if msg.message != WM_KEYDOWN {
+            return false;
+        }
+        let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
+        if msg.wParam == VK_F5 as WPARAM {
+            self.start_scan();
+        } else if ctrl && msg.wParam == b'F' as WPARAM {
+            let edit = self.controls().edt_filter;
+            SetFocus(edit);
+            SendMessageW(edit, EM_SETSEL, 0, -1);
+        } else {
+            return false;
+        }
+        true
+    }
+
+    unsafe fn cancel_operation(&self) {
+        if !self.busy.get() || IsWindowEnabled(self.controls().btn_cancel) == 0 {
+            return;
+        }
+        self.cancel.borrow().store(true, Ordering::Relaxed);
+        self.enable_cancel(false);
+        self.log("Stopping the current operation...");
+        self.set_operation("Stopping...".to_string());
+    }
+
+    unsafe fn enable_cancel(&self, enabled: bool) {
+        EnableWindow(self.controls().btn_cancel, i32::from(enabled));
+        let flag = if enabled { MF_ENABLED } else { MF_GRAYED };
+        EnableMenuItem(GetMenu(self.hwnd.get()), IDC_BTN_CANCEL as u32, flag);
+    }
+
     /// Reads the ignore list again. Returns `false` if it is not valid, because a scan without it
     /// would offer ignored folders for deletion.
     unsafe fn reload_ignore_list(&self) -> bool {
@@ -864,6 +925,7 @@ impl WindowState {
         self.layout();
         self.theme.apply(hwnd);
         self.install_check_images();
+        self.enable_cancel(false);
         self.sync_theme_label();
         self.update_totals();
         self.update_activity();
@@ -894,6 +956,7 @@ impl WindowState {
         let btn_scan = push("Scan", IDC_BTN_SCAN);
         let btn_clean = push("Clean Selected", IDC_BTN_CLEAN);
         let btn_radar = push("Large Folder Radar", IDC_BTN_RADAR);
+        let btn_cancel = push("Stop", IDC_BTN_CANCEL);
         let chk_dry_run = make(
             "BUTTON",
             "Dry Run (Preview)",
@@ -953,6 +1016,7 @@ impl WindowState {
             btn_scan,
             btn_clean,
             btn_radar,
+            btn_cancel,
             chk_dry_run,
             btn_admin,
             btn_sel_t1,
@@ -1135,6 +1199,7 @@ impl WindowState {
                 (c.btn_scan, 88),
                 (c.btn_clean, 120),
                 (c.btn_radar, 142),
+                (c.btn_cancel, 64),
                 (c.chk_dry_run, 144),
             ],
         );
@@ -1311,24 +1376,33 @@ impl WindowState {
     }
 
     unsafe fn begin_operation(&self, activity: String, progress: usize) {
+        self.cancel.replace(Arc::default());
         self.set_busy(true);
         SendMessageW(self.controls().progress, PBM_SETPOS, progress, 0);
         self.set_operation(activity);
     }
 
-    unsafe fn finish_operation(&self, progress: usize) {
-        SendMessageW(self.controls().progress, PBM_SETPOS, progress, 0);
+    unsafe fn finish_operation(&self) {
+        SendMessageW(self.controls().progress, PBM_SETPOS, 0, 0);
         self.operation.replace(None);
         self.deleting.set(false);
         self.update_activity();
         self.set_busy(false);
         self.update_totals();
+        if self.close_pending.get() {
+            PostMessageW(self.hwnd.get(), WM_CLOSE, 0, 0);
+        }
     }
 
     unsafe fn set_busy(&self, busy: bool) {
         self.busy.set(busy);
         let c = self.controls();
         let enabled = i32::from(!busy);
+        self.enable_cancel(busy);
+        let focus = GetFocus();
+        if !busy && focus == c.btn_cancel {
+            SetFocus(c.listview);
+        }
         for control in [
             c.btn_scan,
             c.btn_clean,
@@ -1344,6 +1418,10 @@ impl WindowState {
         }
         if !self.ctx.is_elevated {
             EnableWindow(c.btn_admin, enabled);
+        }
+        // The keyboard does not work while a disabled control has the focus.
+        if busy && !focus.is_null() && IsWindowEnabled(focus) == 0 {
+            SetFocus(c.btn_cancel);
         }
         let menu = GetMenu(self.hwnd.get());
         for id in [
@@ -1497,6 +1575,8 @@ impl WindowState {
             IDC_BTN_SCAN => self.start_scan(),
             IDC_BTN_CLEAN => self.start_clean(),
             IDC_BTN_RADAR => self.start_radar(),
+            // Escape arrives as IDCANCEL.
+            IDC_BTN_CANCEL | IDC_ESCAPE => self.cancel_operation(),
             IDC_BTN_ADMIN => self.restart_as_admin(),
             IDC_BTN_SEL_T1 => {
                 let elevated = self.ctx.is_elevated;
@@ -1704,13 +1784,13 @@ impl WindowState {
             }
             UiEvent::ScanComplete(report) => {
                 self.show_scan_report(report);
-                self.finish_operation(100);
+                self.finish_operation();
                 self.refresh_drives();
             }
             UiEvent::CleanComplete(report) => {
                 let live = !report.dry_run;
                 self.show_clean_report(report);
-                self.finish_operation(100);
+                self.finish_operation();
                 if live {
                     self.refresh_drives();
                     if let Some(index) = self.selected_master_index() {
@@ -1720,7 +1800,7 @@ impl WindowState {
             }
             UiEvent::RadarComplete { root, report } => {
                 self.show_radar_report(&root, report);
-                self.finish_operation(100);
+                self.finish_operation();
             }
             UiEvent::TreeReady(result) => {
                 if self.tree.show(result) {
@@ -1739,11 +1819,11 @@ impl WindowState {
                     "WSL cleanup complete: {} step(s) succeeded, {} failed.",
                     summary.succeeded, summary.failed
                 ));
-                self.finish_operation(100);
+                self.finish_operation();
             }
             UiEvent::Error(err) => {
                 self.log(&format!("Error: {err}"));
-                self.finish_operation(0);
+                self.finish_operation();
             }
         }
     }
@@ -1763,24 +1843,35 @@ impl WindowState {
         let exe_dir = self.exe_dir.clone();
         let state_dir = self.state_dir.clone();
         let ignore_list = self.ignore_list.borrow().clone();
+        let cancel = Arc::clone(&self.cancel.borrow());
         let queue = self.queue();
         thread::spawn(move || {
             let rules = match load_rules_layered_all(exe_dir.as_deref(), &state_dir) {
                 Ok(rules) => rules,
                 Err(e) => return queue.push(UiEvent::Error(format!("Failed to load rules: {e}"))),
             };
-            let report = scan_all(&ctx, &rules, &ignore_list, |current, total, name| {
-                queue.push(UiEvent::Progress {
-                    current,
-                    total,
-                    activity: format!("Scanning [{engine}]: {current}/{total} — {name}"),
-                });
-            });
+            let report = scan_all_with(
+                &ctx,
+                &rules,
+                &ignore_list,
+                &cancel,
+                |current, total, name| {
+                    queue.push(UiEvent::Progress {
+                        current,
+                        total,
+                        activity: format!("Scanning [{engine}]: {current}/{total} — {name}"),
+                    });
+                },
+            );
             queue.push(UiEvent::ScanComplete(report));
         });
     }
 
     unsafe fn show_scan_report(&self, report: ScanReport) {
+        if report.canceled {
+            self.log("Scan stopped. The previous results are unchanged.");
+            return;
+        }
         for warning in &report.warnings {
             self.log(&format!("WARNING: {warning}"));
         }
@@ -1926,6 +2017,7 @@ impl WindowState {
         let ctx = self.ctx.clone();
         let mut covered = self.covered_paths.borrow().clone();
         covered.extend(self.ignore_list.borrow().iter().cloned());
+        let cancel = Arc::clone(&self.cancel.borrow());
         let queue = self.queue();
         thread::spawn(move || {
             let report = scan_large_folder_radar_ex(
@@ -1935,7 +2027,7 @@ impl WindowState {
                 &covered,
                 &HardBlocklist::from_context(&ctx),
                 ctx.is_elevated,
-                None,
+                Some(&cancel),
             );
             queue.push(UiEvent::RadarComplete { root, report });
         });
@@ -2062,10 +2154,11 @@ impl WindowState {
         let ctx = self.ctx.clone();
         let state_dir = self.state_dir.clone();
         let engine = self.enumeration_engine;
+        let cancel = Arc::clone(&self.cancel.borrow());
         let queue = self.queue();
         thread::spawn(move || {
             let ids: HashSet<String> = items.iter().map(|i| i.rule_id.clone()).collect();
-            let report = clean_selected(
+            let report = clean_selected_with(
                 &ctx,
                 &items,
                 &ids,
@@ -2073,6 +2166,7 @@ impl WindowState {
                 false,
                 &Win32ServiceController,
                 Some(&state_dir),
+                &cancel,
                 |current, total, name| {
                     let services = items
                         .get(current)
@@ -2171,11 +2265,16 @@ impl WindowState {
 
     unsafe fn show_clean_report(&self, report: CleanupReport) {
         self.log(&format!(
-            "{} complete: {} ({} files, {} dirs, {} locked, {} blocked).",
+            "{} {}: {} ({} files, {} dirs, {} locked, {} blocked).",
             if report.dry_run {
                 "Dry Run preview"
             } else {
                 "Cleanup"
+            },
+            if report.canceled {
+                "stopped"
+            } else {
+                "complete"
             },
             format_bytes(report.total_bytes_freed),
             report.total_files_deleted,
@@ -2224,6 +2323,9 @@ impl WindowState {
                 result.errors.len(),
                 samples.join(" | ")
             ));
+        }
+        if report.log_json_path.is_none() {
+            self.log("WARNING: the cleanup log could not be saved.");
         }
         if let Some(path) = &report.log_json_path {
             self.log(&format!("Saved JSON log: {}", path.display()));
@@ -2298,6 +2400,8 @@ impl WindowState {
             "WSL [wsl.exe]: running opt-in cache cleanup".to_string(),
             20,
         );
+        // A command that already runs inside WSL cannot be stopped safely.
+        self.enable_cancel(false);
         self.log(&format!(
             "Starting opt-in WSL cleanup (user_caches=true, root_maintenance={clean_root_maintenance})..."
         ));

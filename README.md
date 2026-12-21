@@ -33,6 +33,8 @@ Start `wgd.exe` without options.
 | Drive gauges | Free space of each fixed drive, and the projected gain of the checked items. |
 | Directory tree panel | Read-only folder sizes inside the selected row. |
 | Activity line | The current operation and the engine that does it. |
+| Stop | Stops a scan, a Radar run, or a cleanup (also `Esc`). A stopped cleanup restarts the services that it paused. |
+| Shortcuts | `F5` scans, `Ctrl+F` goes to the filter, `Esc` stops. |
 | Large Folder Radar | Finds folders larger than 500 MB that no rule covers. Protected folders are shown and marked. Results are read-only. Double-click a result to open it in Explorer. |
 | Right-click menu | Open in Explorer, inspect the directory tree, copy paths, show the target paths in the log, add to the ignore list. |
 | Restart as Admin | Starts again with Administrator rights for system items, and keeps your user profile as the target. |

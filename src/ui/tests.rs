@@ -451,7 +451,7 @@ fn main_window_filters_sorts_inspects_and_opens_dialogs() {
         assert_eq!(state.selected_uid(), selected);
 
         state.toggle_theme();
-        state.finish_operation(100);
+        state.finish_operation();
         snapshot(hwnd, "main-light");
         state.show_tree(false);
         assert!(!state.tree.is_visible());
