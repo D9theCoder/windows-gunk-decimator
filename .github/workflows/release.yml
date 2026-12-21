@@ -1,0 +1,111 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      HAS_CODESIGN: ${{ secrets.CODESIGN_PFX_BASE64 != '' && secrets.CODESIGN_PFX_PASSWORD != '' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Check that the tag matches Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          $metadata = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw "cargo metadata exited with $LASTEXITCODE" }
+          $expected = "v$($metadata.packages[0].version)"
+          if ($env:GITHUB_REF_NAME -cne $expected) {
+            throw "Tag $env:GITHUB_REF_NAME does not match the Cargo.toml version ($expected)"
+          }
+          Write-Host "Tag $env:GITHUB_REF_NAME matches Cargo.toml"
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Build release
+        run: cargo build --release --locked
+
+      # Signing changes the file, so it runs before the size gate, smoke checks, and checksum.
+      - name: Sign wgd.exe (Authenticode)
+        if: ${{ env.HAS_CODESIGN == 'true' }}
+        env:
+          CODESIGN_PFX_BASE64: ${{ secrets.CODESIGN_PFX_BASE64 }}
+          CODESIGN_PFX_PASSWORD: ${{ secrets.CODESIGN_PFX_PASSWORD }}
+        run: |
+          $exe = 'target\release\wgd.exe'
+          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\10.*\x64\signtool.exe" |
+            Sort-Object { [version]$_.Directory.Parent.Name } -Descending |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $signtool) { throw 'signtool.exe not found in the Windows SDK' }
+
+          $pfx = Join-Path $env:RUNNER_TEMP "$([guid]::NewGuid()).pfx"
+          try {
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:CODESIGN_PFX_BASE64))
+            & $signtool sign /f $pfx /p $env:CODESIGN_PFX_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $exe
+            if ($LASTEXITCODE -ne 0) { throw "signtool sign exited with $LASTEXITCODE" }
+            & $signtool verify /pa /v $exe
+            if ($LASTEXITCODE -ne 0) { throw "signtool verify exited with $LASTEXITCODE" }
+          } finally {
+            Remove-Item $pfx -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Verify binary size (< 5 MB)
+        run: |
+          $exe = 'target\release\wgd.exe'
+          if (-not (Test-Path $exe)) { throw "$exe not found" }
+          $size = (Get-Item $exe).Length
+          Write-Host ("{0}: {1} bytes ({2:N2} MB)" -f $exe, $size, ($size / 1MB))
+          if ($size -ge 5242880) { throw "Binary is not smaller than 5242880 bytes" }
+
+      # wgd.exe is a GUI-subsystem binary: the pipe makes PowerShell wait for it and set $LASTEXITCODE.
+      - name: Read-only smoke checks
+        run: |
+          .\target\release\wgd.exe --version | Out-String
+          if ($LASTEXITCODE -ne 0) { throw "--version exited with $LASTEXITCODE" }
+          .\target\release\wgd.exe --audit-rules | Out-String
+          if ($LASTEXITCODE -ne 0) { throw "--audit-rules exited with $LASTEXITCODE" }
+
+      - name: Package
+        run: |
+          $name = 'wgd-x86_64-windows.exe'
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target\release\wgd.exe "dist\$name"
+          $hash = (Get-FileHash "dist\$name" -Algorithm SHA256).Hash.ToLowerInvariant()
+          # LF only: `sha256sum -c` treats a CR as part of the file name.
+          Set-Content dist\SHA256SUMS.txt "$hash  $name`n" -NoNewline -Encoding ascii
+          Get-Content dist\SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create $env:GITHUB_REF_NAME dist/wgd-x86_64-windows.exe dist/SHA256SUMS.txt --verify-tag --title "wgd $env:GITHUB_REF_NAME" --generate-notes
+          if ($LASTEXITCODE -ne 0) { throw "gh release create exited with $LASTEXITCODE" }
+
+      - name: Upload workflow artifacts
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: wgd-x86_64-windows
+          path: |
+            dist/wgd-x86_64-windows.exe
+            dist/SHA256SUMS.txt
+          if-no-files-found: error

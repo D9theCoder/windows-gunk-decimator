@@ -24,9 +24,9 @@
 | Method / Crate | Mechanism | Pros | Cons / Trade-offs | Verdict |
 | :--- | :--- | :--- | :--- | :--- |
 | `std::fs::read_dir` / `walkdir` | Sequential Win32 traversal with per-entry Rust allocations | Simple, portable | Sequential; allocates `PathBuf` per entry; slower on deep cache trees | Rejected for hot paths |
-| **`FindFirstFileExW` (`FindExInfoBasic` + `FIND_FIRST_EX_LARGE_FETCH`) + `rayon`** | Raw Win32 directory enumeration skipping 8.3 short names and requesting ~64 KB kernel buffers, parallelized across subtrees via work-stealing | Works both unprivileged and elevated; NTFS/ReFS/exFAT compatible; reads attributes + sizes directly from `WIN32_FIND_DATAW` (zero extra `stat` syscalls); exact control over `\\?\` paths, reparse pruning, and time budgets | Still issues directory opens per subdirectory (slower than raw `$MFT` for full 1M+ file volumes) | **Adopted (Phase 1 engine)** |
-| `NtQueryDirectoryFile` / `Ex` (`ntdll.dll`) | Caller-managed 64–512 KB packed `FILE_ID_BOTH_DIR_INFORMATION` buffers | Lowest syscall count for huge single directories (>100k files) | Undocumented NT status codes, manual struct alignment, higher unsafe surface for modest gain over `FIND_FIRST_EX_LARGE_FETCH` | Deferred (Phase 2 micro-opt if profiled) |
-| NTFS `$MFT` / USN Journal (`ntfs-reader` `0.6.0`, `usn-journal-rs` `0.5.0`) — WizTree / Everything method | Reads raw `$MFT` or `FSCTL_ENUM_USN_DATA` directly from `\\.\C:` | Fastest possible whole-drive scan (seconds for entire disk) | Requires Administrator privileges; NTFS-only; extra binary size & memory for full-volume parent-ID graph | Deferred (Phase 2 optional elevated fast-path for whole-drive Radar) |
+| **`FindFirstFileExW` (`FindExInfoBasic` + `FIND_FIRST_EX_LARGE_FETCH`) + `rayon`** | Raw Win32 directory enumeration skipping 8.3 short names and requesting ~64 KB kernel buffers, parallelized across subtrees via work-stealing | Works both unprivileged and elevated; NTFS/ReFS/exFAT compatible; reads attributes + sizes directly from `WIN32_FIND_DATAW` (zero extra `stat` syscalls); exact control over `\\?\` paths, reparse pruning, and time budgets | Still issues directory opens per subdirectory (slower than raw `$MFT` for full 1M+ file volumes) | **Adopted (Phase 1 engine; fallback since Phase 2)** |
+| `NtQueryDirectoryFile` / `Ex` (`ntdll.dll`) | Caller-managed 64–512 KB packed `FILE_ID_BOTH_DIR_INFORMATION` buffers | Lowest syscall count for huge single directories (>100k files) | Undocumented NT status codes, manual struct alignment, higher unsafe surface for modest gain over `FIND_FIRST_EX_LARGE_FETCH` | **Adopted (Phase 2, primary enumerator)** with automatic `FindFirstFileExW` fallback |
+| NTFS `$MFT` / USN Journal (`ntfs-reader` `0.6.0`, `usn-journal-rs` `0.5.0`) — WizTree / Everything method | Reads raw `$MFT` or `FSCTL_ENUM_USN_DATA` directly from `\\.\C:` | Fastest possible whole-drive scan (seconds for entire disk) | Requires Administrator privileges; NTFS-only; extra binary size & memory for full-volume parent-ID graph | **Adopted (Phase 2, `ntfs-reader`)** as an optional elevated fast-path for whole-drive Radar |
 | `jwalk` (`0.9.0`) / `ignore` (`0.4.35`) | Parallel `rayon` walkers (`jwalk` deprecated in favor of `dua-core`; `ignore` built for `ripgrep`) | Mature parallel walking | Extra dependency weight; `.gitignore` logic unnecessary; less direct control over Win32 `\\?\` & reparse flags | Rejected in favor of ~150-LOC custom Win32+`rayon` walker |
 
 **Key Engineering References:**
@@ -57,13 +57,14 @@ Both `windows-sys` and `windows` are official crates from `microsoft/windows-rs`
 ```text
 +-------------------------------------------------------------------+
 |                     Win32 Native GUI (src/ui)                     |
-|  Toolbar | Checkbox ListView | Progress Bar | Log Box | StatusBar |
+|  Menu | Toolbar | Drive Gauges | Filter | ListView | Tree | Log   |
+|  Dialogs: Rule Audit, Ignore List, History, WSL Repack Assistant  |
 |  (Posts commands to background std::thread; receives WM_APP msgs) |
 +---------------------------------+---------------------------------+
                                   |
                                   v
 +-------------------------------------------------------------------+
-|                   Core Orchestrator (src/engine)                  |
+|                   Core Orchestrator (src/core)                    |
 |  1. UserContext (profile/env resolver; --user-profile aware)      |
 |  2. Rule Bank (embedded TOML + optional external wgd-rules.toml)  |
 |  3. Resolvers:                                                    |
@@ -72,6 +73,8 @@ Both `windows-sys` and `windows` are official crates from `microsoft/windows-rs`
 |     - KeepNewestResolver (SemVer + symlink-aware version pruning) |
 |     - WslReporter (read-only .vhdx stats + opt-in cache targets)  |
 |  4. LargeFolderRadar (manual, time-capped, strictly read-only)    |
+|  5. Diagnostics (tree inspector, lock owners, drive space,        |
+|     cleanup history, rule audit, WSL repack guide; read-only)     |
 +----------------+----------------------------------+---------------+
                  |                                  |
                  v                                  v
@@ -83,13 +86,37 @@ Both `windows-sys` and `windows` are official crates from `microsoft/windows-rs`
                  |                  |    restore via Result & Drop) |
                  v                  +-------------------------------+
 +-------------------------------------------------------------------+
-|           Fast Win32 Filesystem Engine (src/fs_win32)             |
+|           Fast Win32 Filesystem Engine (src/core/fs_win32)        |
 |  - Extended-length UTF-16 path builder (\\?\ and \\?\UNC\)        |
-|  - Parallel FindFirstFileExW (FindExInfoBasic | LARGE_FETCH)      |
+|  - Parallel NtQueryDirectoryFileEx (256 KB buffer), fallback to   |
+|    FindFirstFileExW (FindExInfoBasic | LARGE_FETCH)               |
 |  - Parallel Deleter (FileDispositionInfoEx POSIX + fallback)      |
 |  - Reparse-point guard (never recurse into junctions/symlinks)    |
 +-------------------------------------------------------------------+
 ```
+
+### 3.1 Source Layout
+
+| Path | Responsibility |
+| :--- | :--- |
+| `src/main.rs` | CLI parsing, read-only CLI modes, GUI launch |
+| `src/core/blocklist.rs` | Hard Blocklist |
+| `src/core/context.rs` | User profile, environment paths, elevation state |
+| `src/core/rules.rs` | Rule schema, layered loading, merging, rule pack installation |
+| `src/core/resolvers.rs` | `keep_newest`, signature discovery, WSL disk report, Radar (Win32 and `$MFT`) |
+| `src/core/engine.rs` | Scan and cleanup orchestration |
+| `src/core/fs_win32.rs` | Directory enumeration, measurement, deletion |
+| `src/core/system.rs` | Process list, `ServiceGuard`, ignore list, cleanup logs |
+| `src/core/wsl.rs` | Opt-in WSL cache cleanup behind the `WslExecutor` trait |
+| `src/core/diagnostics.rs` | Tree inspector, Restart Manager lock owners, drive space, history, rule audit, WSL repack guide |
+| `src/ui/mod.rs` | Main window, worker thread events, commands |
+| `src/ui/{custom_draw,dialogs,theme,tree,win}.rs` | Size bars and gauges, modal dialogs, dark mode, tree panel, Win32 helpers |
+| `src/ui/tests.rs`, `tests/core_tests.rs` | UI tests and core tests on temporary fixtures |
+| `rules/default_rules.toml` | Embedded rule bank |
+| `build.rs`, `app.manifest`, `wgd.rc`, `assets/wgd.ico` | Application manifest and icon |
+| `.github/workflows/{ci,release}.yml` | CI checks and tag-triggered releases |
+| `packaging/` | Scoop and WinGet templates, example rule pack |
+| `docs/SIGNING.md` | Code signing and SmartScreen guide |
 
 ---
 
@@ -97,8 +124,8 @@ Both `windows-sys` and `windows` are official crates from `microsoft/windows-rs`
 
 ### 4.1 Embedded Rule Bank + External Override
 
-Default rules are compiled into the binary via `include_str!("../rules/default_rules.toml")`.
-If `wgd-rules.toml` exists next to `wgd.exe`, its rules are merged by `id` (override matching `id`, append new `id`, or disable via `enabled = false`). If that folder is not writable, the GUI installs imported packs into the state directory (`%LOCALAPPDATA%\wgd`), and rules there are applied last. External rules **cannot** bypass the Hard Blocklist.
+Default rules are compiled into the binary via `include_str!("../../rules/default_rules.toml")`.
+If `wgd-rules.toml` exists next to `wgd.exe`, its rules are merged by `id` (override matching `id`, append new `id`, or disable via `enabled = false`). If that folder is not writable, the GUI installs imported packs into the state directory (`%LOCALAPPDATA%\wgd`), and rules there are applied last. External rules **cannot** bypass the Hard Blocklist. An override replaces the full rule; fields are not combined. See `packaging/example-rule-pack.toml` for a commented pack.
 
 ```toml
 [[rules]]
@@ -191,40 +218,43 @@ Enforced in `src/core/blocklist.rs` at **both** resolution time and right before
 
 ```text
 +----------------------------------------------------------------------------------+
-| windows-gunk-decimator (wgd) v0.1.0  [Standard | Profile: kevin]           _ [] X|
+| windows-gunk-decimator (wgd) v0.1.0                                      _ [] X  |
+| File   Tools   View   Help                                                       |
 +----------------------------------------------------------------------------------+
-| [ Scan ]  [ Clean Selected ]  [ Large Folder Radar ]  [x] Dry Run  [🛡️ Admin...] |
-| [ Select Tier 1 ]  [ Select None ]  [ Ignore Selected ]                          |
+| [Scan] [Clean Selected] [Large Folder Radar] [x] Dry Run      [Restart as Admin] |
+| [Select Tier 1] [Select None] [Ignore Selected] [WSL Cleanup...] [Theme: Dark]   |
+| Radar Root: [C:\Users\kevin                                                 v]   |
+| C: [##########=====.....] 82 GB free (+6 GB)    D: [####............] 310 GB     |
 +----------------------------------------------------------------------------------+
-| [x] Name                       | Tier | Category |    Size  |  Files | Status    |
-|--------------------------------+------+----------+----------+--------+-----------|
-| [x] Windows & User Temp        | T1   | System   |  1.42 GB |  4,812 | Ready     |
-| [x] Cargo Registry Cache       | T1   | Dev      |  2.10 GB | 18,402 | Ready     |
-| [x] Windows Update Download    | T1   | System   |  1.85 GB |     42 | Admin req |
-| [x] Chrome Cache (Safe Only)   | T1   | Browser  |  640 MB  |  3,210 | Running   |
-| [ ] Downloads (Manual Review)  | T2   | User     | 14.30 GB |    198 | Unchecked |
-| [ ] [Radar] D:\Games\OldMod    | Rdr  | Radar    |  4.90 GB |  1,120 | Read-only |
+| Filter: [Name, category, or path ] [All          v]  | Directory Inspector       |
+| [x] Name                  | Tier | Category |    Size | v Temp           1.42 GB |
+| [x] Windows & User Temp   | T1   | System   | 1.42 GB |   > installer    900 MB  |
+| [x] Cargo Registry Cache  | T1   | Dev      | 2.10 GB |   > logs         310 MB  |
+| [ ] Downloads (Review)    | T2   | User     | 14.3 GB |                          |
+| [ ] [Radar] D:\Games\Old  | Rdr  | Radar    | 4.90 GB |                          |
 +----------------------------------------------------------------------------------+
-| [=================                                            ] 38% Scanning...  |
+| Scanning [NtQueryDirectoryFileEx]: 12/60 - Cargo Registry & Git Cache            |
+| [=================                                                             ] |
+| Log: Scan complete ...                                                           |
 +----------------------------------------------------------------------------------+
-| Log Output:                                                                      |
-| [20:35:01] Scan complete in 1.4s: 12 Tier 1 items (6.2 GB), 5 Tier 2 (19.1 GB).  |
-| [20:35:02] WSL VHDX (read-only): ext4.vhdx = 28.4 GB (not deletable).            |
-+----------------------------------------------------------------------------------+
-| Standard User | Selected: 4.16 GB (11 items) | Hard Blocklist: Active            |
+| Standard User | Selected: 3.52 GB (2 items)            | Hard Blocklist: Active  |
 +----------------------------------------------------------------------------------+
 ```
 
 - **CLI Flags (Headless Support):**
   - `--scan-only` / `--dry-run`: Attaches to parent console (if present), runs a read-only scan of all rules + resolvers, prints summary table (or `--json`), and exits with code 0. Never deletes anything.
   - `--radar <PATH>`: Runs read-only time-capped Large Folder Radar on `<PATH>` and prints top unknown folders > 500 MB.
+  - `--audit-rules [PATH]`: Checks a rule pack (default: the embedded rules) against the Hard Blocklist. Exits with code 1 if a target is blocked or the pack is not valid.
+  - `--json`: Prints JSON output for the CLI modes.
   - `--user-profile <DIR>`: Overrides target user profile (used automatically on UAC relaunch).
 
 ---
 
 ## 8. Phased Roadmap
 
-### Phase 1 — MVP (Current Milestone)
+All phases are complete.
+
+### Phase 1 — MVP (Completed)
 - Size-optimized `Cargo.toml` (`windows-sys`, `serde`, `serde_json`, `toml`, `rayon`) + `build.rs` manifest embedding (`asInvoker`, ComCtl32 v6, DPI awareness).
 - Full Hard Blocklist (`ExactOnly`, `SubtreeAndAncestors`, `FilePattern`) with comprehensive unit tests.
 - Fast Win32 filesystem engine: `\\?\` UTF-16 helpers, parallel `FindFirstFileExW(FindExInfoBasic | FIND_FIRST_EX_LARGE_FETCH)` scanner, parallel `FileDispositionInfoEx` POSIX deleter with fallback & reparse-point safety.
@@ -245,9 +275,9 @@ Enforced in `src/core/blocklist.rs` at **both** resolution time and right before
 - Right-click context menu (`Open in Explorer`, `Copy Path(s) to Clipboard`, `Inspect Target Paths in Log`, `Add to Ignore List`).
 - Opt-in WSL cache command execution (`WslExecutor` trait + `RealWslExecutor`) behind dual confirmations and Dry Run preview, with live line-by-line output streaming into the GUI log box.
 
-### Phase 3 — Power-User Inspection & Safer Diagnostics
-- Modal drill-down inspector for top N largest subfolders/files inside any rule or Radar entry (read-only).
-- In-app `wgd-ignore.json` & `wgd-rules.toml` override viewer/editor with live Hard Blocklist validation.
+### Phase 3 — Power-User Inspection & Safer Diagnostics (Completed)
+- Read-only drill-down inspector (shown as a tree panel since Phase 3.5) for the top N largest subfolders/files inside any rule or Radar entry.
+- In-app `wgd-ignore.json` editor, `wgd-rules.toml` status view, and rule pack audit against the Hard Blocklist (`--audit-rules`).
 - Locked-file process owner hints via Windows Restart Manager API (`rstrtmgr.dll`: `RmStartSession`/`RmGetList`).
 - Before/after free-space delta (`GetDiskFreeSpaceExW`) and cleanup history viewer over `wgd-log-*.json`.
 - GitHub Actions CI workflow (`windows-latest`) running `cargo test`, size gate (< 5 MB), and rule-vs-blocklist checks.
@@ -259,8 +289,9 @@ Enforced in `src/core/blocklist.rs` at **both** resolution time and right before
 - Single-line live activity strip displaying the active engine path (`NtQueryDirectoryFileEx`, `MFT Fast-Path`, `ServiceGuard` step).
 - Subtle color-coded Tier/Status badges plus instant client-side rule search & filter chips.
 
-### Phase 4 — Distribution, Signing & Extensibility
-- Tag-triggered GitHub Releases (`wgd.exe` + SHA-256 checksums, optional `winget`/`scoop` manifests).
-- Code signing / SmartScreen guidance.
-- Community/team `wgd-rules.toml` pack import with Hard Blocklist audit report.
+### Phase 4 — Distribution, Signing & Extensibility (Completed)
+- Tag-triggered GitHub Releases (`.github/workflows/release.yml`): checks the tag against `Cargo.toml`, runs the tests, the 5 MB size gate, and the read-only smoke checks, then publishes `wgd-x86_64-windows.exe` and `SHA256SUMS.txt`. A manual run uploads workflow artifacts only.
+- Optional Authenticode signing in the release workflow (skipped without the `CODESIGN_PFX_*` secrets), plus a signing and SmartScreen guide (`docs/SIGNING.md`).
+- Scoop and WinGet manifest templates (`packaging/scoop/wgd.json`, `packaging/winget/D9theCoder.wgd.yaml`). The version and hash are set after each release.
+- Community/team `wgd-rules.toml` pack import with a Hard Blocklist audit report, and a tested example pack (`packaging/example-rule-pack.toml`).
 - Read-only guided WSL `.vhdx` repack command generator (`wsl --export` → `--unregister` → `--import`; never touches `.vhdx` directly).

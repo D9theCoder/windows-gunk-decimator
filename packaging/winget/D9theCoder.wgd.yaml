@@ -1,0 +1,30 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.singleton.1.6.0.schema.json
+#
+# Template. For each release, set PackageVersion, the version in InstallerUrl, and InstallerSha256
+# (the value in SHA256SUMS.txt). Check the result with: winget validate --manifest <this file>
+#
+# Singleton manifests are for local and private use. The public microsoft/winget-pkgs repository
+# needs the multi-file format, which `wingetcreate new <InstallerUrl>` generates.
+PackageIdentifier: D9theCoder.wgd
+PackageVersion: 0.1.0
+PackageLocale: en-US
+Publisher: D9theCoder
+PublisherUrl: https://github.com/D9theCoder
+PackageName: windows-gunk-decimator
+PackageUrl: https://github.com/D9theCoder/windows-gunk-decimator
+License: MIT
+ShortDescription: Fast, safe, single-binary native Windows disk cleaner
+Moniker: wgd
+Tags:
+  - cleaner
+  - disk-cleanup
+  - disk-space
+Installers:
+  - Architecture: x64
+    InstallerType: portable
+    InstallerUrl: https://github.com/D9theCoder/windows-gunk-decimator/releases/download/v0.1.0/wgd-x86_64-windows.exe
+    InstallerSha256: '0000000000000000000000000000000000000000000000000000000000000000'
+    Commands:
+      - wgd
+ManifestType: singleton
+ManifestVersion: 1.6.0

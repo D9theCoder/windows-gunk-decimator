@@ -1,0 +1,33 @@
+{
+    "version": "0.1.0",
+    "description": "Fast, safe, single-binary native Windows disk cleaner",
+    "homepage": "https://github.com/D9theCoder/windows-gunk-decimator",
+    "license": "MIT",
+    "notes": [
+        "wgd keeps wgd-rules.toml, wgd-ignore.json, and cleanup logs next to the executable.",
+        "Copy them from the previous version folder after an update if you want to keep them."
+    ],
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/D9theCoder/windows-gunk-decimator/releases/download/v0.1.0/wgd-x86_64-windows.exe",
+            "hash": "0000000000000000000000000000000000000000000000000000000000000000"
+        }
+    },
+    "bin": [
+        [
+            "wgd-x86_64-windows.exe",
+            "wgd"
+        ]
+    ],
+    "checkver": "github",
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/D9theCoder/windows-gunk-decimator/releases/download/v$version/wgd-x86_64-windows.exe",
+                "hash": {
+                    "url": "$baseurl/SHA256SUMS.txt"
+                }
+            }
+        }
+    }
+}

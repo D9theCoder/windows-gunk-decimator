@@ -1,60 +1,117 @@
 # windows-gunk-decimator (`wgd`)
 
-A single-file, **< 5 MB** native Windows disk cleaner built with **Rust + `windows-sys` (`microsoft/windows-rs`, raw Win32 API)**.
+A native Windows disk cleaner in one small `.exe` (limit: 5 MB, current build: about 0.8 MB). It is written in **Rust** with the raw Win32 API (`windows-sys`). It has no Electron, Tauri, or WebView.
 
-See [BLUEPRINT.md](BLUEPRINT.md) for the full research findings, architecture, Hard Blocklist specification, and roadmap.
+- **Preview first:** Dry Run is on by default. A real deletion always needs your confirmation.
+- **Hard Blocklist:** protected paths are set in code. No rule, rule pack, or discovery result can delete them.
+- **Read-only CLI:** the command line can scan and audit, but it cannot delete.
 
-## Key Features
+See [BLUEPRINT.md](BLUEPRINT.md) for the architecture, the research, and the full Hard Blocklist.
 
-- **Tiny Native Binary:** Single `.exe` (~0.8 MB release build) using raw Win32 + Common Controls v6 (`SysListView32`, `SysTreeView32`, `msctls_progress32`, `msctls_statusbar32`), embedded custom `.ico` icon, dark-mode theme support (auto-detected + manual toggle), column sorting, and right-click context menu — zero Electron/Tauri/WebView overhead.
-- **Transparent Native UI:**
-  - Inline size bars and color-coded tiers in the results list, with a text and category filter. Filters and sorting never change which items are checked.
-  - Free-space gauge per fixed drive, with the projected gain of the checked items.
-  - Live activity line that names the running operation and engine path.
-  - Collapsible read-only **Directory Inspector** tree with the folder sizes of the selected row.
-  - Dialogs for rule pack import with a Hard Blocklist audit, the ignore list, the cleanup history, and a read-only WSL `.vhdx` repack guide.
-- **Fast Windows-Native Engine:**
-  - Parallel directory enumeration via `ntdll!NtQueryDirectoryFileEx` (256 KB aligned buffer) with automatic fallback to `FindFirstFileExW` (`FindExInfoBasic` + `FIND_FIRST_EX_LARGE_FETCH`) and `rayon`.
-  - Optional elevated `$MFT` streaming fast-path (`ntfs-reader`) for whole-drive Large Folder Radar with automatic Win32 parallel fallback.
-  - Parallel bottom-up deletion using extended-length `\\?\` paths (handles reserved DOS names like `NUL` and >260-char paths) and `SetFileInformationByHandle(FileDispositionInfoEx)` with `FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE` plus graceful fallback.
-  - Never recurses into symlinks or directory junctions (`FILE_ATTRIBUTE_REPARSE_POINT`).
-  - Gracefully skips locked/in-use files and logs counts + error samples without aborting the batch.
-  - Opt-in WSL cache cleanup runner (`[WSL Cleanup...]`) with dual confirmations, Dry Run preview, and live output streaming (never deletes `.vhdx`).
-- **Hybrid Rule Bank + 3 Smart Resolvers:**
-  - Embedded default rules (`rules/default_rules.toml`) + optional external override file (`wgd-rules.toml` next to `wgd.exe`, or in `%LOCALAPPDATA%\wgd` if that folder is not writable).
-  - **Shallow Signature Discovery** (depths 1–4 in `%LOCALAPPDATA%`, `%APPDATA%`, and `%LOCALAPPDATA%\Packages\*\LocalState`) for `*-updater`, `EBWebView`, `webview2`, `CefCache`, `CachedExtensionVSIXs`, `CachedData`, `Crashpad`, and safe Chromium/Electron cache subdirs.
-  - **`keep_newest` Version Resolver:** SemVer + active symlink/junction-aware pruning for older CLI/tool versions.
-  - **On-Demand Read-Only Large Folder Radar:** Time-capped parallel scan finding unknown folders > 500 MB (double-click to open in Explorer; never auto-checked).
-- **Safety First:**
-  - **Code-Enforced Hard Blocklist** always wins over embedded rules, external overrides, and discovery (`pagefile.sys`, `hiberfil.sys`, `swapfile.sys`, `*.vhdx`, `C:\Windows\Installer`, `C:\ProgramData\Package Cache`, browser `Cookies`/`Login Data`/`Web Data`/`Bookmarks`/`IndexedDB`/`Local Storage`/`Sessions`/`Service Worker\Database`, MSIX `LocalCache` user data, `OneDrive\ListSync`, `.claude\projects`, `.codex\sessions`, `.t3\userdata\state*`, `.t3\userdata\providers\antigravity`, `.cargo\bin`, `%USERPROFILE%\node_modules`, `.gather` DB/config, system roots).
-  - **Dry Run (Preview)** is checked by default in the GUI; real deletion always requires explicit confirmation.
-  - **Elevation Safety:** Launches unprivileged (`asInvoker`) for friction-free scanning; `[Restart as Admin]` relaunches via UAC with `--user-profile` forwarding so the original interactive user's profile is targeted.
-  - **Service Hook Safety:** Safely stops only running `wuauserv`/`bits` services for Windows Update cache cleanup and restores them explicitly on both success and error paths.
+## Install
 
-## Build & Test
+Download `wgd-x86_64-windows.exe` and `SHA256SUMS.txt` from the [Releases](https://github.com/D9theCoder/windows-gunk-decimator/releases) page. No installer is necessary. [docs/SIGNING.md](docs/SIGNING.md#5-verify-a-download) shows how to check the hash and explains the SmartScreen warning.
+
+To build from source, you need Rust (MSVC toolchain) and the Windows SDK:
 
 ```powershell
-# Run isolated temp-fixture unit & integration tests (never touches real user files or services)
-cargo test
-
-# Build size-optimized release binary
-cargo build --release
+cargo test              # uses only temporary test folders, never your files or services
+cargo build --release   # creates target\release\wgd.exe
 ```
 
-## Usage
+## GUI
+
+Start `wgd.exe` without options.
+
+1. Click **Scan**. Tier 1 items (safe, rebuilt automatically) are checked. Tier 2 items (review first) are not checked.
+2. Click **Clean Selected** with **Dry Run (Preview)** on, and read the result in the log.
+3. Turn **Dry Run (Preview)** off and click **Clean Selected** again to delete. This does not use the Recycle Bin.
+
+| Feature | Description |
+| :--- | :--- |
+| Results list | Size bars, tier colors, and column sorting. Filter by text or by type (Tier 1, Tier 2, Admin Required, Read-Only / Radar). A filter never changes which items are checked. |
+| Drive gauges | Free space of each fixed drive, and the projected gain of the checked items. |
+| Directory tree panel | Read-only folder sizes inside the selected row. |
+| Activity line | The current operation and the engine that does it. |
+| Large Folder Radar | Finds unknown folders larger than 500 MB. Results are read-only. Double-click a result to open it in Explorer. |
+| Right-click menu | Open in Explorer, inspect the directory tree, copy paths, show the target paths in the log, add to the ignore list. |
+| Restart as Admin | Starts again with Administrator rights for system items, and keeps your user profile as the target. |
+| **File > Import & Audit Rule Pack** | Checks a rule pack against the Hard Blocklist, then merges it into `wgd-rules.toml`. |
+| **Tools > Ignore List & Overrides** | Shows and removes ignored paths, and shows which external rule files are active. |
+| **Tools > Cleanup History** | Lists previous runs and the change in free space. |
+| **Tools > WSL VHDX Repack Assistant** | Shows the manual commands to shrink a WSL or Docker disk. It never runs them. |
+| **Tools > Opt-In WSL Cache Cleanup** | Cleans caches inside WSL after two confirmations. It supports Dry Run and never deletes a `.vhdx` file. |
+| **View** | Shows or hides the tree panel, changes the dark or light theme, and refreshes the drive gauges. |
+| **Help > Audit Embedded Rules** | Checks the built-in rules against the Hard Blocklist. |
+
+If a file is locked, `wgd` skips it, shows which program uses it when Windows can tell, and continues.
+
+## Command line
+
+All CLI modes are read-only.
+
+| Option | Description |
+| :--- | :--- |
+| `--scan-only`, `--dry-run` | Scan with all rules and print the result. |
+| `--radar <PATH>` | List unknown folders larger than 500 MB in `PATH`. |
+| `--audit-rules [PATH]` | Check a rule pack against the Hard Blocklist. Without `PATH`, check the embedded rules. |
+| `--json` | Print JSON. |
+| `--user-profile <DIR>` | Use a different user profile. This option also works with the GUI. |
+| `--version`, `--help` | Print the version or the help. |
+
+Exit codes: `0` = success, `1` = the audit found a blocked target or a rule file is not valid, `2` = wrong option.
 
 ```powershell
-# Launch native Win32 GUI
-.\target\release\wgd.exe
-
-# Read-only CLI scan (never deletes files)
-.\target\release\wgd.exe --scan-only
-.\target\release\wgd.exe --scan-only --json
-
-# Read-only Large Folder Radar (> 500 MB)
-.\target\release\wgd.exe --radar C:\Users\You
-
-# Read-only rule pack audit against the Hard Blocklist (exit code 1 if a target is blocked)
-.\target\release\wgd.exe --audit-rules | Out-String
-.\target\release\wgd.exe --audit-rules .\wgd-rules.toml --json | Out-String
+.\wgd.exe --scan-only | Out-String
+.\wgd.exe --scan-only --json | Out-File scan.json
+.\wgd.exe --radar C:\Users\You | Out-String
+.\wgd.exe --audit-rules .\my-rules.toml | Out-String
 ```
+
+`wgd.exe` is a GUI program, so PowerShell does not wait for it by default. The pipe (`| Out-String`) makes PowerShell wait and sets `$LASTEXITCODE`.
+
+## Custom rule packs
+
+You can change the embedded rules or add your own rules in a TOML file. [`packaging/example-rule-pack.toml`](packaging/example-rule-pack.toml) is a commented example with all fields.
+
+```toml
+[[rules]]
+id = "custom-go-build-cache"
+name = "Go Build Cache"
+tier = 1                              # 1 = checked by default, 2 = review first
+category = "Dev"
+targets = ['%LOCALAPPDATA%\go-build']
+```
+
+1. Check the pack: `.\wgd.exe --audit-rules .\my-rules.toml | Out-String`
+2. Install it with **File > Import & Audit Rule Pack...**. A pack with a blocked target is refused.
+
+A rule with the `id` of an existing rule replaces the full rule. Set `enabled = false` to disable a rule.
+
+`wgd` stores `wgd-rules.toml`, `wgd-ignore.json`, and the `wgd-log-*` files next to `wgd.exe`. If that folder is not writable, it uses `%LOCALAPPDATA%\wgd`.
+
+## Safety
+
+- **Hard Blocklist:** protects system folders, `C:\Windows\Installer`, `pagefile.sys`, `*.vhdx`, browser logins, cookies and bookmarks, app user data, AI tool sessions, and more. It applies during the scan and again before each deletion.
+- **Links:** `wgd` never follows symbolic links or junctions.
+- **Services:** for the Windows Update cache, it stops `wuauserv` and `bits` only if they run, and starts them again after success or failure.
+- **No background work:** there is no service, no scheduled task, and no automatic deletion.
+
+## Release and packaging
+
+A tag that matches the version in `Cargo.toml` starts [`release.yml`](.github/workflows/release.yml):
+
+```powershell
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+The workflow runs the tests, builds the binary, checks the size limit, and publishes `wgd-x86_64-windows.exe` with `SHA256SUMS.txt`. A manual run (`workflow_dispatch`) uploads the same files as workflow artifacts and does not publish a release.
+
+| File | Purpose |
+| :--- | :--- |
+| [`packaging/scoop/wgd.json`](packaging/scoop/wgd.json) | Scoop manifest template |
+| [`packaging/winget/D9theCoder.wgd.yaml`](packaging/winget/D9theCoder.wgd.yaml) | WinGet manifest template (portable, schema 1.6.0) |
+| [`docs/SIGNING.md`](docs/SIGNING.md) | Code signing, GitHub secrets, SmartScreen, and hash checks |
+
+The manifests contain a placeholder hash of zeros. After each release, set the version, the URL, and the hash from `SHA256SUMS.txt`. The package managers can download the binary only if the release is public.

@@ -1071,3 +1071,47 @@ fn test_21_install_rule_pack_merges_backs_up_and_refuses_blocked_targets() {
     assert!(install_rule_pack(&state_dir, &rule("a", "New", safe), &ctx).is_err());
     assert_eq!(std::fs::read_to_string(&rules_path).unwrap(), "not [ valid");
 }
+
+#[test]
+fn test_22_example_rule_pack_passes_audit() {
+    let pack = include_str!("../packaging/example-rule-pack.toml");
+    let fix = TempFixture::new("example-pack");
+    let ctx = UserContext::synthetic_for_test(fix.path());
+
+    let report = audit_rules_toml(pack, &ctx).unwrap();
+    assert!(report.blocked_targets.is_empty(), "{:?}", report.blocked_targets);
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+
+    let rules = parse_rules_toml(pack).unwrap();
+    assert_eq!(report.total_rules, rules.len());
+    assert!(rules.iter().any(|r| r.tier == 1) && rules.iter().any(|r| r.tier == 2));
+
+    // Rules shown as overrides must name real embedded ids, or they would add duplicates.
+    let embedded = parse_rules_toml(EMBEDDED_RULES_TOML).unwrap();
+    for rule in &rules {
+        let is_embedded = embedded.iter().any(|e| e.id == rule.id);
+        assert_eq!(is_embedded, !rule.id.starts_with("custom-"), "{}", rule.id);
+    }
+}
+
+#[test]
+fn test_23_scoop_manifest_is_valid_json_for_the_release_asset() {
+    let manifest: serde_json::Value =
+        serde_json::from_str(include_str!("../packaging/scoop/wgd.json")).unwrap();
+    let asset = "wgd-x86_64-windows.exe";
+    let version = manifest["version"].as_str().unwrap();
+    let release = &manifest["architecture"]["64bit"];
+
+    assert_eq!(
+        release["url"].as_str().unwrap(),
+        format!(
+            "{}/releases/download/v{version}/{asset}",
+            manifest["homepage"].as_str().unwrap()
+        )
+    );
+    assert_eq!(release["hash"].as_str().unwrap().len(), 64);
+    assert_eq!(manifest["bin"], serde_json::json!([[asset, "wgd"]]));
+    assert_eq!(manifest["checkver"], "github");
+    let autoupdate_url = &manifest["autoupdate"]["architecture"]["64bit"]["url"];
+    assert!(autoupdate_url.as_str().unwrap().ends_with(&format!("/v$version/{asset}")));
+}

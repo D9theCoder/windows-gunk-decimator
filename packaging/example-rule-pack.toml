@@ -1,0 +1,109 @@
+# Example custom rule pack for windows-gunk-decimator (wgd)
+#
+# 1. Copy this file and keep only the rules that you want.
+# 2. Check it (read-only):  wgd.exe --audit-rules my-rules.toml | Out-String
+# 3. Install it with File > Import & Audit Rule Pack..., or save it as `wgd-rules.toml`
+#    next to `wgd.exe`.
+#
+# How rules are merged:
+# - A rule with the `id` of an existing rule REPLACES that rule. Fields are not combined, so write
+#   every field that you still need. A rule with a new `id` is added.
+# - The Hard Blocklist always wins. No rule pack can turn it off.
+#
+# Fields:
+#   id, name        Required.
+#   tier            1 = safe and checked by default, 2 = review first and unchecked (default: 2).
+#   category        Text for the Category column.
+#   targets         Paths. `%VAR%` and the wildcards `*` and `?` are expanded. Use 'single quotes',
+#                   so that backslashes need no escape.
+#   exclude         Paths inside the targets that are kept.
+#   requires_admin  true if the targets need Administrator rights (default: false).
+#   process_check   Programs that can lock the files. wgd shows a warning if one is running.
+#   resolver        "glob_path" (default) deletes the matched targets.
+#                   "keep_newest" keeps the newest version and deletes older versions.
+#   notes           Free text.
+#   enabled         false removes the rule from the list (default: true).
+
+# =============================================================================
+# OVERRIDES — these ids exist in the embedded rules
+# =============================================================================
+
+# Tier 1 override with a smaller scope: clean only the npm download cache. The embedded rule cleans
+# the full `npm-cache` folder, which also holds the `npx` packages.
+[[rules]]
+id = "npm-cache"
+name = "npm Download Cache (keep npx)"
+tier = 1
+category = "Dev"
+targets = ['%LOCALAPPDATA%\npm-cache\_cacache']
+notes = "npm downloads the packages again when it needs them."
+
+# Tier 1 -> Tier 2 override: show the Gradle cache, but do not check it by default.
+[[rules]]
+id = "gradle-cache"
+name = "Gradle Build Cache (Review)"
+tier = 2
+category = "Dev"
+targets = [
+    '%USERPROFILE%\.gradle\caches',
+    '%USERPROFILE%\.gradle\wrapper\dists',
+]
+process_check = ["java.exe"]
+notes = "The next build must download all dependencies again."
+
+# Disable an embedded rule. Keep `targets`, because the audit warns about a rule without targets.
+[[rules]]
+id = "playwright-browsers"
+name = "Playwright Browser Binaries"
+tier = 1
+category = "Dev"
+targets = ['%LOCALAPPDATA%\ms-playwright']
+enabled = false
+
+# =============================================================================
+# CUSTOM RULES — new ids
+# =============================================================================
+
+# Tier 1: only for data that the application rebuilds by itself.
+[[rules]]
+id = "custom-go-build-cache"
+name = "Go Build Cache"
+tier = 1
+category = "Dev"
+targets = ['%LOCALAPPDATA%\go-build']
+process_check = ["go.exe"]
+notes = "Go rebuilds this cache during the next build."
+
+# Tier 2 with a wildcard: one match for each installed JetBrains IDE. Do not target
+# `%LOCALAPPDATA%\JetBrains` itself, because it also holds the Local History.
+[[rules]]
+id = "custom-jetbrains-caches"
+name = "JetBrains IDE Caches"
+tier = 2
+category = "Dev"
+targets = [
+    '%LOCALAPPDATA%\JetBrains\*\caches',
+    '%LOCALAPPDATA%\JetBrains\*\index',
+]
+process_check = ["idea64.exe", "webstorm64.exe", "phpstorm64.exe", "pycharm64.exe"]
+notes = "Close the IDE first. The next start is slow, because the IDE indexes all projects again."
+
+# Tier 2 with `exclude`: delete the content of a folder, but keep one subfolder.
+[[rules]]
+id = "custom-example-app-cache"
+name = "ExampleApp Cache"
+tier = 2
+category = "Custom"
+targets = ['%LOCALAPPDATA%\ExampleApp\Cache']
+exclude = ['%LOCALAPPDATA%\ExampleApp\Cache\pinned']
+
+# `keep_newest`: the target is the PARENT folder of the version folders, for example
+# `versions\1.2.0` and `versions\1.3.0`. The newest version is kept, and so is a version that a
+# link in the same folder (for example `current`) points to.
+[[rules]]
+id = "custom-example-tool-old-versions"
+name = "ExampleTool Old Versions"
+tier = 2
+category = "Custom"
+targets = ['%LOCALAPPDATA%\Programs\ExampleTool\versions']
+resolver = "keep_newest"
