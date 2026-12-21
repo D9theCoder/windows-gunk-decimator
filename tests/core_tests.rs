@@ -25,7 +25,8 @@ use windows_gunk_decimator::core::fs_win32::{
     read_dir_nt, to_extended_wide,
 };
 use windows_gunk_decimator::core::resolvers::{
-    aggregate_mft_entries, discover_signatures, resolve_keep_newest, scan_large_folder_radar,
+    aggregate_mft_entries, discover_signatures, resolve_keep_newest, resolve_keep_newest_entries,
+    scan_large_folder_radar,
 };
 use windows_gunk_decimator::core::rules::{
     expand_env_and_globs, install_rule_pack, load_rules, load_rules_layered, parse_rules_toml,
@@ -1409,4 +1410,78 @@ fn test_30_signature_discovery_skips_node_modules_auth_tokens_and_onenote() {
             skipped.display()
         );
     }
+}
+
+#[test]
+fn test_31_delete_path_preserves_root_junction_when_delete_root_false() {
+    let fx_root = TempFixture::new("root-junction-src");
+    let fx_target = TempFixture::new("root-junction-target");
+    let precious = fx_target.write_bytes("important.zip", b"keep-me");
+
+    let relocated_dir = fx_root.path().join("Downloads");
+    create_junction(&relocated_dir, fx_target.path());
+
+    let ctx = UserContext::synthetic_for_test(Path::new(r"C:\SyntheticRoot"));
+    let bl = HardBlocklist::from_context(&ctx);
+
+    // `delete_root_dir = false` (`glob_path`): must NOT unlink the user's relocated junction
+    // and must NOT touch files inside the junction target.
+    let stats = delete_path(&relocated_dir, false, &[], &bl, false);
+    assert_eq!(stats.dirs_deleted, 0);
+    assert_eq!(stats.files_deleted, 0);
+    assert!(
+        get_attributes(&relocated_dir).is_some(),
+        "root junction must be preserved when delete_root_dir == false"
+    );
+    assert!(precious.exists(), "junction target file must stay untouched");
+}
+
+#[test]
+fn test_32_keep_newest_entries_groups_by_parent_and_protects_pinned() {
+    let fx = TempFixture::new("keep-newest-entries");
+    let app_a_old = fx.write_bytes("app_a/chat-cli-1.0.0.exe", b"a1");
+    let app_a_new = fx.write_bytes("app_a/chat-cli-1.2.0.exe", b"a2");
+    let app_b_only = fx.write_bytes("app_b/chat-cli-0.9.0.exe", b"b1");
+
+    let ctx = UserContext::synthetic_for_test(Path::new(r"C:\SyntheticRoot"));
+    let bl = HardBlocklist::from_context(&ctx);
+
+    let removable = resolve_keep_newest_entries(&[app_a_old.clone(), app_a_new.clone(), app_b_only.clone()], &bl);
+    let norms: HashSet<String> = removable.iter().map(|p| normalize_for_match(p)).collect();
+
+    assert_eq!(removable.len(), 1, "only app_a's older binary may be flagged: {removable:?}");
+    assert!(norms.contains(&normalize_for_match(&app_a_old)));
+    assert!(!norms.contains(&normalize_for_match(&app_a_new)));
+    assert!(
+        !norms.contains(&normalize_for_match(&app_b_only)),
+        "sole binary in another directory must never be deleted"
+    );
+}
+
+#[test]
+fn test_33_blocklist_rejects_win32_device_namespaces() {
+    let ctx = UserContext::synthetic_for_test(Path::new(r"C:\SyntheticRoot"));
+    let bl = HardBlocklist::from_context(&ctx);
+
+    let device_paths = [
+        r"\\.\PhysicalDrive0",
+        r"\\.\C:\Temp\foo",
+        r"\??\C:\Temp\foo",
+        r"\\?\GLOBALROOT\Device\HarddiskVolume1\Temp",
+        r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\Temp",
+    ];
+    for p in device_paths {
+        assert!(
+            bl.is_blocked(Path::new(p)).is_some(),
+            "Expected device namespace BLOCKED: {p}"
+        );
+    }
+
+    // Standard extended drive and UNC paths must still work for normal safe cache paths.
+    assert!(bl
+        .is_blocked(Path::new(r"\\?\C:\Users\alice\AppData\Local\Temp\junk.tmp"))
+        .is_none());
+    assert!(bl
+        .is_blocked(Path::new(r"\\?\UNC\server\share\Temp\junk.tmp"))
+        .is_none());
 }

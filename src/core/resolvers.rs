@@ -8,8 +8,8 @@ use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
 use crate::core::blocklist::{normalize_for_match, HardBlocklist};
 use crate::core::fs_win32::{
-    canonicalize_drive_root, file_size_exact, get_attributes, is_reparse_point, measure_path,
-    read_dir_win32, resolve_reparse_target, strip_extended_prefix, DirEntryInfo,
+    canonicalize_drive_root, file_mtime_exact, file_size_exact, get_attributes, is_reparse_point,
+    measure_path, read_dir_win32, resolve_reparse_target, strip_extended_prefix, DirEntryInfo,
 };
 
 pub const DEFAULT_RADAR_THRESHOLD_BYTES: u64 = 500 * 1024 * 1024; // 500 MB
@@ -179,68 +179,123 @@ pub fn resolve_keep_newest(parent_dir: &Path, blocklist: &HardBlocklist) -> Vec<
     removable
 }
 
-/// Resolves older entries from an explicit glob-expanded list (e.g. `agy.*.old`).
+/// Resolves older entries from an explicit glob-expanded list (e.g. `agy.*.old`, `chat-cli-*.exe`).
+/// Groups entries by parent directory so siblings in different folders are never compared against
+/// each other, and protects pinned channel names and active symlink/junction targets.
 pub fn resolve_keep_newest_entries(paths: &[PathBuf], blocklist: &HardBlocklist) -> Vec<PathBuf> {
     if paths.len() <= 1 {
         return Vec::new();
     }
 
-    let mut metas: Vec<(PathBuf, String, Option<VersionKey>, u64, bool)> = Vec::new();
+    let mut by_parent: HashMap<String, (PathBuf, Vec<PathBuf>)> = HashMap::new();
     for p in paths {
-        let Some(attrs) = get_attributes(p) else {
+        let Some(parent) = p.parent() else {
             continue;
         };
-        if is_reparse_point(attrs) {
-            continue;
-        }
-        let name = p
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let ver = parse_semver_key(&name);
-        let mtime = std::fs::metadata(p)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0);
-        let is_dir = (attrs & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY) != 0;
-        metas.push((p.clone(), name, ver, mtime, is_dir));
-    }
-
-    if metas.len() <= 1 {
-        return Vec::new();
-    }
-
-    let all_semver = metas.iter().all(|m| m.2.is_some());
-    let mut newest_idx = 0usize;
-    for i in 1..metas.len() {
-        let newer = if all_semver {
-            match metas[i].2.as_ref().unwrap().cmp(metas[newest_idx].2.as_ref().unwrap()) {
-                std::cmp::Ordering::Greater => true,
-                std::cmp::Ordering::Equal => metas[i].3 > metas[newest_idx].3,
-                std::cmp::Ordering::Less => false,
-            }
-        } else {
-            metas[i].3 > metas[newest_idx].3
-        };
-        if newer {
-            newest_idx = i;
-        }
+        let key = normalize_for_match(parent);
+        by_parent
+            .entry(key)
+            .or_insert_with(|| (parent.to_path_buf(), Vec::new()))
+            .1
+            .push(p.clone());
     }
 
     let mut out = Vec::new();
-    for (i, (p, _, _, _, is_dir)) in metas.into_iter().enumerate() {
-        if i == newest_idx {
+    for (_parent_key, (parent_dir, group)) in by_parent {
+        if group.len() <= 1 {
             continue;
         }
-        let blocked = if is_dir {
-            blocklist.is_blocked_for_recursive_delete(&p)
+
+        // Collect targets of any symlinks/junctions inside `parent_dir` so active versions stay safe.
+        let mut protected_norms: HashSet<String> = HashSet::new();
+        if let Ok(siblings) = read_dir_win32(&parent_dir) {
+            for sib in siblings {
+                if sib.is_reparse {
+                    protected_norms.insert(normalize_for_match(&sib.path));
+                    if let Some(target) = resolve_reparse_target(&sib.path) {
+                        protected_norms.insert(normalize_for_match(&target));
+                    }
+                }
+            }
+        }
+
+        let mut metas: Vec<(PathBuf, Option<VersionKey>, u64, bool)> = Vec::new();
+        for p in group {
+            let Some(attrs) = get_attributes(&p) else {
+                continue;
+            };
+            if is_reparse_point(attrs) {
+                continue;
+            }
+            let name = p
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if is_pinned_runtime_name(&name) {
+                protected_norms.insert(normalize_for_match(&p));
+                continue;
+            }
+            let ver = parse_semver_key(&name);
+            let mtime = file_mtime_exact(&p).unwrap_or(0);
+            let is_dir =
+                (attrs & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY) != 0;
+            metas.push((p, ver, mtime, is_dir));
+        }
+
+        if metas.len() <= 1 {
+            continue;
+        }
+
+        let semver_indices: Vec<usize> = metas
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| m.1.is_some().then_some(i))
+            .collect();
+
+        let pool_indices: Vec<usize> = if semver_indices.len() >= 2 {
+            let mut newest = semver_indices[0];
+            for &i in &semver_indices[1..] {
+                let newer = match metas[i]
+                    .1
+                    .as_ref()
+                    .unwrap()
+                    .cmp(metas[newest].1.as_ref().unwrap())
+                {
+                    std::cmp::Ordering::Greater => true,
+                    std::cmp::Ordering::Equal => metas[i].2 > metas[newest].2,
+                    std::cmp::Ordering::Less => false,
+                };
+                if newer {
+                    newest = i;
+                }
+            }
+            protected_norms.insert(normalize_for_match(&metas[newest].0));
+            semver_indices
         } else {
-            blocklist.is_blocked(&p)
+            let mut newest = 0usize;
+            for i in 1..metas.len() {
+                if metas[i].2 > metas[newest].2 {
+                    newest = i;
+                }
+            }
+            protected_norms.insert(normalize_for_match(&metas[newest].0));
+            (0..metas.len()).collect()
         };
-        if blocked.is_none() {
-            out.push(p);
+
+        for idx in pool_indices {
+            let (ref p, _, _, is_dir) = metas[idx];
+            let norm = normalize_for_match(p);
+            if protected_norms.contains(&norm) {
+                continue;
+            }
+            let blocked = if is_dir {
+                blocklist.is_blocked_for_recursive_delete(p)
+            } else {
+                blocklist.is_blocked(p)
+            };
+            if blocked.is_none() {
+                out.push(p.clone());
+            }
         }
     }
     out

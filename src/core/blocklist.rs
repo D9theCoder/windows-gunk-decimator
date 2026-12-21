@@ -115,6 +115,24 @@ pub fn has_parent_traversal(raw: &str) -> bool {
     raw.replace('/', "\\").split('\\').any(|seg| seg == "..")
 }
 
+/// Detects raw Win32/NT device namespaces (`\\.\...`, `\??\...`, `\\?\GLOBALROOT\...`,
+/// `\\?\Volume{...}\...`) that are not standard extended drive (`\\?\X:\...`) or UNC (`\\?\UNC\...`) paths.
+pub fn is_unsafe_device_namespace(raw: &str) -> bool {
+    let s = raw.replace('/', "\\");
+    if s.starts_with(r"\\.\") || s.starts_with(r"\??\") {
+        return true;
+    }
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        let lower_rest = rest.to_ascii_lowercase();
+        let is_unc = lower_rest.starts_with(r"unc\");
+        let b = rest.as_bytes();
+        let is_drive =
+            b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\';
+        return !is_unc && !is_drive;
+    }
+    false
+}
+
 fn is_drive_root(norm: &str) -> bool {
     let b = norm.as_bytes();
     b.len() == 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\'
@@ -362,6 +380,9 @@ impl HardBlocklist {
     /// Checks whether deleting `path` itself (as a file or target) is hard-blocked.
     pub fn is_blocked(&self, path: &Path) -> Option<&'static str> {
         let raw = path.to_string_lossy();
+        if is_unsafe_device_namespace(&raw) {
+            return Some("Win32/NT device namespace path is hard-blocked");
+        }
         if has_parent_traversal(&raw) {
             return Some("Path traversal ('..') is hard-blocked");
         }
@@ -373,6 +394,9 @@ impl HardBlocklist {
     /// Returns a human-readable reason if blocked.
     pub fn is_blocked_for_recursive_delete(&self, path: &Path) -> Option<&'static str> {
         let raw = path.to_string_lossy();
+        if is_unsafe_device_namespace(&raw) {
+            return Some("Win32/NT device namespace path is hard-blocked");
+        }
         if has_parent_traversal(&raw) {
             return Some("Path traversal ('..') is hard-blocked");
         }
@@ -383,6 +407,9 @@ impl HardBlocklist {
     /// Fast helper for discovery/radar to check whether a directory is protected or contains
     /// protected subtrees that should never be flagged.
     pub fn is_blocked_str(&self, raw: &str, recursive: bool) -> Option<&'static str> {
+        if is_unsafe_device_namespace(raw) {
+            return Some("Win32/NT device namespace path is hard-blocked");
+        }
         if has_parent_traversal(raw) {
             return Some("Path traversal ('..') is hard-blocked");
         }

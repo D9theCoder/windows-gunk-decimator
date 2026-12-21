@@ -1319,7 +1319,13 @@ impl WindowState {
             EnableWindow(c.btn_admin, enabled);
         }
         let menu = GetMenu(self.hwnd.get());
-        for id in [IDC_BTN_SCAN, IDC_BTN_RADAR, IDC_BTN_WSL] {
+        for id in [
+            IDC_BTN_SCAN,
+            IDC_BTN_RADAR,
+            IDC_BTN_WSL,
+            IDM_IMPORT_RULES,
+            IDM_IGNORE_LIST,
+        ] {
             let flag = if busy { MF_GRAYED } else { MF_ENABLED };
             EnableMenuItem(menu, id as u32, flag);
         }
@@ -1466,7 +1472,11 @@ impl WindowState {
             IDC_BTN_ADMIN => self.restart_as_admin(),
             IDC_BTN_SEL_T1 => {
                 let elevated = self.ctx.is_elevated;
-                self.set_checks(|row| row.tier == 1 && (elevated || !row.requires_admin));
+                self.set_checks(|row| {
+                    row.tier == 1
+                        && (elevated || !row.requires_admin)
+                        && (row.bytes > 0 || row.files > 0)
+                });
             }
             IDC_BTN_SEL_NONE => self.set_checks(|_| false),
             IDC_BTN_IGNORE => match self.selected_master_index() {
@@ -2266,9 +2276,15 @@ impl WindowState {
     }
 
     unsafe fn ignore_row(&self, index: usize) {
+        if self.busy.get() {
+            return;
+        }
         let (name, paths) = {
             let rows = self.rows.borrow();
-            (rows[index].name.clone(), rows[index].paths.clone())
+            let Some(row) = rows.get(index) else {
+                return;
+            };
+            (row.name.clone(), row.paths.clone())
         };
         if paths.is_empty() {
             self.log("Selected row has no target paths to ignore.");
@@ -2321,6 +2337,9 @@ impl WindowState {
         append_menu_item(menu, IDM_CTX_INSPECT_LOG, "Inspect Target Paths in Log");
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         append_menu_item(menu, IDM_CTX_IGNORE, "Add to Ignore List");
+        if self.busy.get() {
+            EnableMenuItem(menu, IDM_CTX_IGNORE as u32, MF_GRAYED);
+        }
 
         let mut cursor = POINT { x: 0, y: 0 };
         GetCursorPos(&mut cursor);

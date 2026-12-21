@@ -229,6 +229,29 @@ pub fn file_size_exact(path: &Path) -> Option<u64> {
     Some(((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64))
 }
 
+pub fn file_mtime_exact(path: &Path) -> Option<u64> {
+    let wide = to_extended_wide(path);
+    let mut data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
+    let handle = unsafe {
+        FindFirstFileExW(
+            wide.as_ptr(),
+            FindExInfoBasic,
+            &mut data as *mut _ as *mut c_void,
+            FindExSearchNameMatch,
+            std::ptr::null(),
+            FIND_FIRST_EX_LARGE_FETCH,
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let _guard = FindHandle(handle);
+    Some(
+        ((data.ftLastWriteTime.dwHighDateTime as u64) << 32)
+            | (data.ftLastWriteTime.dwLowDateTime as u64),
+    )
+}
+
 pub fn is_reparse_point(attrs: u32) -> bool {
     (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
 }
@@ -502,6 +525,7 @@ pub fn read_dir_find_first(dir: &Path) -> Result<Vec<DirEntryInfo>, u32> {
 pub fn read_dir_win32(dir: &Path) -> Result<Vec<DirEntryInfo>, u32> {
     match read_dir_nt(dir) {
         Ok(entries) => Ok(entries),
+        Err(err) if err == ERROR_ACCESS_DENIED => Err(err),
         Err(_) => read_dir_find_first(dir),
     }
 }
@@ -710,7 +734,7 @@ fn fallback_delete_win32(wide: &[u16], is_dir: bool) -> Result<(), u32> {
         return Err(err);
     }
 
-    if (attrs & FILE_ATTRIBUTE_READONLY) != 0 {
+    if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0 && (attrs & FILE_ATTRIBUTE_READONLY) != 0 {
         unsafe {
             SetFileAttributesW(wide.as_ptr(), attrs & !FILE_ATTRIBUTE_READONLY);
         }
@@ -851,8 +875,13 @@ pub fn delete_path(
 
     let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
 
-    // Never recurse into a reparse point; unlink only the link entry itself.
+    // Never recurse into a reparse point. When `delete_root_dir` is false (e.g. `glob_path`
+    // emptying a folder), preserve a root directory junction/symlink itself so user drive
+    // relocations (such as `Downloads -> D:\Downloads`) are never destroyed.
     if is_reparse_point(attrs) {
+        if is_dir && !delete_root_dir {
+            return stats;
+        }
         if dry_run {
             if is_dir {
                 stats.dirs_deleted += 1;
