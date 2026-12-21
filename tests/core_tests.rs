@@ -17,13 +17,17 @@ use windows_gunk_decimator::core::blocklist::{normalize_for_match, HardBlocklist
 use windows_gunk_decimator::core::context::UserContext;
 use windows_gunk_decimator::core::engine::{clean_selected, scan_all, ScanItem};
 use windows_gunk_decimator::core::fs_win32::{
-    delete_path, delete_single_entry_win32, get_attributes, measure_path, to_extended_wide,
+    delete_path, delete_single_entry_win32, get_attributes, measure_path, read_dir_find_first,
+    read_dir_nt, to_extended_wide,
 };
 use windows_gunk_decimator::core::resolvers::{
-    discover_signatures, resolve_keep_newest, scan_large_folder_radar,
+    aggregate_mft_entries, discover_signatures, resolve_keep_newest, scan_large_folder_radar,
 };
 use windows_gunk_decimator::core::rules::{load_rules, ResolverKind};
 use windows_gunk_decimator::core::system::{ServiceController, ServiceGuard};
+use windows_gunk_decimator::core::wsl::{
+    build_wsl_commands, execute_wsl_cleanup, WslCleanupOptions, WslExecutor, WslStep,
+};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -553,4 +557,200 @@ fn test_12_wsl_utf16le_decoder() {
     }
     assert_eq!(decode_wsl_output(&utf16le_nobom), text);
     assert_eq!(decode_wsl_output(text.as_bytes()), text);
+}
+
+#[test]
+fn test_13_nt_query_directory_parity_and_benchmark() {
+    use std::time::Instant;
+
+    let fx = TempFixture::new("nt-parity");
+    let fx_target = TempFixture::new("nt-junction-target");
+    fx_target.write_bytes("outside.bin", b"outside");
+
+    // 3,000 synthetic files with varied sizes
+    for i in 0..3000usize {
+        let len = (i % 17) + 1;
+        let path = fx.path().join(format!("file_{i:04}.dat"));
+        std::fs::write(&path, vec![b'x'; len]).unwrap();
+    }
+    // 2 subdirectories
+    std::fs::create_dir_all(fx.path().join("subdir_alpha")).unwrap();
+    std::fs::create_dir_all(fx.path().join("subdir_beta")).unwrap();
+    // 1 junction
+    create_junction(&fx.path().join("junction_link"), fx_target.path());
+
+    let t_nt = Instant::now();
+    let mut nt_entries = read_dir_nt(fx.path()).expect("read_dir_nt failed");
+    let nt_elapsed = t_nt.elapsed();
+
+    let t_ff = Instant::now();
+    let mut ff_entries = read_dir_find_first(fx.path()).expect("read_dir_find_first failed");
+    let ff_elapsed = t_ff.elapsed();
+
+    println!(
+        "[bench] 3003 entries: NtQueryDirectoryFileEx = {:.3} ms | FindFirstFileExW = {:.3} ms",
+        nt_elapsed.as_secs_f64() * 1000.0,
+        ff_elapsed.as_secs_f64() * 1000.0
+    );
+
+    assert_eq!(nt_entries.len(), 3003, "expected 3000 files + 2 subdirs + 1 junction");
+    assert_eq!(nt_entries.len(), ff_entries.len());
+
+    nt_entries.sort_by(|a, b| a.name.cmp(&b.name));
+    ff_entries.sort_by(|a, b| a.name.cmp(&b.name));
+
+    for (nt, ff) in nt_entries.iter().zip(ff_entries.iter()) {
+        assert_eq!(nt.name, ff.name);
+        assert_eq!(nt.size, ff.size, "size mismatch for {}", nt.name);
+        assert_eq!(nt.is_dir, ff.is_dir, "is_dir mismatch for {}", nt.name);
+        assert_eq!(nt.is_reparse, ff.is_reparse, "is_reparse mismatch for {}", nt.name);
+    }
+
+    let j = nt_entries
+        .iter()
+        .find(|e| e.name == "junction_link")
+        .expect("junction_link missing");
+    assert!(j.is_dir);
+    assert!(j.is_reparse);
+}
+
+#[test]
+fn test_14_mft_radar_aggregation_and_exclusions() {
+    let ctx = UserContext::synthetic_for_test(Path::new(r"C:\SyntheticMft"));
+    let bl = HardBlocklist::from_context(&ctx);
+    let root = Path::new(r"C:\Users\alice");
+
+    let mut covered = HashSet::new();
+    covered.insert(normalize_for_match(Path::new(r"C:\Users\alice\CoveredApp")));
+
+    let sample: Vec<(PathBuf, u64, bool, bool)> = vec![
+        // Unknown big folder across multiple nested files (bucket into BigApp = 1,500)
+        (PathBuf::from(r"\\.\C:\Users\alice\BigApp\a.bin"), 900, false, false),
+        (PathBuf::from(r"\\.\C:\Users\alice\BigApp\sub\b.bin"), 600, false, false),
+        // Directory record itself must be ignored
+        (PathBuf::from(r"\\.\C:\Users\alice\BigApp\sub"), 0, true, false),
+        // Reparse point must be skipped even if large
+        (PathBuf::from(r"\\.\C:\Users\alice\BigApp\link.bin"), 5000, false, true),
+        // Loose file directly under root must be ignored (no child dir bucket)
+        (PathBuf::from(r"\\.\C:\Users\alice\loose.bin"), 9999, false, false),
+        // Below threshold (500 < 1000)
+        (PathBuf::from(r"\\.\C:\Users\alice\SmallApp\x.bin"), 500, false, false),
+        // Second valid bucket (sorted descending: BigApp2 = 2,000 first)
+        (PathBuf::from(r"\\.\C:\Users\alice\BigApp2\data.pak"), 2000, false, false),
+        // Covered path excluded
+        (PathBuf::from(r"\\.\C:\Users\alice\CoveredApp\cache\c.bin"), 8000, false, false),
+        // Hard Blocklist exclusions
+        (PathBuf::from(r"\\.\C:\Users\alice\.claude\projects\p\session.jsonl"), 9000, false, false),
+        (PathBuf::from(r"\\.\C:\Users\alice\Cookies\cookies.sqlite"), 7000, false, false),
+        // Sibling prefix trick (must NOT match alice)
+        (PathBuf::from(r"\\.\C:\Users\alice2\Other\huge.bin"), 10000, false, false),
+    ];
+
+    let entries = aggregate_mft_entries(
+        root,
+        sample.iter().map(|(p, sz, d, r)| (p.as_path(), *sz, *d, *r)),
+        1000,
+        &covered,
+        &bl,
+    );
+
+    assert_eq!(entries.len(), 2, "expected BigApp2 and BigApp only: {entries:?}");
+
+    assert_eq!(entries[0].path, PathBuf::from(r"C:\Users\alice\BigApp2"));
+    assert_eq!(entries[0].bytes, 2000);
+    assert_eq!(entries[0].files, 1);
+    assert!(entries[0].read_only);
+
+    assert_eq!(entries[1].path, PathBuf::from(r"C:\Users\alice\BigApp"));
+    assert_eq!(entries[1].bytes, 1500);
+    assert_eq!(entries[1].files, 2);
+    assert!(entries[1].read_only);
+}
+
+#[derive(Default)]
+struct MockWslExecutor {
+    calls: RefCell<Vec<(Option<String>, WslStep)>>,
+}
+
+impl WslExecutor for MockWslExecutor {
+    fn run_step(
+        &self,
+        distro: Option<&str>,
+        step: &WslStep,
+        on_line: &mut dyn FnMut(&str),
+    ) -> Result<i32, String> {
+        self.calls
+            .borrow_mut()
+            .push((distro.map(str::to_string), step.clone()));
+        on_line(&format!("start: {}", step.label));
+        on_line(&format!("done: {}", step.label));
+        Ok(0)
+    }
+}
+
+#[test]
+fn test_15_wsl_opt_in_executor_streaming_and_allowlist() {
+    let opts = WslCleanupOptions {
+        distro: Some("Ubuntu-24.04".to_string()),
+        clean_user_caches: true,
+        clean_root_maintenance: true,
+    };
+
+    let cmds = build_wsl_commands(&opts);
+    assert_eq!(cmds.len(), 2);
+    assert!(!cmds[0].as_root, "user cache step must NOT run as root");
+    assert!(cmds[1].as_root, "system maintenance step MUST run as root");
+
+    let forbidden = [
+        ".vhdx",
+        "diskpart",
+        "--unregister",
+        ".claude/projects",
+        ".codex/sessions",
+        "tesis",
+    ];
+    for step in &cmds {
+        let lower = step.command.to_ascii_lowercase();
+        for pat in forbidden {
+            assert!(
+                !lower.contains(pat),
+                "WSL command unexpectedly contains forbidden pattern '{pat}': {}",
+                step.command
+            );
+        }
+    }
+
+    let mock = MockWslExecutor::default();
+    let mut streamed = Vec::new();
+    let summary = execute_wsl_cleanup(&mock, &opts, |line| {
+        streamed.push(line.to_string());
+    });
+
+    assert_eq!(summary.succeeded, 2);
+    assert_eq!(summary.failed, 0);
+    assert_eq!(summary.steps.len(), 2);
+    assert_eq!(
+        streamed,
+        vec![
+            "start: WSL user caches",
+            "done: WSL user caches",
+            "start: WSL system logs and apt cache",
+            "done: WSL system logs and apt cache",
+        ]
+    );
+
+    let recorded = mock.calls.borrow();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[0].0.as_deref(), Some("Ubuntu-24.04"));
+    assert!(!recorded[0].1.as_root);
+    assert_eq!(recorded[1].0.as_deref(), Some("Ubuntu-24.04"));
+    assert!(recorded[1].1.as_root);
+
+    // Opt-in disabled -> zero commands executed.
+    let none_opts = WslCleanupOptions {
+        distro: None,
+        clean_user_caches: false,
+        clean_root_maintenance: false,
+    };
+    assert!(build_wsl_commands(&none_opts).is_empty());
 }

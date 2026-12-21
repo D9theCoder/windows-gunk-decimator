@@ -236,8 +236,31 @@ Enforced in `src/core/blocklist.rs` at **both** resolution time and right before
 - Native Win32 GUI with background worker thread + headless `--scan-only` CLI dry-run mode.
 - Full isolated temp-fixture unit/integration test suite (reserved `NUL` file delete, reparse point non-recursion, Hard Blocklist, `keep_newest`, browser `Cookies` exclusion, mock service guard restore, dry-run guarantee).
 
-### Phase 2 — Performance & Polish
-- Optional elevated `$MFT` fast-path (`ntfs-reader`) for sub-second whole-drive Large Folder Radar.
-- `NtQueryDirectoryFileEx` benchmark & optional hot-path for >100k-file directories.
-- Custom app icon embedded via `.rc`, dark-mode Win32 theme support (`DwmSetWindowAttribute` + `SetWindowTheme`), column sorting in `SysListView32`, and right-click context menu ("Open in Explorer", "Copy Path", "Add to Ignore List").
-- Optional WSL execution progress streaming when the user explicitly checks opt-in WSL cache rules.
+### Phase 2 — Performance & Polish (Completed)
+- Optional elevated `$MFT` fast-path (`ntfs-reader 0.6`, streaming `MftScan`) for whole-drive Large Folder Radar with automatic Win32 parallel fallback.
+- `ntdll!NtQueryDirectoryFileEx` fast directory enumerator (256 KB 8-byte-aligned buffer, `FILE_DIRECTORY_INFORMATION` class 1) with automatic fallback to `FindFirstFileExW` and a 3,000-file parity & timing test.
+- Custom multi-size `.ico` app icon (`assets/wgd.ico`) embedded via `wgd.rc` + `rc.exe` in `build.rs`.
+- Dark-mode Win32 theming (`DwmSetWindowAttribute` + `SetWindowTheme("DarkMode_Explorer")` + dark GDI brushes + runtime `[Theme: Dark/Light]` toggle).
+- `SysListView32` column sorting (`LVN_COLUMNCLICK`) preserving checked states and native header sort arrows (`HDF_SORTUP`/`HDF_SORTDOWN`).
+- Right-click context menu (`Open in Explorer`, `Copy Path(s) to Clipboard`, `Inspect Target Paths in Log`, `Add to Ignore List`).
+- Opt-in WSL cache command execution (`WslExecutor` trait + `RealWslExecutor`) behind dual confirmations and Dry Run preview, with live line-by-line output streaming into the GUI log box.
+
+### Phase 3 — Power-User Inspection & Safer Diagnostics
+- Modal drill-down inspector for top N largest subfolders/files inside any rule or Radar entry (read-only).
+- In-app `wgd-ignore.json` & `wgd-rules.toml` override viewer/editor with live Hard Blocklist validation.
+- Locked-file process owner hints via Windows Restart Manager API (`rstrtmgr.dll`: `RmStartSession`/`RmGetList`).
+- Before/after free-space delta (`GetDiskFreeSpaceExW`) and cleanup history viewer over `wgd-log-*.json`.
+- GitHub Actions CI workflow (`windows-latest`) running `cargo test`, size gate (< 5 MB), and rule-vs-blocklist checks.
+
+### Phase 3.5 — UI Cosmetics & Live Activity Transparency
+- Expandable native directory tree (`SysTreeView32`) split pane showing subfolder sizes before cleaning.
+- Inline proportional size bars (`NM_CUSTOMDRAW`) behind the `Size` column (WizTree-style visual scan).
+- Drive free-space gauges (`C:`, `D:`) showing live projected space freed as checkboxes toggle.
+- Single-line live activity strip displaying the active engine path (`NtQueryDirectoryFileEx`, `MFT Fast-Path`, `ServiceGuard` step).
+- Subtle color-coded Tier/Status badges plus instant client-side rule search & filter chips.
+
+### Phase 4 — Distribution, Signing & Extensibility
+- Tag-triggered GitHub Releases (`wgd.exe` + SHA-256 checksums, optional `winget`/`scoop` manifests).
+- Code signing / SmartScreen guidance.
+- Community/team `wgd-rules.toml` pack import with Hard Blocklist audit report.
+- Read-only guided WSL `.vhdx` repack command generator (`wsl --export` → `--unregister` → `--import`; never touches `.vhdx` directly).

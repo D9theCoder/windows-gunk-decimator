@@ -10,52 +10,79 @@ use std::thread;
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
-    GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
+    FreeLibrary, GetLastError, GlobalFree, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateFontW, DeleteObject, GetDC, GetDeviceCaps, ReleaseDC, UpdateWindow, CLEARTYPE_QUALITY,
-    CLIP_DEFAULT_PRECIS, COLOR_BTNFACE, DEFAULT_CHARSET, DEFAULT_PITCH, FF_DONTCARE, FW_NORMAL,
-    HBRUSH, HFONT, LOGPIXELSY, OUT_DEFAULT_PRECIS,
+    CreateFontW, CreateSolidBrush, DeleteObject, FillRect, GetDC, GetDeviceCaps, RedrawWindow,
+    ReleaseDC, SetBkColor, SetTextColor, UpdateWindow, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
+    COLOR_BTNFACE, DEFAULT_CHARSET, DEFAULT_PITCH, FF_DONTCARE, FW_NORMAL, HBRUSH, HDC, HFONT,
+    LOGPIXELSY, OUT_DEFAULT_PRECIS, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW,
 };
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+};
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows_sys::Win32::UI::Controls::{
-    InitCommonControlsEx, BST_CHECKED, EM_REPLACESEL, EM_SETSEL, ICC_BAR_CLASSES,
-    ICC_LISTVIEW_CLASSES, ICC_PROGRESS_CLASS, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX,
-    LVCFMT_LEFT, LVCFMT_RIGHT, LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCOLUMNW, LVIF_STATE, LVIF_TEXT,
-    LVIS_STATEIMAGEMASK, LVITEMW, LVM_DELETEALLITEMS, LVM_DELETEITEM, LVM_GETITEMSTATE,
-    LVM_GETNEXTITEM, LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETCOLUMNWIDTH,
-    LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMSTATE, LVM_SETITEMTEXTW, LVNI_SELECTED,
-    LVN_ITEMCHANGED, LVS_EX_CHECKBOXES, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_EX_GRIDLINES,
-    LVS_REPORT, LVS_SHOWSELALWAYS, NMHDR, NMITEMACTIVATE, NMLISTVIEW, NM_DBLCLK, PBM_SETPOS,
-    PBM_SETRANGE32, PROGRESS_CLASSW, SBARS_SIZEGRIP, SB_SETPARTS, SB_SETTEXTW, STATUSCLASSNAMEW,
-    WC_LISTVIEWW,
+    InitCommonControlsEx, BST_CHECKED, EM_REPLACESEL, EM_SETSEL, HDF_SORTDOWN, HDF_SORTUP,
+    HDI_FORMAT, HDITEMW, HDM_GETITEMW, HDM_SETITEMW, ICC_BAR_CLASSES, ICC_LISTVIEW_CLASSES,
+    ICC_PROGRESS_CLASS, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, LVCFMT_LEFT, LVCFMT_RIGHT,
+    LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCOLUMNW, LVIF_STATE, LVIF_TEXT, LVIS_STATEIMAGEMASK,
+    LVITEMW, LVM_DELETEALLITEMS, LVM_DELETEITEM, LVM_GETHEADER, LVM_GETITEMSTATE, LVM_GETNEXTITEM,
+    LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETBKCOLOR, LVM_SETCOLUMNWIDTH,
+    LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMSTATE, LVM_SETITEMTEXTW, LVM_SETTEXTBKCOLOR,
+    LVM_SETTEXTCOLOR, LVNI_SELECTED, LVN_COLUMNCLICK, LVN_ITEMCHANGED, LVS_EX_CHECKBOXES,
+    LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_EX_GRIDLINES, LVS_REPORT, LVS_SHOWSELALWAYS,
+    NMHDR, NMITEMACTIVATE, NMLISTVIEW, NM_DBLCLK, NM_RCLICK, PBM_SETPOS, PBM_SETRANGE32,
+    PROGRESS_CLASSW, SBARS_SIZEGRIP, SB_SETPARTS, SB_SETTEXTW, STATUSCLASSNAMEW, WC_LISTVIEWW,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::UI::Shell::{ShellExecuteExW, ShellExecuteW, SHELLEXECUTEINFOW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
-    GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, LoadCursorW,
-    MessageBoxW, MoveWindow, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW,
-    SetWindowLongPtrW, ShowWindow, TranslateMessage, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX,
-    CBS_AUTOHSCROLL, CBS_DROPDOWN, CB_ADDSTRING, CB_SETCURSEL, CREATESTRUCTW, CW_USEDEFAULT,
-    ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, GWLP_USERDATA, IDC_ARROW, IDYES, MB_DEFBUTTON2,
-    MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_YESNO, MINMAXINFO, MSG,
-    SW_SHOWNORMAL, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_GETMINMAXINFO,
-    WM_NCDESTROY, WM_NOTIFY, WM_SETFONT, WM_SIZE, WNDCLASSEXW, WS_BORDER, WS_CHILD,
-    WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
+    DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos, GetMessageW, GetWindowLongPtrW,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, LoadCursorW, LoadImageW, MessageBoxW,
+    MoveWindow, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetWindowLongPtrW,
+    SetWindowPos, SetWindowTextW, ShowWindow, TrackPopupMenu, TranslateMessage, UnregisterClassW,
+    BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, CBS_AUTOHSCROLL, CBS_DROPDOWN, CB_ADDSTRING,
+    CB_SETCURSEL,
+    CREATESTRUCTW, CW_USEDEFAULT, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, GWLP_USERDATA,
+    HICON, ICON_BIG, ICON_SMALL, IDC_ARROW, IDYES, IMAGE_ICON, LR_DEFAULTCOLOR, MB_DEFBUTTON2,
+    MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_YESNO, MF_SEPARATOR, MF_STRING,
+    MINMAXINFO, MSG, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNORMAL,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN,
+    WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_ERASEBKGND,
+    WM_GETMINMAXINFO, WM_NCDESTROY, WM_NOTIFY, WM_SETFONT, WM_SETICON, WM_SIZE, WNDCLASSEXW,
+    WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 use crate::core::blocklist::{normalize_for_match, HardBlocklist};
 use crate::core::context::UserContext;
 use crate::core::engine::{clean_selected, format_bytes, scan_all, CleanupReport, ScanItem, ScanReport};
 use crate::core::resolvers::{
-    scan_large_folder_radar, RadarReport, DEFAULT_RADAR_THRESHOLD_BYTES,
+    scan_large_folder_radar_ex, RadarReport, DEFAULT_RADAR_THRESHOLD_BYTES,
 };
 use crate::core::rules::{load_rules, ResolverKind};
 use crate::core::system::{UserState, Win32ServiceController};
+use crate::core::wsl::{
+    build_wsl_commands, execute_wsl_cleanup, RealWslExecutor, WslCleanupOptions, WslCleanupSummary,
+};
 
 const WM_APP_WORKER_EVENT: u32 = WM_APP + 1;
 const BCM_SETSHIELD: u32 = 0x160C;
+const CF_UNICODETEXT: u32 = 13;
+const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+
+const fn rgb(r: u8, g: u8, b: u8) -> u32 {
+    (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
+}
+
+const DARK_BG: u32 = rgb(0x1E, 0x1E, 0x1E);
+const DARK_SURFACE: u32 = rgb(0x25, 0x25, 0x26);
+const DARK_TEXT: u32 = rgb(0xE6, 0xE6, 0xE6);
+const LIGHT_SURFACE: u32 = rgb(0xFF, 0xFF, 0xFF);
+const LIGHT_TEXT: u32 = rgb(0x00, 0x00, 0x00);
 
 const IDC_BTN_SCAN: usize = 1001;
 const IDC_BTN_CLEAN: usize = 1002;
@@ -71,6 +98,13 @@ const IDC_LISTVIEW: usize = 1011;
 const IDC_PROGRESS: usize = 1012;
 const IDC_LOG: usize = 1013;
 const IDC_STATUSBAR: usize = 1014;
+const IDC_BTN_WSL: usize = 1015;
+const IDC_BTN_THEME: usize = 1016;
+
+const IDM_CTX_OPEN_EXPLORER: usize = 2001;
+const IDM_CTX_COPY_PATHS: usize = 2002;
+const IDM_CTX_INSPECT_LOG: usize = 2003;
+const IDM_CTX_IGNORE: usize = 2004;
 
 const BN_CLICKED: u16 = 0;
 
@@ -91,6 +125,8 @@ enum UiEvent {
         root: PathBuf,
         report: RadarReport,
     },
+    LogLine(String),
+    WslCleanComplete(WslCleanupSummary),
     Error(String),
 }
 
@@ -119,6 +155,8 @@ struct WindowControls {
     btn_sel_t1: HWND,
     btn_sel_none: HWND,
     btn_ignore: HWND,
+    btn_wsl: HWND,
+    btn_theme: HWND,
     lbl_radar: HWND,
     cmb_radar: HWND,
     listview: HWND,
@@ -138,6 +176,8 @@ impl Default for WindowControls {
             btn_sel_t1: null_mut(),
             btn_sel_none: null_mut(),
             btn_ignore: null_mut(),
+            btn_wsl: null_mut(),
+            btn_theme: null_mut(),
             lbl_radar: null_mut(),
             cmb_radar: null_mut(),
             listview: null_mut(),
@@ -157,6 +197,13 @@ struct WindowState {
     rows: Vec<UiRow>,
     controls: WindowControls,
     font: HFONT,
+    icon_big: HICON,
+    icon_small: HICON,
+    dark_mode: bool,
+    dark_bg_brush: HBRUSH,
+    dark_surface_brush: HBRUSH,
+    sort_col: Option<usize>,
+    sort_asc: bool,
     dpi: u32,
     events: Arc<Mutex<VecDeque<UiEvent>>>,
     busy: bool,
@@ -202,6 +249,23 @@ pub fn run_gui(ctx: UserContext, exe_dir: Option<PathBuf>) -> i32 {
         let hinstance: HINSTANCE = GetModuleHandleW(null());
         let class_name = to_wide("WgdMainWindowClass");
 
+        let icon_big = LoadImageW(
+            hinstance,
+            1usize as *const u16,
+            IMAGE_ICON,
+            32,
+            32,
+            LR_DEFAULTCOLOR,
+        ) as HICON;
+        let icon_small = LoadImageW(
+            hinstance,
+            1usize as *const u16,
+            IMAGE_ICON,
+            16,
+            16,
+            LR_DEFAULTCOLOR,
+        ) as HICON;
+
         let wc = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
             style: 0,
@@ -209,16 +273,22 @@ pub fn run_gui(ctx: UserContext, exe_dir: Option<PathBuf>) -> i32 {
             cbClsExtra: 0,
             cbWndExtra: 0,
             hInstance: hinstance,
-            hIcon: null_mut(),
+            hIcon: icon_big,
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
             hbrBackground: ((COLOR_BTNFACE + 1) as isize) as HBRUSH,
             lpszMenuName: null(),
             lpszClassName: class_name.as_ptr(),
-            hIconSm: null_mut(),
+            hIconSm: icon_small,
         };
 
         if RegisterClassExW(&wc) == 0 {
             let err = GetLastError();
+            if !icon_big.is_null() {
+                DestroyIcon(icon_big);
+            }
+            if !icon_small.is_null() {
+                DestroyIcon(icon_small);
+            }
             let msg = to_wide(&format!("Failed to register window class (error {err})."));
             let title = to_wide("wgd Error");
             MessageBoxW(null_mut(), msg.as_ptr(), title.as_ptr(), MB_OK | MB_ICONWARNING);
@@ -227,6 +297,7 @@ pub fn run_gui(ctx: UserContext, exe_dir: Option<PathBuf>) -> i32 {
 
         let state_dir = UserState::resolve_state_dir(exe_dir.as_deref(), &ctx);
         let ignore_list = UserState::load_ignore_list(&state_dir);
+        let dark_mode = detect_system_dark_mode();
 
         let elev_label = if ctx.is_elevated {
             "Administrator"
@@ -248,6 +319,13 @@ pub fn run_gui(ctx: UserContext, exe_dir: Option<PathBuf>) -> i32 {
             rows: Vec::new(),
             controls: WindowControls::default(),
             font: null_mut(),
+            icon_big,
+            icon_small,
+            dark_mode,
+            dark_bg_brush: null_mut(),
+            dark_surface_brush: null_mut(),
+            sort_col: None,
+            sort_asc: true,
             dpi: 96,
             events: Arc::new(Mutex::new(VecDeque::new())),
             busy: false,
@@ -273,6 +351,13 @@ pub fn run_gui(ctx: UserContext, exe_dir: Option<PathBuf>) -> i32 {
         if hwnd.is_null() {
             // WM_CREATE never ran or failed before storing state; reclaim if still unset.
             let _ = Box::from_raw(state_ptr);
+            UnregisterClassW(class_name.as_ptr(), hinstance);
+            if !icon_big.is_null() {
+                DestroyIcon(icon_big);
+            }
+            if !icon_small.is_null() {
+                DestroyIcon(icon_small);
+            }
             let err = GetLastError();
             let msg = to_wide(&format!("Failed to create main window (error {err})."));
             let title = to_wide("wgd Error");
@@ -304,6 +389,14 @@ pub fn run_gui(ctx: UserContext, exe_dir: Option<PathBuf>) -> i32 {
             }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
+        }
+
+        UnregisterClassW(class_name.as_ptr(), hinstance);
+        if !icon_big.is_null() {
+            DestroyIcon(icon_big);
+        }
+        if !icon_small.is_null() {
+            DestroyIcon(icon_small);
         }
 
         msg.wParam as i32
@@ -395,11 +488,69 @@ unsafe extern "system" fn wnd_proc(
             DestroyWindow(hwnd);
             0
         }
+        WM_ERASEBKGND => {
+            if let Some(state) = get_state(hwnd) {
+                if state.dark_mode && !state.dark_bg_brush.is_null() {
+                    let hdc = wparam as HDC;
+                    let mut rc: RECT = std::mem::zeroed();
+                    GetClientRect(hwnd, &mut rc);
+                    FillRect(hdc, &rc, state.dark_bg_brush);
+                    return 1;
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => {
+            if let Some(state) = get_state(hwnd) {
+                if state.dark_mode && !state.dark_bg_brush.is_null() && !state.dark_surface_brush.is_null() {
+                    let hdc = wparam as HDC;
+                    let ctrl = lparam as HWND;
+                    SetTextColor(hdc, DARK_TEXT);
+                    if ctrl == state.controls.log {
+                        SetBkColor(hdc, DARK_SURFACE);
+                        return state.dark_surface_brush as LRESULT;
+                    }
+                    SetBkColor(hdc, DARK_BG);
+                    return state.dark_bg_brush as LRESULT;
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_CTLCOLORBTN => {
+            if let Some(state) = get_state(hwnd) {
+                if state.dark_mode && !state.dark_bg_brush.is_null() {
+                    let hdc = wparam as HDC;
+                    SetTextColor(hdc, DARK_TEXT);
+                    SetBkColor(hdc, DARK_BG);
+                    return state.dark_bg_brush as LRESULT;
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_CTLCOLORLISTBOX => {
+            if let Some(state) = get_state(hwnd) {
+                if state.dark_mode && !state.dark_surface_brush.is_null() {
+                    let hdc = wparam as HDC;
+                    SetTextColor(hdc, DARK_TEXT);
+                    SetBkColor(hdc, DARK_SURFACE);
+                    return state.dark_surface_brush as LRESULT;
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_DESTROY => {
             if let Some(state) = get_state(hwnd) {
                 if !state.font.is_null() {
                     DeleteObject(state.font as *mut c_void);
                     state.font = null_mut();
+                }
+                if !state.dark_bg_brush.is_null() {
+                    DeleteObject(state.dark_bg_brush as *mut c_void);
+                    state.dark_bg_brush = null_mut();
+                }
+                if !state.dark_surface_brush.is_null() {
+                    DeleteObject(state.dark_surface_brush as *mut c_void);
+                    state.dark_surface_brush = null_mut();
                 }
             }
             PostQuitMessage(0);
@@ -451,6 +602,21 @@ unsafe fn create_control(
 unsafe fn on_create(hwnd: HWND, state: &mut WindowState) {
     let hinstance: HINSTANCE = GetModuleHandleW(null());
     state.dpi = get_window_dpi(hwnd);
+
+    if !state.icon_big.is_null() {
+        SendMessageW(hwnd, WM_SETICON, ICON_BIG as WPARAM, state.icon_big as LPARAM);
+    }
+    if !state.icon_small.is_null() {
+        SendMessageW(
+            hwnd,
+            WM_SETICON,
+            ICON_SMALL as WPARAM,
+            state.icon_small as LPARAM,
+        );
+    }
+
+    state.dark_bg_brush = CreateSolidBrush(DARK_BG);
+    state.dark_surface_brush = CreateSolidBrush(DARK_SURFACE);
 
     // Create DPI-scaled Segoe UI 9pt font.
     let font_height = -((9 * state.dpi as i32 + 36) / 72);
@@ -580,6 +746,31 @@ unsafe fn on_create(hwnd: HWND, state: &mut WindowState) {
         hinstance,
         state.font,
     );
+    state.controls.btn_wsl = create_control(
+        cls_button.as_ptr(),
+        "WSL Cleanup...",
+        base_btn,
+        0,
+        hwnd,
+        IDC_BTN_WSL,
+        hinstance,
+        state.font,
+    );
+    let theme_label = if state.dark_mode {
+        "Theme: Dark"
+    } else {
+        "Theme: Light"
+    };
+    state.controls.btn_theme = create_control(
+        cls_button.as_ptr(),
+        theme_label,
+        base_btn,
+        0,
+        hwnd,
+        IDC_BTN_THEME,
+        hinstance,
+        state.font,
+    );
     state.controls.lbl_radar = create_control(
         cls_static.as_ptr(),
         "Radar Root:",
@@ -666,10 +857,11 @@ unsafe fn on_create(hwnd: HWND, state: &mut WindowState) {
         state.font,
     );
 
-    // Initial layout
+    // Initial layout & theme
     let mut rc: RECT = std::mem::zeroed();
     GetClientRect(hwnd, &mut rc);
     layout_controls(state, rc.right - rc.left, rc.bottom - rc.top);
+    apply_theme(hwnd, state);
     update_status_bar(state);
 
     // Startup safety/welcome banner (never scans or deletes automatically)
@@ -681,9 +873,10 @@ unsafe fn on_create(hwnd: HWND, state: &mut WindowState) {
     append_log(
         state.controls.log,
         &format!(
-            "Welcome to windows-gunk-decimator (wgd) v{} [{priv_mode} | Profile: {}].",
+            "Welcome to windows-gunk-decimator (wgd) v{} [{priv_mode} | Profile: {} | Theme: {}].",
             env!("CARGO_PKG_VERSION"),
-            state.ctx.user_profile.display()
+            state.ctx.user_profile.display(),
+            if state.dark_mode { "Dark" } else { "Light" }
         ),
     );
     append_log(
@@ -785,20 +978,26 @@ unsafe fn layout_controls(state: &WindowState, width: i32, height: i32) {
     let admin_x = (width - m - w_admin).max(x + w_dry + g);
     MoveWindow(state.controls.btn_admin, admin_x, y1, w_admin, btn_h, 1);
 
-    // Row 2: [Select Tier 1] [Select None] [Ignore Selected]  Radar Root: [ComboBox...]
+    // Row 2: [Select Tier 1] [Select None] [Ignore Selected] [WSL Cleanup...] [Theme: Dark]  Radar Root: [ComboBox...]
     let y2 = y1 + btn_h + g;
     let mut x2 = m;
-    let w_t1 = scale(100, dpi);
-    let w_none = scale(94, dpi);
-    let w_ign = scale(116, dpi);
-    let w_lbl = scale(76, dpi);
+    let w_t1 = scale(86, dpi);
+    let w_none = scale(78, dpi);
+    let w_ign = scale(96, dpi);
+    let w_wsl = scale(104, dpi);
+    let w_theme = scale(92, dpi);
+    let w_lbl = scale(68, dpi);
 
     MoveWindow(state.controls.btn_sel_t1, x2, y2, w_t1, btn_h, 1);
     x2 += w_t1 + g;
     MoveWindow(state.controls.btn_sel_none, x2, y2, w_none, btn_h, 1);
     x2 += w_none + g;
     MoveWindow(state.controls.btn_ignore, x2, y2, w_ign, btn_h, 1);
-    x2 += w_ign + g + scale(10, dpi);
+    x2 += w_ign + g;
+    MoveWindow(state.controls.btn_wsl, x2, y2, w_wsl, btn_h, 1);
+    x2 += w_wsl + g;
+    MoveWindow(state.controls.btn_theme, x2, y2, w_theme, btn_h, 1);
+    x2 += w_theme + g + scale(4, dpi);
     MoveWindow(state.controls.lbl_radar, x2, y2, w_lbl, btn_h, 1);
     x2 += w_lbl + scale(2, dpi);
     let cmb_w = (width - m - x2).max(scale(120, dpi));
@@ -847,10 +1046,222 @@ unsafe fn set_controls_busy(state: &mut WindowState, busy: bool) {
     EnableWindow(state.controls.btn_sel_t1, en);
     EnableWindow(state.controls.btn_sel_none, en);
     EnableWindow(state.controls.btn_ignore, en);
+    EnableWindow(state.controls.btn_wsl, en);
     EnableWindow(state.controls.cmb_radar, en);
     if !state.ctx.is_elevated {
         EnableWindow(state.controls.btn_admin, en);
     }
+}
+
+unsafe fn detect_system_dark_mode() -> bool {
+    let subkey = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+    let value_name = to_wide("AppsUseLightTheme");
+    let mut data: u32 = 1;
+    let mut data_size: u32 = size_of::<u32>() as u32;
+    let status = RegGetValueW(
+        HKEY_CURRENT_USER,
+        subkey.as_ptr(),
+        value_name.as_ptr(),
+        RRF_RT_REG_DWORD,
+        null_mut(),
+        &mut data as *mut u32 as *mut c_void,
+        &mut data_size,
+    );
+    status == 0 && data == 0
+}
+
+unsafe fn apply_theme(hwnd: HWND, state: &WindowState) {
+    type DwmSetWindowAttributeFn =
+        unsafe extern "system" fn(HWND, u32, *const c_void, u32) -> i32;
+    type SetWindowThemeFn =
+        unsafe extern "system" fn(HWND, *const u16, *const u16) -> i32;
+
+    let dark = state.dark_mode;
+
+    // 1. Style native title bar via dwmapi.dll!DwmSetWindowAttribute (best effort).
+    let dwm_name = to_wide("dwmapi.dll");
+    let h_dwm = LoadLibraryW(dwm_name.as_ptr());
+    if !h_dwm.is_null() {
+        if let Some(proc_addr) = GetProcAddress(h_dwm, b"DwmSetWindowAttribute\0".as_ptr()) {
+            let func: DwmSetWindowAttributeFn = std::mem::transmute(proc_addr);
+            let value: i32 = if dark { 1 } else { 0 };
+            let _ = func(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                &value as *const i32 as *const c_void,
+                size_of::<i32>() as u32,
+            );
+        }
+        FreeLibrary(h_dwm);
+    }
+
+    // 2. Apply Explorer / DarkMode_Explorer visual theme via uxtheme.dll!SetWindowTheme.
+    let theme_name = to_wide(if dark {
+        "DarkMode_Explorer"
+    } else {
+        "Explorer"
+    });
+    let ux_name = to_wide("uxtheme.dll");
+    let h_ux = LoadLibraryW(ux_name.as_ptr());
+    if !h_ux.is_null() {
+        if let Some(proc_addr) = GetProcAddress(h_ux, b"SetWindowTheme\0".as_ptr()) {
+            let func: SetWindowThemeFn = std::mem::transmute(proc_addr);
+            let header = SendMessageW(state.controls.listview, LVM_GETHEADER, 0, 0) as HWND;
+            let targets = [
+                state.controls.listview,
+                header,
+                state.controls.cmb_radar,
+                state.controls.log,
+                state.controls.statusbar,
+                state.controls.btn_scan,
+                state.controls.btn_clean,
+                state.controls.btn_radar,
+                state.controls.chk_dry_run,
+                state.controls.btn_admin,
+                state.controls.btn_sel_t1,
+                state.controls.btn_sel_none,
+                state.controls.btn_ignore,
+                state.controls.btn_wsl,
+                state.controls.btn_theme,
+            ];
+            for ctrl in targets {
+                if !ctrl.is_null() {
+                    let _ = func(ctrl, theme_name.as_ptr(), null());
+                }
+            }
+        }
+        FreeLibrary(h_ux);
+    }
+
+    // 3. Apply ListView colors.
+    let (lv_bg, lv_text) = if dark {
+        (DARK_SURFACE, DARK_TEXT)
+    } else {
+        (LIGHT_SURFACE, LIGHT_TEXT)
+    };
+    SendMessageW(state.controls.listview, LVM_SETBKCOLOR, 0, lv_bg as LPARAM);
+    SendMessageW(
+        state.controls.listview,
+        LVM_SETTEXTBKCOLOR,
+        0,
+        lv_bg as LPARAM,
+    );
+    SendMessageW(
+        state.controls.listview,
+        LVM_SETTEXTCOLOR,
+        0,
+        lv_text as LPARAM,
+    );
+
+    // 4. Update toggle button caption.
+    let btn_label = to_wide(if dark { "Theme: Dark" } else { "Theme: Light" });
+    SetWindowTextW(state.controls.btn_theme, btn_label.as_ptr());
+
+    // 5. Force non-client frame + child repaint.
+    SetWindowPos(
+        hwnd,
+        null_mut(),
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
+    );
+    RedrawWindow(
+        hwnd,
+        null(),
+        null_mut(),
+        RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+    );
+}
+
+unsafe fn update_header_sort_arrow(lv: HWND, sort_col: Option<usize>, sort_asc: bool) {
+    let header = SendMessageW(lv, LVM_GETHEADER, 0, 0) as HWND;
+    if header.is_null() {
+        return;
+    }
+    let sort_mask = (HDF_SORTUP | HDF_SORTDOWN) as i32;
+    for col in 0..6usize {
+        let mut hdi: HDITEMW = std::mem::zeroed();
+        hdi.mask = HDI_FORMAT;
+        if SendMessageW(
+            header,
+            HDM_GETITEMW,
+            col as WPARAM,
+            &mut hdi as *mut _ as LPARAM,
+        ) == 0
+        {
+            continue;
+        }
+        hdi.fmt &= !sort_mask;
+        if sort_col == Some(col) {
+            hdi.fmt |= if sort_asc {
+                HDF_SORTUP as i32
+            } else {
+                HDF_SORTDOWN as i32
+            };
+        }
+        SendMessageW(header, HDM_SETITEMW, col as WPARAM, &hdi as *const _ as LPARAM);
+    }
+}
+
+unsafe fn sort_rows_by_column(state: &mut WindowState, col: usize) {
+    if state.sort_col == Some(col) {
+        state.sort_asc = !state.sort_asc;
+    } else {
+        state.sort_col = Some(col);
+        // Numeric columns (Size = 3, Files = 4) default to descending; text columns ascending.
+        state.sort_asc = !matches!(col, 3 | 4);
+    }
+
+    let sort_asc = state.sort_asc;
+    let lv = state.controls.listview;
+
+    // Snapshot every row's checked state BEFORE sorting.
+    let mut paired: Vec<(UiRow, bool)> = state
+        .rows
+        .drain(..)
+        .enumerate()
+        .map(|(i, row)| (row, is_row_checked(lv, i)))
+        .collect();
+
+    paired.sort_by(|(a, _), (b, _)| {
+        let ord = match col {
+            0 => a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()),
+            1 => a
+                .tier_label
+                .to_ascii_lowercase()
+                .cmp(&b.tier_label.to_ascii_lowercase())
+                .then_with(|| a.tier.cmp(&b.tier)),
+            2 => a
+                .category
+                .to_ascii_lowercase()
+                .cmp(&b.category.to_ascii_lowercase()),
+            3 => a.bytes.cmp(&b.bytes),
+            4 => a.files.cmp(&b.files),
+            5 => a
+                .status
+                .to_ascii_lowercase()
+                .cmp(&b.status.to_ascii_lowercase()),
+            _ => std::cmp::Ordering::Equal,
+        };
+        if sort_asc {
+            ord
+        } else {
+            ord.reverse()
+        }
+    });
+
+    state.updating_list = true;
+    SendMessageW(lv, LVM_DELETEALLITEMS, 0, 0);
+    for (idx, (row, checked)) in paired.into_iter().enumerate() {
+        insert_listview_row(lv, idx, &row);
+        state.rows.push(row);
+        set_row_checked(state, idx, checked);
+    }
+    state.updating_list = false;
+
+    update_header_sort_arrow(lv, state.sort_col, state.sort_asc);
 }
 
 unsafe fn append_log(hwnd_log: HWND, message: &str) {
@@ -981,6 +1392,9 @@ unsafe fn populate_scan_report(state: &mut WindowState, report: ScanReport) {
     state.updating_list = true;
     SendMessageW(state.controls.listview, LVM_DELETEALLITEMS, 0, 0);
     state.rows.clear();
+    state.sort_col = None;
+    state.sort_asc = true;
+    update_header_sort_arrow(state.controls.listview, None, true);
     state.covered_paths = report.covered_paths.clone();
 
     let mut tier1_bytes = 0u64;
@@ -1118,10 +1532,15 @@ unsafe fn populate_radar_report(state: &mut WindowState, root: PathBuf, report: 
     state.updating_list = false;
     update_status_bar(state);
 
+    let engine = if report.used_mft {
+        "[MFT Fast-Path]"
+    } else {
+        "[Win32 Parallel]"
+    };
     append_log(
         state.controls.log,
         &format!(
-            "Radar complete for {} in {:.2}s (timed_out={}): {count} unknown folder(s) >= {}.",
+            "Radar complete {engine} for {} in {:.2}s (timed_out={}): {count} unknown folder(s) >= {}.",
             root.display(),
             report.elapsed_ms as f64 / 1000.0,
             report.timed_out,
@@ -1240,6 +1659,21 @@ unsafe fn drain_worker_events(state: &mut WindowState) {
                 populate_radar_report(state, root, report);
                 set_controls_busy(state, false);
             }
+            UiEvent::LogLine(line) => {
+                append_log(state.controls.log, &line);
+            }
+            UiEvent::WslCleanComplete(summary) => {
+                SendMessageW(state.controls.progress, PBM_SETPOS, 100, 0);
+                append_log(
+                    state.controls.log,
+                    &format!(
+                        "WSL cleanup complete: {} step(s) succeeded, {} failed.",
+                        summary.succeeded, summary.failed
+                    ),
+                );
+                set_controls_busy(state, false);
+                update_status_bar(state);
+            }
             UiEvent::Error(err) => {
                 SendMessageW(state.controls.progress, PBM_SETPOS, 0, 0);
                 append_log(state.controls.log, &format!("Error: {err}"));
@@ -1285,8 +1719,121 @@ unsafe fn on_button_click(hwnd: HWND, state: &mut WindowState, id: usize) {
             update_status_bar(state);
         }
         IDC_BTN_IGNORE => ignore_selected_row(state),
+        IDC_BTN_WSL => start_wsl_cleanup(hwnd, state),
+        IDC_BTN_THEME => {
+            state.dark_mode = !state.dark_mode;
+            apply_theme(hwnd, state);
+            append_log(
+                state.controls.log,
+                &format!(
+                    "Switched theme to {}.",
+                    if state.dark_mode { "Dark" } else { "Light" }
+                ),
+            );
+        }
         _ => {}
     }
+}
+
+unsafe fn start_wsl_cleanup(hwnd: HWND, state: &mut WindowState) {
+    if state.busy {
+        return;
+    }
+
+    let dry_run = SendMessageW(state.controls.chk_dry_run, BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
+    let mode_note = if dry_run {
+        "\n\nMode: DRY RUN (Preview) is checked — commands will only be printed to the log and wsl.exe will NOT be executed."
+    } else {
+        "\n\nMode: Live execution via wsl.exe (streaming output into the log)."
+    };
+
+    let msg1 = format!(
+        "Run opt-in WSL user-cache cleanup?\n\n\
+         User-cache commands:\n\
+         - npm cache clean --force\n\
+         - rm -rf ~/.npm/_npx ~/.cache/uv ~/.cache/t3code ~/.t3/userdata/logs/*\n\n\
+         Safety guarantee:\n\
+         .vhdx virtual disks, ~/.claude/projects, ~/.codex/sessions, and tesis are NEVER touched.{mode_note}"
+    );
+    let wide_msg1 = to_wide(&msg1);
+    let wide_title1 = to_wide("Opt-In WSL Cache Cleanup");
+    let resp1 = MessageBoxW(
+        hwnd,
+        wide_msg1.as_ptr(),
+        wide_title1.as_ptr(),
+        MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+    );
+    if resp1 != IDYES {
+        append_log(state.controls.log, "WSL cleanup canceled by user.");
+        return;
+    }
+
+    let msg2 = "Also include optional WSL root maintenance?\n\n\
+                Command:\n\
+                wsl -u root -- journalctl --vacuum-size=50M && apt-get clean\n\n\
+                Click [No] to run user-cache cleanup only.";
+    let wide_msg2 = to_wide(msg2);
+    let wide_title2 = to_wide("Optional WSL Root Maintenance");
+    let resp2 = MessageBoxW(
+        hwnd,
+        wide_msg2.as_ptr(),
+        wide_title2.as_ptr(),
+        MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+    );
+    let clean_root_maintenance = resp2 == IDYES;
+
+    let opts = WslCleanupOptions {
+        distro: None,
+        clean_user_caches: true,
+        clean_root_maintenance,
+    };
+
+    if dry_run {
+        let steps = build_wsl_commands(&opts);
+        append_log(
+            state.controls.log,
+            &format!(
+                "[DRY RUN] Previewing {} allowlisted WSL command step(s) (wsl.exe was NOT executed):",
+                steps.len()
+            ),
+        );
+        for step in steps {
+            let prefix = if step.as_root {
+                "wsl.exe -u root -- sh -lc"
+            } else {
+                "wsl.exe -- sh -lc"
+            };
+            append_log(
+                state.controls.log,
+                &format!("  [DRY RUN] {} -> {prefix} \"{}\"", step.label, step.command),
+            );
+        }
+        return;
+    }
+
+    set_controls_busy(state, true);
+    SendMessageW(state.controls.progress, PBM_SETPOS, 20, 0);
+    set_status_part(
+        state.controls.statusbar,
+        1,
+        "Running opt-in WSL cache cleanup...",
+    );
+    append_log(
+        state.controls.log,
+        &format!(
+            "Starting opt-in WSL cleanup (user_caches=true, root_maintenance={clean_root_maintenance})..."
+        ),
+    );
+
+    let events = Arc::clone(&state.events);
+    let hwnd_raw = hwnd as isize;
+
+    thread::spawn(move || {
+        let summary = execute_wsl_cleanup(&RealWslExecutor, &opts, |line| {
+            push_event(&events, hwnd_raw, UiEvent::LogLine(format!("[WSL] {line}")));
+        });
+        push_event(&events, hwnd_raw, UiEvent::WslCleanComplete(summary));
+    });
 }
 
 unsafe fn start_scan(hwnd: HWND, state: &mut WindowState) {
@@ -1521,12 +2068,13 @@ unsafe fn start_radar(hwnd: HWND, state: &mut WindowState) {
 
     thread::spawn(move || {
         let blocklist = HardBlocklist::from_context(&ctx);
-        let report = scan_large_folder_radar(
+        let report = scan_large_folder_radar_ex(
             &[root.clone()],
             DEFAULT_RADAR_THRESHOLD_BYTES,
             Duration::from_secs(30),
             &covered,
             &blocklist,
+            ctx.is_elevated,
         );
         push_event(&events, hwnd_raw, UiEvent::RadarComplete { root, report });
     });
@@ -1546,7 +2094,13 @@ unsafe fn ignore_selected_row(state: &mut WindowState) {
         );
         return;
     }
-    let i = idx as usize;
+    ignore_row_at(state, idx as usize);
+}
+
+unsafe fn ignore_row_at(state: &mut WindowState, i: usize) {
+    if i >= state.rows.len() {
+        return;
+    }
     let paths = state.rows[i].paths.clone();
     if paths.is_empty() {
         append_log(state.controls.log, "Selected row has no target paths to ignore.");
@@ -1572,6 +2126,160 @@ unsafe fn ignore_selected_row(state: &mut WindowState) {
             paths.len()
         ),
     );
+}
+
+unsafe fn open_row_in_explorer(hwnd: HWND, state: &WindowState, idx: usize) {
+    if idx >= state.rows.len() {
+        return;
+    }
+    let target = state.rows[idx]
+        .paths
+        .iter()
+        .find(|p| p.exists())
+        .map(|p| {
+            if p.is_file() {
+                p.parent().map(PathBuf::from).unwrap_or_else(|| p.clone())
+            } else {
+                p.clone()
+            }
+        });
+    if let Some(dir) = target {
+        let verb = to_wide("open");
+        let wide_path = to_wide(&dir.to_string_lossy());
+        ShellExecuteW(
+            hwnd,
+            verb.as_ptr(),
+            wide_path.as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        );
+    } else {
+        append_log(state.controls.log, "No existing target folder found for this row.");
+    }
+}
+
+unsafe fn copy_text_to_clipboard(hwnd: HWND, text: &str) -> Result<(), String> {
+    let wide = to_wide(text);
+    let byte_len = wide.len() * size_of::<u16>();
+
+    if OpenClipboard(hwnd) == 0 {
+        return Err(format!("OpenClipboard failed (error {})", GetLastError()));
+    }
+    if EmptyClipboard() == 0 {
+        let err = GetLastError();
+        CloseClipboard();
+        return Err(format!("EmptyClipboard failed (error {err})"));
+    }
+
+    let hmem = GlobalAlloc(GMEM_MOVEABLE, byte_len);
+    if hmem.is_null() {
+        let err = GetLastError();
+        CloseClipboard();
+        return Err(format!("GlobalAlloc failed (error {err})"));
+    }
+
+    let ptr = GlobalLock(hmem);
+    if ptr.is_null() {
+        let err = GetLastError();
+        let _ = GlobalFree(hmem);
+        CloseClipboard();
+        return Err(format!("GlobalLock failed (error {err})"));
+    }
+
+    std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr as *mut u16, wide.len());
+    GlobalUnlock(hmem);
+
+    if SetClipboardData(CF_UNICODETEXT, hmem).is_null() {
+        let err = GetLastError();
+        let _ = GlobalFree(hmem);
+        CloseClipboard();
+        return Err(format!("SetClipboardData failed (error {err})"));
+    }
+
+    CloseClipboard();
+    Ok(())
+}
+
+unsafe fn show_row_context_menu(hwnd: HWND, state: &mut WindowState, idx: usize) {
+    if idx >= state.rows.len() {
+        return;
+    }
+    let hmenu = CreatePopupMenu();
+    if hmenu.is_null() {
+        return;
+    }
+
+    let lbl_open = to_wide("Open in Explorer");
+    let lbl_copy = to_wide("Copy Path(s) to Clipboard");
+    let lbl_inspect = to_wide("Inspect Target Paths in Log");
+    let lbl_ignore = to_wide("Add to Ignore List");
+
+    AppendMenuW(hmenu, MF_STRING, IDM_CTX_OPEN_EXPLORER, lbl_open.as_ptr());
+    AppendMenuW(hmenu, MF_STRING, IDM_CTX_COPY_PATHS, lbl_copy.as_ptr());
+    AppendMenuW(hmenu, MF_STRING, IDM_CTX_INSPECT_LOG, lbl_inspect.as_ptr());
+    AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
+    AppendMenuW(hmenu, MF_STRING, IDM_CTX_IGNORE, lbl_ignore.as_ptr());
+
+    let mut pt = POINT { x: 0, y: 0 };
+    GetCursorPos(&mut pt);
+
+    let cmd = TrackPopupMenu(
+        hmenu,
+        TPM_RIGHTBUTTON | TPM_RETURNCMD,
+        pt.x,
+        pt.y,
+        0,
+        hwnd,
+        null(),
+    ) as usize;
+    DestroyMenu(hmenu);
+
+    match cmd {
+        IDM_CTX_OPEN_EXPLORER => open_row_in_explorer(hwnd, state, idx),
+        IDM_CTX_COPY_PATHS => {
+            let paths = &state.rows[idx].paths;
+            if paths.is_empty() {
+                append_log(state.controls.log, "No target paths to copy for this row.");
+                return;
+            }
+            let joined = paths
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("\r\n");
+            match copy_text_to_clipboard(hwnd, &joined) {
+                Ok(()) => append_log(
+                    state.controls.log,
+                    &format!("Copied {} path(s) to clipboard.", paths.len()),
+                ),
+                Err(e) => append_log(state.controls.log, &format!("Clipboard error: {e}")),
+            }
+        }
+        IDM_CTX_INSPECT_LOG => {
+            let row = &state.rows[idx];
+            const MAX_LOGGED: usize = 20;
+            append_log(
+                state.controls.log,
+                &format!(
+                    "Target paths for \"{}\" ({} total):",
+                    row.name,
+                    row.paths.len()
+                ),
+            );
+            for p in row.paths.iter().take(MAX_LOGGED) {
+                append_log(state.controls.log, &format!("  - {}", p.display()));
+            }
+            if row.paths.len() > MAX_LOGGED {
+                append_log(
+                    state.controls.log,
+                    &format!("  ... and {} more path(s).", row.paths.len() - MAX_LOGGED),
+                );
+            }
+        }
+        IDM_CTX_IGNORE => ignore_row_at(state, idx),
+        _ => {}
+    }
 }
 
 unsafe fn restart_as_admin(hwnd: HWND, state: &mut WindowState) {
@@ -1645,39 +2353,20 @@ unsafe fn on_listview_notify(hwnd: HWND, state: &mut WindowState, code: u32, lpa
             }
         }
         update_status_bar(state);
+    } else if code == LVN_COLUMNCLICK {
+        let nmlv = &*(lparam as *const NMLISTVIEW);
+        if nmlv.iSubItem >= 0 {
+            sort_rows_by_column(state, nmlv.iSubItem as usize);
+        }
+    } else if code == NM_RCLICK {
+        let nmia = &*(lparam as *const NMITEMACTIVATE);
+        if nmia.iItem >= 0 {
+            show_row_context_menu(hwnd, state, nmia.iItem as usize);
+        }
     } else if code == NM_DBLCLK {
         let nmia = &*(lparam as *const NMITEMACTIVATE);
-        if nmia.iItem < 0 {
-            return;
-        }
-        let idx = nmia.iItem as usize;
-        if idx >= state.rows.len() {
-            return;
-        }
-        let target = state.rows[idx]
-            .paths
-            .iter()
-            .find(|p| p.exists())
-            .map(|p| {
-                if p.is_file() {
-                    p.parent().map(PathBuf::from).unwrap_or_else(|| p.clone())
-                } else {
-                    p.clone()
-                }
-            });
-        if let Some(dir) = target {
-            let verb = to_wide("open");
-            let wide_path = to_wide(&dir.to_string_lossy());
-            ShellExecuteW(
-                hwnd,
-                verb.as_ptr(),
-                wide_path.as_ptr(),
-                null(),
-                null(),
-                SW_SHOWNORMAL,
-            );
-        } else {
-            append_log(state.controls.log, "No existing target folder found for this row.");
+        if nmia.iItem >= 0 {
+            open_row_in_explorer(hwnd, state, nmia.iItem as usize);
         }
     }
 }

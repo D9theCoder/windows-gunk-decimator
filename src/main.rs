@@ -7,7 +7,7 @@ use windows_gunk_decimator::core::blocklist::HardBlocklist;
 use windows_gunk_decimator::core::context::UserContext;
 use windows_gunk_decimator::core::engine::{format_bytes, scan_all};
 use windows_gunk_decimator::core::resolvers::{
-    scan_large_folder_radar, DEFAULT_RADAR_THRESHOLD_BYTES,
+    scan_large_folder_radar_ex, DEFAULT_RADAR_THRESHOLD_BYTES,
 };
 use windows_gunk_decimator::core::rules::load_rules;
 use windows_gunk_decimator::core::system::UserState;
@@ -142,18 +142,24 @@ fn main() {
 
     if let Some(root) = radar_root {
         let blocklist = HardBlocklist::from_context(&ctx);
-        let radar = scan_large_folder_radar(
+        let radar = scan_large_folder_radar_ex(
             &[root.clone()],
             DEFAULT_RADAR_THRESHOLD_BYTES,
             Duration::from_secs(30),
             &report.covered_paths,
             &blocklist,
+            ctx.is_elevated,
         );
         if json_mode {
             println!("{}", serde_json::to_string_pretty(&radar).unwrap());
         } else {
+            let engine = if radar.used_mft {
+                "[MFT Fast-Path]"
+            } else {
+                "[Win32 Parallel]"
+            };
             println!(
-                "Large Folder Radar (read-only) for {} — {} ms (timed_out={})",
+                "Large Folder Radar (read-only) {engine} for {} — {} ms (timed_out={})",
                 root.display(),
                 radar.elapsed_ms,
                 radar.timed_out

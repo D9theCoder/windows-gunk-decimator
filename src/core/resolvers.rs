@@ -1,14 +1,15 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
 use crate::core::blocklist::{normalize_for_match, HardBlocklist};
 use crate::core::fs_win32::{
     file_size_exact, get_attributes, is_reparse_point, measure_path, read_dir_win32,
-    resolve_reparse_target, DirEntryInfo,
+    resolve_reparse_target, strip_extended_prefix, DirEntryInfo,
 };
 
 pub const DEFAULT_RADAR_THRESHOLD_BYTES: u64 = 500 * 1024 * 1024; // 500 MB
@@ -406,6 +407,213 @@ pub struct RadarReport {
     pub timed_out: bool,
     pub elapsed_ms: u64,
     pub threshold_bytes: u64,
+    #[serde(default)]
+    pub used_mft: bool,
+}
+
+fn strip_device_or_extended_prefix(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\.\") {
+        PathBuf::from(rest)
+    } else {
+        strip_extended_prefix(path)
+    }
+}
+
+fn extract_local_volume_path(root: &Path) -> Option<String> {
+    let stripped = strip_device_or_extended_prefix(root);
+    let s = stripped.to_string_lossy();
+    let bytes = s.as_bytes();
+    if bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes.len() == 2 || bytes[2] == b'\\' || bytes[2] == b'/')
+    {
+        Some(format!(r"\\.\{}:", (bytes[0] as char).to_ascii_uppercase()))
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn accumulate_mft_entry(
+    root: &Path,
+    clean_root: &Path,
+    root_norm: &str,
+    entry_path: &Path,
+    size_bytes: u64,
+    covered_paths: &HashSet<String>,
+    blocklist: &HardBlocklist,
+    buckets: &mut HashMap<String, Option<(PathBuf, u64, u64)>>,
+) {
+    let clean_entry = strip_device_or_extended_prefix(entry_path);
+    let entry_norm = normalize_for_match(&clean_entry);
+    let rel_norm = if root_norm.ends_with('\\') {
+        entry_norm.strip_prefix(root_norm)
+    } else {
+        entry_norm
+            .strip_prefix(root_norm)
+            .and_then(|rest| rest.strip_prefix('\\'))
+    };
+    let Some(rel_norm) = rel_norm else {
+        return;
+    };
+    let Some((bucket_key, _rest)) = rel_norm.split_once('\\') else {
+        return;
+    };
+    if bucket_key.is_empty() {
+        return;
+    }
+
+    if let Some(existing) = buckets.get_mut(bucket_key) {
+        if let Some((_path, bytes, files)) = existing {
+            *bytes = bytes.saturating_add(size_bytes);
+            *files = files.saturating_add(1);
+        }
+        return;
+    }
+
+    let display_bucket = clean_entry
+        .strip_prefix(clean_root)
+        .ok()
+        .and_then(|rel| rel.components().next())
+        .map(|c| c.as_os_str().to_os_string())
+        .unwrap_or_else(|| std::ffi::OsString::from(bucket_key));
+    let bucket_path = root.join(display_bucket);
+    let bucket_norm = normalize_for_match(&bucket_path);
+
+    if is_covered(&bucket_norm, covered_paths)
+        || blocklist.is_blocked_for_recursive_delete(&bucket_path).is_some()
+    {
+        buckets.insert(bucket_key.to_string(), None);
+        return;
+    }
+
+    buckets.insert(bucket_key.to_string(), Some((bucket_path, size_bytes, 1)));
+}
+
+fn finalize_mft_buckets(
+    buckets: HashMap<String, Option<(PathBuf, u64, u64)>>,
+    threshold_bytes: u64,
+) -> Vec<RadarEntry> {
+    let mut entries: Vec<RadarEntry> = buckets
+        .into_values()
+        .flatten()
+        .filter_map(|(path, bytes, files)| {
+            if bytes >= threshold_bytes {
+                Some(RadarEntry {
+                    path,
+                    bytes,
+                    files,
+                    read_only: true,
+                })
+            } else {
+                None
+            }
+        })
+        .collect();
+    entries.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+    entries
+}
+
+/// Pure, testable `$MFT` aggregation function for Large Folder Radar.
+/// Buckets every non-dir, non-reparse file strictly under `root` into its immediate top-level
+/// child directory directly beneath `root`, excluding `covered_paths` and `HardBlocklist` matches.
+pub fn aggregate_mft_entries<'a>(
+    root: &Path,
+    entries: impl Iterator<Item = (&'a Path, u64, bool, bool)>,
+    threshold_bytes: u64,
+    covered_paths: &HashSet<String>,
+    blocklist: &HardBlocklist,
+) -> Vec<RadarEntry> {
+    let clean_root = strip_device_or_extended_prefix(root);
+    let root_norm = normalize_for_match(&clean_root);
+    let mut buckets: HashMap<String, Option<(PathBuf, u64, u64)>> = HashMap::new();
+
+    for (path, size_bytes, is_dir, is_reparse) in entries {
+        if is_dir || is_reparse {
+            continue;
+        }
+        accumulate_mft_entry(
+            root,
+            &clean_root,
+            &root_norm,
+            path,
+            size_bytes,
+            covered_paths,
+            blocklist,
+            &mut buckets,
+        );
+    }
+
+    finalize_mft_buckets(buckets, threshold_bytes)
+}
+
+/// Attempts an elevated streaming `$MFT` scan for a single local NTFS drive root.
+/// Returns `None` if unprivileged, non-NTFS, or non-local so callers fall back to Win32 traversal.
+pub fn try_scan_radar_mft(
+    root: &Path,
+    threshold_bytes: u64,
+    time_budget: Duration,
+    covered_paths: &HashSet<String>,
+    blocklist: &HardBlocklist,
+) -> Option<RadarReport> {
+    let start = Instant::now();
+    let deadline = start + time_budget;
+    let vol_path = extract_local_volume_path(root)?;
+
+    let volume = ntfs_reader::Volume::new(&vol_path).ok()?;
+    let mut scan = ntfs_reader::MftScan::new(volume).ok()?;
+    let mut cache = ntfs_reader::DefaultPathCache::new();
+
+    let clean_root = strip_device_or_extended_prefix(root);
+    let root_norm = normalize_for_match(&clean_root);
+    let mut buckets: HashMap<String, Option<(PathBuf, u64, u64)>> = HashMap::new();
+    let mut timed_out = false;
+
+    while let Some(chunk) = scan.next_chunk().ok()? {
+        if Instant::now() >= deadline {
+            timed_out = true;
+            break;
+        }
+        for (idx, file) in chunk.files().enumerate() {
+            if (idx & 4095) == 0 && Instant::now() >= deadline {
+                timed_out = true;
+                break;
+            }
+            let info = ntfs_reader::FileInfo::with_cache(&file, &mut cache);
+            if info.is_directory {
+                continue;
+            }
+            if (info.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                continue;
+            }
+            if let Some(ref p) = info.path {
+                accumulate_mft_entry(
+                    root,
+                    &clean_root,
+                    &root_norm,
+                    p,
+                    info.size,
+                    covered_paths,
+                    blocklist,
+                    &mut buckets,
+                );
+            }
+        }
+        if timed_out {
+            break;
+        }
+    }
+
+    let entries = finalize_mft_buckets(buckets, threshold_bytes);
+    Some(RadarReport {
+        entries,
+        timed_out,
+        elapsed_ms: start.elapsed().as_millis() as u64,
+        threshold_bytes,
+        used_mft: true,
+    })
 }
 
 /// On-demand, time-capped, parallel read-only Large Folder Radar.
@@ -418,6 +626,34 @@ pub fn scan_large_folder_radar(
     covered_paths: &HashSet<String>,
     blocklist: &HardBlocklist,
 ) -> RadarReport {
+    scan_large_folder_radar_ex(
+        roots,
+        threshold_bytes,
+        time_budget,
+        covered_paths,
+        blocklist,
+        false,
+    )
+}
+
+/// Extended Large Folder Radar that optionally attempts the elevated `$MFT` fast-path
+/// for a single local drive root before falling back to parallel Win32 traversal.
+pub fn scan_large_folder_radar_ex(
+    roots: &[PathBuf],
+    threshold_bytes: u64,
+    time_budget: Duration,
+    covered_paths: &HashSet<String>,
+    blocklist: &HardBlocklist,
+    allow_mft: bool,
+) -> RadarReport {
+    if allow_mft && roots.len() == 1 {
+        if let Some(report) =
+            try_scan_radar_mft(&roots[0], threshold_bytes, time_budget, covered_paths, blocklist)
+        {
+            return report;
+        }
+    }
+
     let start = Instant::now();
     let deadline = start + time_budget;
 
@@ -479,5 +715,6 @@ pub fn scan_large_folder_radar(
         timed_out,
         elapsed_ms: start.elapsed().as_millis() as u64,
         threshold_bytes,
+        used_mft: false,
     }
 }

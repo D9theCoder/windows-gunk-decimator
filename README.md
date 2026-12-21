@@ -6,12 +6,14 @@ See [BLUEPRINT.md](BLUEPRINT.md) for the full research findings, architecture, H
 
 ## Key Features
 
-- **Tiny Native Binary:** Single `.exe` (~0.53 MB release build) using raw Win32 + Common Controls v6 (`SysListView32`, `msctls_progress32`, `msctls_statusbar32`) with zero Electron/Tauri/WebView overhead.
+- **Tiny Native Binary:** Single `.exe` (~0.69 MB release build) using raw Win32 + Common Controls v6 (`SysListView32`, `msctls_progress32`, `msctls_statusbar32`), embedded custom `.ico` icon, dark-mode theme support (auto-detected + manual toggle), column sorting, and right-click context menu — zero Electron/Tauri/WebView overhead.
 - **Fast Windows-Native Engine:**
-  - Parallel directory sizing via `FindFirstFileExW` (`FindExInfoBasic` + `FIND_FIRST_EX_LARGE_FETCH`) and `rayon`.
+  - Parallel directory enumeration via `ntdll!NtQueryDirectoryFileEx` (256 KB aligned buffer) with automatic fallback to `FindFirstFileExW` (`FindExInfoBasic` + `FIND_FIRST_EX_LARGE_FETCH`) and `rayon`.
+  - Optional elevated `$MFT` streaming fast-path (`ntfs-reader`) for whole-drive Large Folder Radar with automatic Win32 parallel fallback.
   - Parallel bottom-up deletion using extended-length `\\?\` paths (handles reserved DOS names like `NUL` and >260-char paths) and `SetFileInformationByHandle(FileDispositionInfoEx)` with `FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE` plus graceful fallback.
   - Never recurses into symlinks or directory junctions (`FILE_ATTRIBUTE_REPARSE_POINT`).
   - Gracefully skips locked/in-use files and logs counts + error samples without aborting the batch.
+  - Opt-in WSL cache cleanup runner (`[WSL Cleanup...]`) with dual confirmations, Dry Run preview, and live output streaming (never deletes `.vhdx`).
 - **Hybrid Rule Bank + 3 Smart Resolvers:**
   - Embedded default rules (`rules/default_rules.toml`) + optional external override file (`wgd-rules.toml` next to `wgd.exe`).
   - **Shallow Signature Discovery** (depths 1–4 in `%LOCALAPPDATA%`, `%APPDATA%`, and `%LOCALAPPDATA%\Packages\*\LocalState`) for `*-updater`, `EBWebView`, `webview2`, `CefCache`, `CachedExtensionVSIXs`, `CachedData`, `Crashpad`, and safe Chromium/Electron cache subdirs.

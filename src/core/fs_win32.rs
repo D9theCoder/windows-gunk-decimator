@@ -1,5 +1,6 @@
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Instant;
 
 use rayon::prelude::*;
@@ -20,6 +21,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_SHARE_READ, FILE_SHARE_WRITE, FIND_FIRST_EX_LARGE_FETCH, INVALID_FILE_ATTRIBUTES,
     OPEN_EXISTING, VOLUME_NAME_DOS, WIN32_FIND_DATAW,
 };
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 
 use crate::core::blocklist::{normalize_for_match, HardBlocklist};
 
@@ -210,7 +212,210 @@ pub fn is_reparse_point(attrs: u32) -> bool {
     (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
 }
 
-pub fn read_dir_win32(dir: &Path) -> Result<Vec<DirEntryInfo>, u32> {
+const FILE_LIST_DIRECTORY: u32 = 0x0001;
+const SYNCHRONIZE: u32 = 0x0010_0000;
+const FILE_DIRECTORY_INFORMATION_CLASS: u32 = 1;
+const FILE_DIRECTORY_INFORMATION_HEADER_LEN: usize = 64;
+const STATUS_SUCCESS: i32 = 0;
+const STATUS_NO_MORE_FILES: i32 = 0x8000_0006u32 as i32;
+const STATUS_NO_SUCH_FILE: i32 = 0xC000_000Fu32 as i32;
+const NT_QUERY_BUF_U64S: usize = 32 * 1024; // 256 KB, 8-byte aligned
+
+#[repr(C)]
+struct IoStatusBlock {
+    status_or_pointer: isize,
+    information: usize,
+}
+
+type NtQueryDirectoryFileExFn = unsafe extern "system" fn(
+    file_handle: HANDLE,
+    event: HANDLE,
+    apc_routine: *const c_void,
+    apc_context: *const c_void,
+    io_status_block: *mut IoStatusBlock,
+    file_information: *mut c_void,
+    length: u32,
+    file_information_class: u32,
+    query_flags: u32,
+    file_name: *const c_void,
+) -> i32;
+
+fn resolve_nt_query_directory_file_ex() -> Option<NtQueryDirectoryFileExFn> {
+    static FN_CACHE: OnceLock<Option<NtQueryDirectoryFileExFn>> = OnceLock::new();
+    *FN_CACHE.get_or_init(|| unsafe {
+        let ntdll: [u16; 10] = [
+            b'n' as u16,
+            b't' as u16,
+            b'd' as u16,
+            b'l' as u16,
+            b'l' as u16,
+            b'.' as u16,
+            b'd' as u16,
+            b'l' as u16,
+            b'l' as u16,
+            0,
+        ];
+        let hmod = GetModuleHandleW(ntdll.as_ptr());
+        if hmod.is_null() {
+            return None;
+        }
+        let proc = GetProcAddress(hmod, b"NtQueryDirectoryFileEx\0".as_ptr())?;
+        Some(std::mem::transmute::<
+            unsafe extern "system" fn() -> isize,
+            NtQueryDirectoryFileExFn,
+        >(proc))
+    })
+}
+
+fn is_dot_or_dotdot_utf16le(bytes: &[u8]) -> bool {
+    matches!(bytes, [b'.', 0] | [b'.', 0, b'.', 0])
+}
+
+/// Fast directory enumeration via `ntdll!NtQueryDirectoryFileEx` with a 256 KB 8-byte-aligned
+/// buffer (`FILE_DIRECTORY_INFORMATION` class 1).
+pub fn read_dir_nt(dir: &Path) -> Result<Vec<DirEntryInfo>, u32> {
+    let nt_query = resolve_nt_query_directory_file_ex().ok_or(ERROR_NOT_SUPPORTED)?;
+    let wide_dir = to_extended_wide(dir);
+
+    let handle = unsafe {
+        CreateFileW(
+            wide_dir.as_ptr(),
+            FILE_LIST_DIRECTORY | SYNCHRONIZE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+
+    if handle == INVALID_HANDLE_VALUE {
+        let err = unsafe { GetLastError() };
+        if err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND {
+            return Ok(Vec::new());
+        }
+        return Err(err);
+    }
+
+    let _guard = FileHandle(handle);
+    thread_local! {
+        static NT_QUERY_BUF: std::cell::RefCell<Vec<u64>> =
+            std::cell::RefCell::new(vec![0u64; NT_QUERY_BUF_U64S]);
+    }
+    NT_QUERY_BUF.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        let buf_len_bytes = buf.len() * std::mem::size_of::<u64>();
+        let mut entries = Vec::new();
+
+        loop {
+            let mut iosb = IoStatusBlock {
+                status_or_pointer: 0,
+                information: 0,
+            };
+            let status = unsafe {
+                nt_query(
+                    handle,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    &mut iosb,
+                    buf.as_mut_ptr() as *mut c_void,
+                    buf_len_bytes as u32,
+                    FILE_DIRECTORY_INFORMATION_CLASS,
+                    0,
+                    std::ptr::null(),
+                )
+            };
+
+            if status == STATUS_NO_MORE_FILES || status == STATUS_NO_SUCH_FILE {
+                break;
+            }
+            if status != STATUS_SUCCESS {
+                return Err(status as u32);
+            }
+
+            let valid_len = iosb.information.min(buf_len_bytes);
+            if valid_len < FILE_DIRECTORY_INFORMATION_HEADER_LEN {
+                break;
+            }
+
+            let raw = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, valid_len) };
+            let mut offset = 0usize;
+
+            loop {
+                let Some(hdr_end) = offset.checked_add(FILE_DIRECTORY_INFORMATION_HEADER_LEN) else {
+                    return Err(ERROR_INVALID_PARAMETER);
+                };
+                if hdr_end > valid_len {
+                    return Err(ERROR_INVALID_PARAMETER);
+                }
+
+                let next_entry_offset =
+                    u32::from_le_bytes(raw[offset..offset + 4].try_into().unwrap());
+                let last_write_time =
+                    i64::from_le_bytes(raw[offset + 24..offset + 32].try_into().unwrap());
+                let end_of_file =
+                    i64::from_le_bytes(raw[offset + 40..offset + 48].try_into().unwrap());
+                let attrs = u32::from_le_bytes(raw[offset + 56..offset + 60].try_into().unwrap());
+                let name_len_bytes =
+                    u32::from_le_bytes(raw[offset + 60..offset + 64].try_into().unwrap()) as usize;
+
+                if name_len_bytes % 2 != 0 {
+                    return Err(ERROR_INVALID_PARAMETER);
+                }
+                let Some(name_end) = hdr_end.checked_add(name_len_bytes) else {
+                    return Err(ERROR_INVALID_PARAMETER);
+                };
+                if name_end > valid_len {
+                    return Err(ERROR_INVALID_PARAMETER);
+                }
+
+                let name_bytes = &raw[hdr_end..name_end];
+                if !is_dot_or_dotdot_utf16le(name_bytes) {
+                    let u16_iter = name_bytes
+                        .chunks_exact(2)
+                        .map(|c| u16::from_le_bytes([c[0], c[1]]));
+                    let name: String = std::char::decode_utf16(u16_iter)
+                        .map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER))
+                        .collect();
+                    let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                    let is_reparse = is_reparse_point(attrs);
+                    let size = if is_dir {
+                        0
+                    } else {
+                        end_of_file.max(0) as u64
+                    };
+                    let mtime = last_write_time as u64;
+                    entries.push(DirEntryInfo {
+                        path: dir.join(&name),
+                        name,
+                        is_dir,
+                        is_reparse,
+                        size,
+                        mtime,
+                        attrs,
+                    });
+                }
+
+                if next_entry_offset == 0 {
+                    break;
+                }
+                let Some(next_offset) = offset.checked_add(next_entry_offset as usize) else {
+                    return Err(ERROR_INVALID_PARAMETER);
+                };
+                if next_offset <= offset || next_offset >= valid_len {
+                    return Err(ERROR_INVALID_PARAMETER);
+                }
+                offset = next_offset;
+            }
+        }
+
+        Ok(entries)
+    })
+}
+
+/// Directory enumeration using `FindFirstFileExW` (`FIND_FIRST_EX_LARGE_FETCH`).
+pub fn read_dir_find_first(dir: &Path) -> Result<Vec<DirEntryInfo>, u32> {
     let mut pattern_path = dir.to_path_buf();
     pattern_path.push("*");
     let wide_pattern = to_extended_wide(&pattern_path);
@@ -269,6 +474,15 @@ pub fn read_dir_win32(dir: &Path) -> Result<Vec<DirEntryInfo>, u32> {
     }
 
     Ok(entries)
+}
+
+/// Primary directory enumerator: tries `read_dir_nt` (`NtQueryDirectoryFileEx`) first and
+/// seamlessly falls back to `read_dir_find_first` (`FindFirstFileExW`) if unavailable or unsupported.
+pub fn read_dir_win32(dir: &Path) -> Result<Vec<DirEntryInfo>, u32> {
+    match read_dir_nt(dir) {
+        Ok(entries) => Ok(entries),
+        Err(_) => read_dir_find_first(dir),
+    }
 }
 
 /// Resolves the final target path of a symlink or junction without recursing into its contents.
