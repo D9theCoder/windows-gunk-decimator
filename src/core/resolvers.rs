@@ -79,6 +79,31 @@ fn is_pinned_runtime_name(name: &str) -> bool {
         || lower.starts_with("beta-")
 }
 
+fn protect_reparse_target(
+    parent_dir: &Path,
+    canonical_parent_norm: Option<&str>,
+    reparse_path: &Path,
+    protected_norms: &mut HashSet<String>,
+) {
+    protected_norms.insert(normalize_for_match(reparse_path));
+    let Some(target) = resolve_reparse_target(reparse_path) else {
+        return;
+    };
+    protected_norms.insert(normalize_for_match(&target));
+
+    // When `parent_dir` contains a Windows 8.3 short component (e.g. `C:\Users\RUNNER~1\...`),
+    // `GetFinalPathNameByHandleW` returns the long path (`C:\Users\runneradmin\...`), so direct
+    // full-path comparison against `parent_dir.join(child)` fails. Match via the canonical parent
+    // and protect `parent_dir.join(target_name)` as well.
+    if let (Some(canon_parent), Some(target_parent), Some(target_name)) =
+        (canonical_parent_norm, target.parent(), target.file_name())
+    {
+        if normalize_for_match(target_parent) == canon_parent {
+            protected_norms.insert(normalize_for_match(&parent_dir.join(target_name)));
+        }
+    }
+}
+
 /// Resolves older sibling versions inside `parent_dir`, protecting:
 /// 1. Any sibling targeted by a symlink or junction inside `parent_dir` (e.g. `current` -> `1.2.0`),
 /// 2. The symlink/junction entry itself,
@@ -92,16 +117,19 @@ pub fn resolve_keep_newest(parent_dir: &Path, blocklist: &HardBlocklist) -> Vec<
         return Vec::new();
     }
 
+    let canonical_parent_norm = resolve_reparse_target(parent_dir).map(|p| normalize_for_match(&p));
     let mut protected_norms: HashSet<String> = HashSet::new();
     let mut candidates: Vec<DirEntryInfo> = Vec::new();
 
     for entry in entries {
         if entry.is_reparse {
             // Protect the symlink/junction itself and its resolved target sibling.
-            protected_norms.insert(normalize_for_match(&entry.path));
-            if let Some(target) = resolve_reparse_target(&entry.path) {
-                protected_norms.insert(normalize_for_match(&target));
-            }
+            protect_reparse_target(
+                parent_dir,
+                canonical_parent_norm.as_deref(),
+                &entry.path,
+                &mut protected_norms,
+            );
         } else if is_pinned_runtime_name(&entry.name) {
             // Pinned channels are always protected and excluded from `candidates` so they never
             // break SemVer parsing or hijack `newest_idx`.
@@ -207,14 +235,18 @@ pub fn resolve_keep_newest_entries(paths: &[PathBuf], blocklist: &HardBlocklist)
         }
 
         // Collect targets of any symlinks/junctions inside `parent_dir` so active versions stay safe.
+        let canonical_parent_norm =
+            resolve_reparse_target(&parent_dir).map(|p| normalize_for_match(&p));
         let mut protected_norms: HashSet<String> = HashSet::new();
         if let Ok(siblings) = read_dir_win32(&parent_dir) {
             for sib in siblings {
                 if sib.is_reparse {
-                    protected_norms.insert(normalize_for_match(&sib.path));
-                    if let Some(target) = resolve_reparse_target(&sib.path) {
-                        protected_norms.insert(normalize_for_match(&target));
-                    }
+                    protect_reparse_target(
+                        &parent_dir,
+                        canonical_parent_norm.as_deref(),
+                        &sib.path,
+                        &mut protected_norms,
+                    );
                 }
             }
         }

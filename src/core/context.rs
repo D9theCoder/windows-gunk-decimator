@@ -2,7 +2,26 @@ use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
+use windows_sys::Win32::Storage::FileSystem::GetLongPathNameW;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+fn expand_short_path(path: PathBuf) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if !raw.contains('~') {
+        return path;
+    }
+    let wide: Vec<u16> = raw.encode_utf16().chain(std::iter::once(0)).collect();
+    let needed = unsafe { GetLongPathNameW(wide.as_ptr(), std::ptr::null_mut(), 0) };
+    if needed == 0 {
+        return path;
+    }
+    let mut buf = vec![0u16; needed as usize];
+    let written = unsafe { GetLongPathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+    if written == 0 || written as usize >= buf.len() {
+        return path;
+    }
+    PathBuf::from(String::from_utf16_lossy(&buf[..written as usize]))
+}
 
 #[derive(Debug, Clone)]
 pub struct UserContext {
@@ -50,19 +69,27 @@ impl UserContext {
                 let tmp = local.join("Temp");
                 (profile, local, roaming, tmp, true)
             } else {
-                let profile = std::env::var_os("USERPROFILE")
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| PathBuf::from(r"C:\Users\Default"));
-                let local = std::env::var_os("LOCALAPPDATA")
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| profile.join("AppData").join("Local"));
-                let roaming = std::env::var_os("APPDATA")
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| profile.join("AppData").join("Roaming"));
-                let tmp = std::env::var_os("TEMP")
-                    .or_else(|| std::env::var_os("TMP"))
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| local.join("Temp"));
+                let profile = expand_short_path(
+                    std::env::var_os("USERPROFILE")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| PathBuf::from(r"C:\Users\Default")),
+                );
+                let local = expand_short_path(
+                    std::env::var_os("LOCALAPPDATA")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| profile.join("AppData").join("Local")),
+                );
+                let roaming = expand_short_path(
+                    std::env::var_os("APPDATA")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| profile.join("AppData").join("Roaming")),
+                );
+                let tmp = expand_short_path(
+                    std::env::var_os("TEMP")
+                        .or_else(|| std::env::var_os("TMP"))
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| local.join("Temp")),
+                );
                 (profile, local, roaming, tmp, false)
             };
 
