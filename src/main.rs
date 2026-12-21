@@ -10,7 +10,7 @@ use windows_gunk_decimator::core::engine::{format_bytes, scan_all};
 use windows_gunk_decimator::core::resolvers::{
     scan_large_folder_radar_ex, DEFAULT_RADAR_THRESHOLD_BYTES,
 };
-use windows_gunk_decimator::core::rules::{load_rules, EMBEDDED_RULES_TOML};
+use windows_gunk_decimator::core::rules::{load_rules_layered, EMBEDDED_RULES_TOML};
 use windows_gunk_decimator::core::system::UserState;
 use windows_gunk_decimator::ui;
 
@@ -189,15 +189,14 @@ fn main() {
         std::process::exit(run_rule_audit(audit_path.as_deref(), &ctx, json_mode));
     }
 
-    let rules = match load_rules(exe_dir.as_deref()) {
+    let state_dir = UserState::resolve_state_dir(exe_dir.as_deref(), &ctx);
+    let rules = match load_rules_layered(exe_dir.as_deref(), &state_dir) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("Failed to load rules: {e}");
             std::process::exit(1);
         }
     };
-
-    let state_dir = UserState::resolve_state_dir(exe_dir.as_deref(), &ctx);
     let ignore_list = UserState::load_ignore_list(&state_dir);
 
     let report = scan_all(&ctx, &rules, &ignore_list, |_, _, _| {});

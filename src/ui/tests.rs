@@ -1,0 +1,533 @@
+//! Model tests plus a GUI test on an off-screen window with a synthetic profile. The GUI test
+//! never activates the window, runs a cleanup, or touches real user folders.
+
+use std::os::windows::ffi::OsStrExt;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Instant;
+
+use windows_sys::Win32::Graphics::Gdi::{
+    CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, GetDC, GetDIBits, RedrawWindow,
+    ReleaseDC, SelectObject, BITMAPINFO, BI_RGB, DIB_RGB_COLORS, RDW_ALLCHILDREN, RDW_INVALIDATE,
+    RDW_UPDATENOW,
+};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetGuiResources, GR_GDIOBJECTS};
+use windows_sys::Win32::UI::HiDpi::{
+    SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    FindWindowExW, GetDlgItem, IsWindow, IsWindowVisible, PeekMessageW, SetWindowTextW, PM_REMOVE,
+    SWP_NOMOVE, SWP_NOSIZE, SW_SHOWNOACTIVATE,
+};
+
+use super::*;
+
+fn row(uid: u64, name: &str, tier: u8, bytes: u64) -> UiRow {
+    UiRow {
+        uid,
+        checked: false,
+        rule_id: format!("rule-{uid}"),
+        name: name.to_string(),
+        tier_label: format!("T{tier}"),
+        tier,
+        category: "Dev".to_string(),
+        bytes,
+        files: uid,
+        status: "Ready".to_string(),
+        paths: vec![PathBuf::from(format!(r"C:\synthetic\{name}"))],
+        drive_bytes: vec![('C', bytes)],
+        requires_admin: false,
+        read_only: false,
+        is_radar: false,
+        scan_item: None,
+    }
+}
+
+fn sample_rows() -> Vec<UiRow> {
+    let mut rows = vec![
+        row(1, "Cargo Cache", 1, 300),
+        row(2, "browser cache", 1, 100),
+        row(3, "Old Installers", 2, 200),
+        row(4, "Update Cache", 1, 50),
+        row(5, "[WSL] ext4.vhdx", 2, 9_000),
+    ];
+    rows[3].requires_admin = true;
+    rows[4].read_only = true;
+    rows
+}
+
+fn filter(text: &str, kind: RowKind) -> RowFilter {
+    RowFilter {
+        text: text.to_string(),
+        kind,
+    }
+}
+
+#[test]
+fn filters_select_the_expected_rows() {
+    let rows = sample_rows();
+    let visible = |text, kind| compute_visible(&rows, &filter(text, kind), None);
+    assert_eq!(visible("", RowKind::All), [0, 1, 2, 3, 4]);
+    assert_eq!(visible("", RowKind::Tier1), [0, 1, 3]);
+    assert_eq!(visible("", RowKind::Tier2), [2]);
+    assert_eq!(visible("", RowKind::AdminRequired), [3]);
+    assert_eq!(visible("", RowKind::ReadOnly), [4]);
+    assert_eq!(visible("cache", RowKind::All), [0, 1, 3]);
+    assert_eq!(visible(r"synthetic\old", RowKind::All), [2]);
+    assert!(visible("no such row", RowKind::All).is_empty());
+}
+
+#[test]
+fn sorting_reorders_the_view_and_keeps_checks_on_hidden_rows() {
+    let mut rows = sample_rows();
+    rows[0].checked = true;
+    rows[2].checked = true;
+    let by_size = SortOrder {
+        column: COL_SIZE,
+        ascending: false,
+    };
+    let by_name = SortOrder {
+        column: 0,
+        ascending: true,
+    };
+    let all = RowFilter::default();
+    assert_eq!(compute_visible(&rows, &all, Some(by_size)), [4, 0, 2, 1, 3]);
+    assert_eq!(compute_visible(&rows, &all, Some(by_name)), [4, 1, 0, 2, 3]);
+
+    let visible = compute_visible(&rows, &filter("", RowKind::Tier2), Some(by_size));
+    assert_eq!(
+        selection_totals(&rows, &visible),
+        SelectionTotals {
+            bytes: 500,
+            count: 2,
+            hidden: 1
+        }
+    );
+}
+
+#[test]
+fn size_bars_scale_read_only_rows_separately() {
+    let rows = sample_rows();
+    let bars = BarScale::of(rows.iter());
+    assert_eq!((bars.cleanable, bars.read_only), (300, 9_000));
+    assert_eq!(bars.bar_width(&rows[0], 90), 90);
+    assert_eq!(bars.bar_width(&rows[1], 90), 30);
+    assert_eq!(bars.bar_width(&rows[4], 90), 90);
+    assert_eq!(bars.bar_width(&row(9, "empty", 1, 0), 90), 0);
+}
+
+#[test]
+fn projected_gain_goes_to_the_drive_of_each_target() {
+    let mut rows = sample_rows();
+    rows[0].checked = true;
+    rows[0].drive_bytes = vec![('C', 100), ('D', 200)];
+    rows[1].checked = true;
+    let drive = |root: &str| DriveSpaceInfo {
+        root: root.to_string(),
+        total_bytes: 1000,
+        free_bytes: 500,
+        used_bytes: 500,
+    };
+    let gauges = drive_gauges(&[drive(r"C:\"), drive(r"D:\"), drive(r"E:\")], &rows);
+    let gains: Vec<u64> = gauges.iter().map(|g| g.reclaimable).collect();
+    assert_eq!(gains, [200, 200, 0]);
+
+    rows[0].set_bytes(150);
+    assert_eq!(rows[0].drive_bytes, [('C', 50), ('D', 100)]);
+
+    let paths = [PathBuf::from(r"\\?\d:\a"), PathBuf::from(r"D:\b")];
+    assert_eq!(single_drive_split(&paths, 7), Some(vec![('D', 7)]));
+    let mixed = [PathBuf::from(r"C:\a"), PathBuf::from(r"D:\b")];
+    assert_eq!(single_drive_split(&mixed, 7), None);
+}
+
+/// Test executables have no manifest, so common controls version 6 must be activated here to test
+/// the same control behavior as in `wgd.exe`.
+unsafe fn activate_app_manifest() {
+    #[repr(C)]
+    struct ActCtxW {
+        size: u32,
+        flags: u32,
+        source: *const u16,
+        architecture: u16,
+        language: u16,
+        assembly_directory: *const u16,
+        resource_name: *const u16,
+        application_name: *const u16,
+        module: *mut c_void,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateActCtxW(context: *const ActCtxW) -> *mut c_void;
+        fn ActivateActCtx(context: *mut c_void, cookie: *mut usize) -> i32;
+    }
+
+    // The app manifest also holds sections that an activation context does not accept.
+    let manifest = std::env::temp_dir().join(format!("wgd-test-{}.manifest", std::process::id()));
+    std::fs::write(
+        &manifest,
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+<dependency><dependentAssembly><assemblyIdentity type="win32"
+ name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*"
+ publicKeyToken="6595b64144ccf1df" language="*"/></dependentAssembly></dependency>
+</assembly>"#,
+    )
+    .unwrap();
+    let source: Vec<u16> = manifest.as_os_str().encode_wide().chain([0]).collect();
+    let mut context: ActCtxW = std::mem::zeroed();
+    context.size = size_of::<ActCtxW>() as u32;
+    context.source = source.as_ptr();
+    let handle = CreateActCtxW(&context);
+    std::fs::remove_file(&manifest).unwrap();
+    assert_ne!(handle as isize, -1, "CreateActCtxW failed");
+    let mut cookie = 0;
+    assert_ne!(ActivateActCtx(handle, &mut cookie), 0);
+}
+
+struct Fixture(PathBuf);
+
+impl Fixture {
+    fn new() -> Self {
+        static COUNTER: AtomicU32 = AtomicU32::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "wgd-ui-test-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(root.join("state")).unwrap();
+        for (path, size) in [
+            (r"profile\Cache\big\data.bin", 400_000),
+            (r"profile\Cache\small\data.bin", 1_000),
+        ] {
+            let file = root.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, vec![0u8; size]).unwrap();
+        }
+        Self(root)
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+unsafe fn pump_until(what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut msg: MSG = std::mem::zeroed();
+    loop {
+        while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        if done() {
+            return;
+        }
+        assert!(Instant::now() < deadline, "timed out: {what}");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Writes a window image to `%WGD_UI_SNAPSHOT_DIR%` for manual review; otherwise only paints.
+unsafe fn snapshot(hwnd: HWND, name: &str) {
+    #[link(name = "user32")]
+    extern "system" {
+        fn PrintWindow(hwnd: HWND, hdc: HDC, flags: u32) -> i32;
+    }
+    const PW_RENDERFULLCONTENT: u32 = 2;
+
+    RedrawWindow(
+        hwnd,
+        null(),
+        null_mut(),
+        RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+    );
+    let Some(dir) = std::env::var_os("WGD_UI_SNAPSHOT_DIR") else {
+        return;
+    };
+    // A window of another thread paints asynchronously.
+    thread::sleep(Duration::from_millis(150));
+    let mut rc: RECT = std::mem::zeroed();
+    GetWindowRect(hwnd, &mut rc);
+    let (width, height) = (rc.right - rc.left, rc.bottom - rc.top);
+    let screen = GetDC(null_mut());
+    let dc = CreateCompatibleDC(screen);
+    let bitmap = CreateCompatibleBitmap(screen, width, height);
+    let old = SelectObject(dc, bitmap);
+    PrintWindow(hwnd, dc, PW_RENDERFULLCONTENT);
+    SelectObject(dc, old);
+
+    let mut info: BITMAPINFO = std::mem::zeroed();
+    info.bmiHeader.biSize = size_of_val(&info.bmiHeader) as u32;
+    info.bmiHeader.biWidth = width;
+    info.bmiHeader.biHeight = height;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    let mut pixels = vec![0u8; (width * height * 4) as usize];
+    GetDIBits(
+        dc,
+        bitmap,
+        0,
+        height as u32,
+        pixels.as_mut_ptr() as *mut c_void,
+        &mut info,
+        DIB_RGB_COLORS,
+    );
+    DeleteObject(bitmap);
+    DeleteDC(dc);
+    ReleaseDC(null_mut(), screen);
+
+    let mut file = Vec::with_capacity(54 + pixels.len());
+    file.extend(b"BM");
+    file.extend((54 + pixels.len() as u32).to_le_bytes());
+    file.extend([0u8; 4]);
+    file.extend(54u32.to_le_bytes());
+    file.extend(40u32.to_le_bytes());
+    file.extend(width.to_le_bytes());
+    file.extend(height.to_le_bytes());
+    file.extend(1u16.to_le_bytes());
+    file.extend(32u16.to_le_bytes());
+    file.extend([0u8; 24]);
+    file.extend(&pixels);
+    std::fs::write(Path::new(&dir).join(format!("{name}.bmp")), file).unwrap();
+}
+
+unsafe fn item_checked(state: &WindowState, position: usize) -> bool {
+    use windows_sys::Win32::UI::Controls::LVM_GETITEMSTATE;
+    let image = SendMessageW(
+        state.controls().listview,
+        LVM_GETITEMSTATE,
+        position,
+        LVIS_STATEIMAGEMASK as LPARAM,
+    );
+    image >> 12 == 2
+}
+
+unsafe fn set_filter(state: &WindowState, text: &str, kind_index: usize) {
+    let c = state.controls();
+    SendMessageW(c.cmb_filter, CB_SETCURSEL, kind_index, 0);
+    let wide = to_wide(text);
+    SetWindowTextW(c.edt_filter, wide.as_ptr());
+    state.on_filter_changed();
+}
+
+unsafe fn find_dialog(owner: HWND) -> HWND {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindow, GW_OWNER};
+    let class = to_wide("WgdDialogClass");
+    let mut dialog = null_mut();
+    loop {
+        dialog = FindWindowExW(null_mut(), dialog, class.as_ptr(), null());
+        if dialog.is_null() || GetWindow(dialog, GW_OWNER) == owner {
+            return dialog;
+        }
+    }
+}
+
+/// Runs `open`, which blocks in a modal dialog, while a helper thread inspects and closes the
+/// dialog. `install` is the expected state of the install button, or `None` if there is none.
+unsafe fn exercise_dialog(
+    state: &WindowState,
+    name: &'static str,
+    install: Option<bool>,
+    open: impl FnOnce(),
+) {
+    let owner = state.hwnd.get() as isize;
+    let closer = thread::spawn(move || {
+        SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let dialog = find_dialog(owner as HWND);
+            if !dialog.is_null() && IsWindowVisible(dialog) != 0 {
+                snapshot(dialog, name);
+                let button = GetDlgItem(dialog, dialogs::IDD_INSTALL as i32);
+                let enabled = (!button.is_null()).then(|| IsWindowEnabled(button) != 0);
+                assert_eq!(enabled, install, "{name}");
+                assert_eq!(IsWindowEnabled(owner as HWND), 0, "{name}: owner enabled");
+                PostMessageW(dialog, WM_CLOSE, 0, 0);
+                return;
+            }
+            assert!(Instant::now() < deadline, "{name} did not open");
+            thread::sleep(Duration::from_millis(10));
+        }
+    });
+    open();
+    closer.join().unwrap();
+    assert!(find_dialog(owner as HWND).is_null(), "{name} still open");
+    assert_ne!(IsWindowEnabled(owner as HWND), 0, "{name}: owner disabled");
+}
+
+#[test]
+fn main_window_filters_sorts_inspects_and_opens_dialogs() {
+    unsafe {
+        SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        activate_app_manifest();
+        let fixture = Fixture::new();
+        let ctx = UserContext::synthetic_for_test(&fixture.0);
+        let cache = ctx.user_profile.join("Cache");
+        let state = create_main_window(ctx, Some(fixture.0.join("state")), true).unwrap();
+        assert_eq!(state.state_dir, fixture.0.join("state"));
+        let hwnd = state.hwnd.get();
+        SetWindowPos(
+            hwnd,
+            null_mut(),
+            -20_000,
+            -20_000,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        assert!(state.is_dry_run(), "Dry Run must be checked by default");
+        pump_until("drive query", || state.drives.borrow().is_some());
+
+        const MB: u64 = 1024 * 1024;
+        let mut rows = sample_rows();
+        for row in &mut rows {
+            row.set_bytes(row.bytes * 40 * MB);
+        }
+        rows[0].checked = true;
+        rows[2].checked = true;
+        rows[0].paths = vec![cache];
+        state.rows.replace(rows);
+        state.wsl_reports.replace(vec![WslDiskReport {
+            path: PathBuf::from(r"C:\synthetic\ext4.vhdx"),
+            bytes: 9 * 1024 * MB,
+            read_only: true,
+        }]);
+        state.next_uid.set(100);
+        state.rebuild_list(None);
+        assert!(item_checked(&state, 0) && !item_checked(&state, 1) && item_checked(&state, 2));
+
+        // Hide a checked row, change another check, and show everything again.
+        set_filter(&state, "", 2);
+        assert_eq!(*state.visible_indices.borrow(), [2]);
+        set_item_checked(state.controls().listview, 0, false);
+        assert!(!state.rows.borrow()[2].checked);
+        assert!(state.rows.borrow()[0].checked);
+        set_filter(&state, "", 0);
+        state.sort_by_column(COL_SIZE);
+        assert_eq!(*state.visible_indices.borrow(), [4, 0, 2, 1, 3]);
+        assert!(item_checked(&state, 1) && !item_checked(&state, 2));
+
+        // Read-only rows refuse the check.
+        set_item_checked(state.controls().listview, 0, true);
+        assert!(!item_checked(&state, 0) && !state.rows.borrow()[4].checked);
+
+        // Standard session: Tier 1 without the admin-only row.
+        state.on_command(IDC_BTN_SEL_T1);
+        let checked: Vec<bool> = state.rows.borrow().iter().map(|r| r.checked).collect();
+        assert_eq!(checked, [true, true, false, false, false]);
+
+        // Two quick selections: only the last request may fill the tree.
+        assert!(state.tree.is_visible());
+        let flags = LVIS_SELECTED | LVIS_FOCUSED;
+        let list = state.controls().listview;
+        set_item_state(list, 2, flags, flags);
+        set_item_state(list, 2, 0, flags);
+        set_item_state(list, 1, flags, flags);
+        assert!(state.tree_activity.borrow().is_some());
+        pump_until("tree result", || state.tree_activity.borrow().is_none());
+        assert!(window_text(state.tree.header()).contains("Cargo Cache"));
+        let labels = state.tree.labels();
+        assert!(
+            labels[0].starts_with("Cache (391.6 KB, 2 files)"),
+            "{labels:?}"
+        );
+        assert!(
+            labels[1].starts_with("big (390.6 KB, 1 file)"),
+            "{labels:?}"
+        );
+        state.set_operation(
+            "Scanning [NtQueryDirectoryFileEx]: 12/58 — Cargo Registry & Git Cache".to_string(),
+        );
+        snapshot(hwnd, "main-dark");
+
+        // Sorting keeps the selected row.
+        let selected = state.selected_uid();
+        state.sort_by_column(0);
+        assert_eq!(state.selected_uid(), selected);
+
+        state.toggle_theme();
+        state.finish_operation(100);
+        snapshot(hwnd, "main-light");
+        state.show_tree(false);
+        assert!(!state.tree.is_visible());
+        snapshot(hwnd, "main-light-no-tree");
+        state.toggle_theme();
+
+        state
+            .ignore_list
+            .replace(HashSet::from([r"c:\synthetic\ignored".to_string()]));
+        for (name, command) in [
+            ("dialog-ignore", IDM_IGNORE_LIST),
+            ("dialog-history", IDM_HISTORY),
+            ("dialog-wsl", IDM_WSL_ASSISTANT),
+            ("dialog-audit", IDM_AUDIT_EMBEDDED),
+        ] {
+            exercise_dialog(&state, name, None, || state.on_command(command));
+        }
+        let pack = |target: &str| {
+            format!("[[rules]]\nid = \"x\"\nname = \"X\"\ntier = 2\ntargets = ['{target}']\n")
+        };
+        for (name, target, installable) in [
+            ("dialog-import-ok", r"%LOCALAPPDATA%\vendor\cache", true),
+            ("dialog-import-blocked", r"C:\Windows\System32", false),
+        ] {
+            exercise_dialog(&state, name, Some(installable), || {
+                dialogs::show_audit(&state, "pack.toml", pack(target), true)
+            });
+        }
+
+        // Smallest window, then a move to a 150% monitor.
+        state.show_tree(true);
+        SetWindowPos(
+            hwnd,
+            null_mut(),
+            0,
+            0,
+            1,
+            1,
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        snapshot(hwnd, "main-min-size");
+        let bounds = RECT {
+            left: -20_000,
+            top: -20_000,
+            right: -20_000 + 1680,
+            bottom: -20_000 + 1110,
+        };
+        SendMessageW(
+            hwnd,
+            WM_DPICHANGED,
+            144 | 144 << 16,
+            &bounds as *const _ as LPARAM,
+        );
+        assert_eq!(state.dpi.get(), 144);
+        snapshot(hwnd, "main-150-percent");
+
+        let gdi_objects = || GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+        let churn = |rounds: usize| {
+            for _ in 0..rounds {
+                state.toggle_theme();
+                state.sort_by_column(COL_SIZE);
+                let flags = RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW;
+                RedrawWindow(hwnd, null(), null_mut(), flags);
+            }
+        };
+        churn(4);
+        let before = gdi_objects();
+        churn(40);
+        let after = gdi_objects();
+        assert!(
+            after <= before + 10,
+            "GDI objects leaked: {before} -> {after}"
+        );
+
+        DestroyWindow(hwnd);
+        assert_eq!(IsWindow(hwnd), 0);
+        assert_eq!(Rc::strong_count(&state), 1, "window released its state");
+    }
+}

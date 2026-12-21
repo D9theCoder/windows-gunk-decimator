@@ -7,7 +7,7 @@
 ## 1. Hard Constraints & Core Principles
 
 1. **Binary Size:** Strictly **< 5 MB** release `.exe` (`opt-level = "z"`, `lto = true`, `codegen-units = 1`, `strip = true`, `panic = "abort"`). Target footprint: **~0.5–1.5 MB**.
-2. **Native Win32 UI:** Raw Win32 via `windows-sys` (`microsoft/windows-rs`) + Common Controls v6 (`SysListView32`, `msctls_progress32`, `msctls_statusbar32`). No Electron, Tauri, WebView, GPUI, or GPU font stack.
+2. **Native Win32 UI:** Raw Win32 via `windows-sys` (`microsoft/windows-rs`) + Common Controls v6 (`SysListView32`, `SysTreeView32`, `msctls_progress32`, `msctls_statusbar32`). No Electron, Tauri, WebView, GPUI, or GPU font stack.
 3. **Safety First:**
    - Always scan / dry-run first; **never** auto-delete on startup.
    - Code-enforced **Hard Blocklist** always overrides embedded rules, external overrides, and discovery results.
@@ -98,7 +98,7 @@ Both `windows-sys` and `windows` are official crates from `microsoft/windows-rs`
 ### 4.1 Embedded Rule Bank + External Override
 
 Default rules are compiled into the binary via `include_str!("../rules/default_rules.toml")`.
-If `wgd-rules.toml` exists next to `wgd.exe`, its rules are merged by `id` (override matching `id`, append new `id`, or disable via `enabled = false`). External rules **cannot** bypass the Hard Blocklist.
+If `wgd-rules.toml` exists next to `wgd.exe`, its rules are merged by `id` (override matching `id`, append new `id`, or disable via `enabled = false`). If that folder is not writable, the GUI installs imported packs into the state directory (`%LOCALAPPDATA%\wgd`), and rules there are applied last. External rules **cannot** bypass the Hard Blocklist.
 
 ```toml
 [[rules]]
@@ -252,7 +252,7 @@ Enforced in `src/core/blocklist.rs` at **both** resolution time and right before
 - Before/after free-space delta (`GetDiskFreeSpaceExW`) and cleanup history viewer over `wgd-log-*.json`.
 - GitHub Actions CI workflow (`windows-latest`) running `cargo test`, size gate (< 5 MB), and rule-vs-blocklist checks.
 
-### Phase 3.5 — UI Cosmetics & Live Activity Transparency
+### Phase 3.5 — UI Cosmetics & Live Activity Transparency (Completed)
 - Expandable native directory tree (`SysTreeView32`) split pane showing subfolder sizes before cleaning.
 - Inline proportional size bars (`NM_CUSTOMDRAW`) behind the `Size` column (WizTree-style visual scan).
 - Drive free-space gauges (`C:`, `D:`) showing live projected space freed as checkboxes toggle.

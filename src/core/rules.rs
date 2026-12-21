@@ -3,7 +3,11 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::core::context::UserContext;
+use crate::core::diagnostics::audit_rules_toml;
 use crate::core::fs_win32::{get_attributes, read_dir_win32};
+
+/// External rule override file, next to `wgd.exe` or in the state directory.
+pub const EXTERNAL_RULES_FILE: &str = "wgd-rules.toml";
 
 pub const EMBEDDED_RULES_TOML: &str = include_str!("../../rules/default_rules.toml");
 
@@ -51,7 +55,7 @@ fn default_tier() -> u8 {
     2
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 struct RuleFile {
     #[serde(default)]
     rules: Vec<Rule>,
@@ -64,7 +68,7 @@ pub fn load_rules(exe_dir: Option<&Path>) -> Result<Vec<Rule>, String> {
     let mut rules = parse_rules_toml(EMBEDDED_RULES_TOML)?;
 
     if let Some(dir) = exe_dir {
-        let override_path = dir.join("wgd-rules.toml");
+        let override_path = dir.join(EXTERNAL_RULES_FILE);
         if override_path.is_file() {
             let content = std::fs::read_to_string(&override_path)
                 .map_err(|e| format!("Failed to read {}: {e}", override_path.display()))?;
@@ -75,6 +79,59 @@ pub fn load_rules(exe_dir: Option<&Path>) -> Result<Vec<Rule>, String> {
 
     rules.retain(|r| r.enabled);
     Ok(rules)
+}
+
+/// Like [`load_rules`], then applies `wgd-rules.toml` from `state_dir` when that is another folder.
+/// An imported rule pack is stored there if the folder of `wgd.exe` is not writable.
+pub fn load_rules_layered(exe_dir: Option<&Path>, state_dir: &Path) -> Result<Vec<Rule>, String> {
+    let mut rules = load_rules(exe_dir)?;
+    let path = state_dir.join(EXTERNAL_RULES_FILE);
+    if exe_dir != Some(state_dir) && path.is_file() {
+        let content = std::fs::read_to_string(&path)
+            .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+        merge_rules(&mut rules, parse_rules_toml(&content)?);
+        rules.retain(|r| r.enabled);
+    }
+    Ok(rules)
+}
+
+/// Merges `pack` into `dir\wgd-rules.toml` by rule `id` and returns the written path.
+///
+/// Refuses the pack if it is empty or if the Hard Blocklist audit finds a blocked target.
+/// An existing file is kept as `wgd-rules.toml.bak`, because rewriting it drops user comments.
+pub fn install_rule_pack(dir: &Path, pack: &str, ctx: &UserContext) -> Result<PathBuf, String> {
+    let audit = audit_rules_toml(pack, ctx)?;
+    if !audit.blocked_targets.is_empty() {
+        return Err(format!(
+            "Rule pack refused: {} target(s) are hard-blocked",
+            audit.blocked_targets.len()
+        ));
+    }
+    if audit.total_rules == 0 {
+        return Err("Rule pack contains no rules".to_string());
+    }
+
+    std::fs::create_dir_all(dir).map_err(|e| format!("Failed to create {}: {e}", dir.display()))?;
+    let path = dir.join(EXTERNAL_RULES_FILE);
+    let mut rules = Vec::new();
+    if path.is_file() {
+        let existing = std::fs::read_to_string(&path)
+            .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+        rules = parse_rules_toml(&existing)
+            .map_err(|e| format!("Existing {} is not valid: {e}", path.display()))?;
+        let backup = dir.join(format!("{EXTERNAL_RULES_FILE}.bak"));
+        std::fs::copy(&path, &backup)
+            .map_err(|e| format!("Failed to back up {}: {e}", path.display()))?;
+    }
+    merge_rules(&mut rules, parse_rules_toml(pack)?);
+
+    let merged = toml::to_string_pretty(&RuleFile { rules })
+        .map_err(|e| format!("Failed to serialize rules: {e}"))?;
+    let temp = dir.join(format!("{EXTERNAL_RULES_FILE}.tmp"));
+    std::fs::write(&temp, merged)
+        .and_then(|()| std::fs::rename(&temp, &path))
+        .map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
+    Ok(path)
 }
 
 pub fn parse_rules_toml(toml_str: &str) -> Result<Vec<Rule>, String> {

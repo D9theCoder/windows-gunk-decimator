@@ -27,7 +27,10 @@ use windows_gunk_decimator::core::fs_win32::{
 use windows_gunk_decimator::core::resolvers::{
     aggregate_mft_entries, discover_signatures, resolve_keep_newest, scan_large_folder_radar,
 };
-use windows_gunk_decimator::core::rules::{load_rules, ResolverKind, EMBEDDED_RULES_TOML};
+use windows_gunk_decimator::core::rules::{
+    install_rule_pack, load_rules, load_rules_layered, parse_rules_toml, ResolverKind,
+    EMBEDDED_RULES_TOML,
+};
 use windows_gunk_decimator::core::system::{ServiceController, ServiceGuard};
 use windows_gunk_decimator::core::wsl::{
     build_wsl_commands, execute_wsl_cleanup, WslCleanupOptions, WslExecutor, WslStep,
@@ -1025,4 +1028,46 @@ fn test_20_wsl_repack_guide_generator_readonly() {
             assert!(!lower.contains(forbidden), "destructive command: {cmd}");
         }
     }
+}
+
+#[test]
+fn test_21_install_rule_pack_merges_backs_up_and_refuses_blocked_targets() {
+    let fix = TempFixture::new("install-pack");
+    let ctx = UserContext::synthetic_for_test(fix.path());
+    let state_dir = fix.path().join("state");
+    let exe_dir = fix.path().join("exe");
+    std::fs::create_dir_all(&exe_dir).unwrap();
+    let rules_path = state_dir.join("wgd-rules.toml");
+    let rule = |id: &str, name: &str, target: &str| {
+        format!("[[rules]]\nid = \"{id}\"\nname = \"{name}\"\ntier = 2\ntargets = ['{target}']\n")
+    };
+    let safe = r"%LOCALAPPDATA%\vendor\cache";
+
+    let blocked = format!("{}{}", rule("a", "A", safe), rule("b", "B", r"C:\Windows\System32"));
+    assert!(install_rule_pack(&state_dir, &blocked, &ctx).is_err());
+    assert!(install_rule_pack(&state_dir, "", &ctx).is_err());
+    assert!(!rules_path.exists(), "a refused pack must not write a file");
+
+    let first = format!("# comment\n{}{}", rule("a", "Old", safe), rule("b", "B", safe));
+    assert_eq!(install_rule_pack(&state_dir, &first, &ctx).unwrap(), rules_path);
+    let first_file = std::fs::read_to_string(&rules_path).unwrap();
+    install_rule_pack(&state_dir, &rule("a", "New", safe), &ctx).unwrap();
+
+    let merged = parse_rules_toml(&std::fs::read_to_string(&rules_path).unwrap()).unwrap();
+    let names: Vec<&str> = merged.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(names, ["New", "B"]);
+    assert_eq!(merged[0].targets, [safe]);
+    assert_eq!(
+        std::fs::read_to_string(state_dir.join("wgd-rules.toml.bak")).unwrap(),
+        first_file
+    );
+
+    // The state directory is used even if it is not the folder of the executable.
+    let loaded = load_rules_layered(Some(&exe_dir), &state_dir).unwrap();
+    assert!(loaded.iter().any(|r| r.id == "a" && r.name == "New"));
+    assert_eq!(loaded.len(), load_rules(None).unwrap().len() + 2);
+
+    std::fs::write(&rules_path, "not [ valid").unwrap();
+    assert!(install_rule_pack(&state_dir, &rule("a", "New", safe), &ctx).is_err());
+    assert_eq!(std::fs::read_to_string(&rules_path).unwrap(), "not [ valid");
 }

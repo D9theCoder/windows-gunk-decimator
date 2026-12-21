@@ -1,88 +1,89 @@
-#![allow(clippy::too_many_arguments)]
+//! Main window: menu bar, layout, filterable master-row model, worker queue, and actions.
 
-use std::collections::{HashSet, VecDeque};
+mod custom_draw;
+mod dialogs;
+#[cfg(test)]
+mod tests;
+mod theme;
+mod tree;
+mod win;
+
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
-use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
-use std::sync::{Arc, Mutex};
+use std::rc::Rc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{
-    FreeLibrary, GetLastError, GlobalFree, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{DeleteObject, UpdateWindow, HDC, HFONT};
+use windows_sys::Win32::System::SystemServices::{
+    SS_CENTERIMAGE, SS_ENDELLIPSIS, SS_NOPREFIX, SS_OWNERDRAW,
 };
-use windows_sys::Win32::Graphics::Gdi::{
-    CreateFontW, CreateSolidBrush, DeleteObject, FillRect, GetDC, GetDeviceCaps, RedrawWindow,
-    ReleaseDC, SetBkColor, SetTextColor, UpdateWindow, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
-    COLOR_BTNFACE, DEFAULT_CHARSET, DEFAULT_PITCH, FF_DONTCARE, FW_NORMAL, HBRUSH, HDC, HFONT,
-    LOGPIXELSY, OUT_DEFAULT_PRECIS, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW,
-};
-use windows_sys::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
-};
-use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
-use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
-use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows_sys::Win32::UI::Controls::{
-    InitCommonControlsEx, BST_CHECKED, EM_REPLACESEL, EM_SETSEL, HDF_SORTDOWN, HDF_SORTUP,
-    HDI_FORMAT, HDITEMW, HDM_GETITEMW, HDM_SETITEMW, ICC_BAR_CLASSES, ICC_LISTVIEW_CLASSES,
-    ICC_PROGRESS_CLASS, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, LVCFMT_LEFT, LVCFMT_RIGHT,
-    LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCOLUMNW, LVIF_STATE, LVIF_TEXT, LVIS_STATEIMAGEMASK,
-    LVITEMW, LVM_DELETEALLITEMS, LVM_DELETEITEM, LVM_GETHEADER, LVM_GETITEMSTATE, LVM_GETNEXTITEM,
-    LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETBKCOLOR, LVM_SETCOLUMNWIDTH,
-    LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMSTATE, LVM_SETITEMTEXTW, LVM_SETTEXTBKCOLOR,
-    LVM_SETTEXTCOLOR, LVNI_SELECTED, LVN_COLUMNCLICK, LVN_ITEMCHANGED, LVS_EX_CHECKBOXES,
-    LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_EX_GRIDLINES, LVS_REPORT, LVS_SHOWSELALWAYS,
-    NMHDR, NMITEMACTIVATE, NMLISTVIEW, NM_DBLCLK, NM_RCLICK, PBM_SETPOS, PBM_SETRANGE32,
-    PROGRESS_CLASSW, SBARS_SIZEGRIP, SB_SETPARTS, SB_SETTEXTW, STATUSCLASSNAMEW, WC_LISTVIEWW,
+    InitCommonControlsEx, BCM_SETSHIELD, BST_CHECKED, DRAWITEMSTRUCT, EM_REPLACESEL,
+    EM_SETCUEBANNER, EM_SETLIMITTEXT, EM_SETSEL, HDF_SORTDOWN, HDF_SORTUP, HDITEMW, HDI_FORMAT,
+    HDM_GETITEMW, HDM_SETITEMW, ICC_BAR_CLASSES, ICC_LISTVIEW_CLASSES, ICC_PROGRESS_CLASS,
+    ICC_STANDARD_CLASSES, ICC_TREEVIEW_CLASSES, INITCOMMONCONTROLSEX, LVCFMT_LEFT, LVCFMT_RIGHT,
+    LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCOLUMNW, LVIF_STATE, LVIF_TEXT, LVIS_FOCUSED, LVIS_SELECTED,
+    LVIS_STATEIMAGEMASK, LVITEMW, LVM_DELETEALLITEMS, LVM_ENSUREVISIBLE, LVM_GETHEADER,
+    LVM_GETNEXTITEM, LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETCOLUMNWIDTH,
+    LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMSTATE, LVM_SETITEMTEXTW, LVNI_SELECTED,
+    LVN_COLUMNCLICK, LVN_ITEMCHANGED, LVS_EX_CHECKBOXES, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT,
+    LVS_REPORT, LVS_SHOWSELALWAYS, NMCUSTOMDRAW, NMHDR, NMITEMACTIVATE, NMLISTVIEW, NMLVCUSTOMDRAW,
+    NMTREEVIEWW, NM_CUSTOMDRAW, NM_DBLCLK, NM_RCLICK, PBM_SETPOS, PBM_SETRANGE32, SBARS_SIZEGRIP,
+    SB_SETPARTS, SB_SETTEXTW, TVN_ITEMEXPANDINGW,
 };
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
-use windows_sys::Win32::UI::Shell::{ShellExecuteExW, ShellExecuteW, SHELLEXECUTEINFOW};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, VK_ESCAPE};
+use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SHELLEXECUTEINFOW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
-    DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos, GetMessageW, GetWindowLongPtrW,
-    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, LoadCursorW, LoadImageW, MessageBoxW,
-    MoveWindow, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetWindowLongPtrW,
-    SetWindowPos, SetWindowTextW, ShowWindow, TrackPopupMenu, TranslateMessage, UnregisterClassW,
-    BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, CBS_AUTOHSCROLL, CBS_DROPDOWN, CB_ADDSTRING,
-    CB_SETCURSEL,
-    CREATESTRUCTW, CW_USEDEFAULT, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, GWLP_USERDATA,
-    HICON, ICON_BIG, ICON_SMALL, IDC_ARROW, IDYES, IMAGE_ICON, LR_DEFAULTCOLOR, MB_DEFBUTTON2,
-    MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_YESNO, MF_SEPARATOR, MF_STRING,
-    MINMAXINFO, MSG, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNORMAL,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN,
-    WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_ERASEBKGND,
-    WM_GETMINMAXINFO, WM_NCDESTROY, WM_NOTIFY, WM_SETFONT, WM_SETICON, WM_SIZE, WNDCLASSEXW,
-    WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    AppendMenuW, CheckMenuItem, CreateMenu, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+    DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, EnableMenuItem, EnumChildWindows,
+    GetClientRect, GetCursorPos, GetMenu, GetMessageW, GetWindowLongPtrW, GetWindowRect,
+    IsDialogMessageW, LoadCursorW, LoadImageW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    SendMessageW, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage,
+    BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, CBN_SELCHANGE, CBS_AUTOHSCROLL, CBS_DROPDOWN,
+    CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CB_SETEDITSEL, CREATESTRUCTW,
+    CW_USEDEFAULT, EN_CHANGE, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY,
+    GWLP_USERDATA, HICON, HMENU, ICON_BIG, ICON_SMALL, IDC_ARROW, IDYES, IMAGE_ICON,
+    LR_DEFAULTCOLOR, MB_DEFBUTTON2, MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING, MB_OK,
+    MB_YESNO, MF_CHECKED, MF_ENABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
+    MINMAXINFO, MSG, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOWNORMAL, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX,
+    WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_ERASEBKGND, WM_GETMINMAXINFO,
+    WM_KEYDOWN, WM_NCACTIVATE, WM_NCDESTROY, WM_NCPAINT, WM_NOTIFY, WM_SETFONT, WM_SETICON,
+    WM_SETREDRAW, WM_SIZE, WNDCLASSEXW, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
+    WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 use crate::core::blocklist::{normalize_for_match, HardBlocklist};
 use crate::core::context::UserContext;
-use crate::core::engine::{clean_selected, format_bytes, scan_all, CleanupReport, ScanItem, ScanReport};
-use crate::core::resolvers::{
-    scan_large_folder_radar_ex, RadarReport, DEFAULT_RADAR_THRESHOLD_BYTES,
+use crate::core::diagnostics::{query_fixed_drives, DriveSpaceInfo};
+use crate::core::engine::{
+    clean_selected, format_bytes, scan_all, CleanupReport, ScanItem, ScanReport,
 };
-use crate::core::rules::{load_rules, ResolverKind};
+use crate::core::fs_win32::{measure_path, read_dir_nt, strip_extended_prefix};
+use crate::core::resolvers::{
+    scan_large_folder_radar_ex, RadarReport, WslDiskReport, DEFAULT_RADAR_THRESHOLD_BYTES,
+};
+use crate::core::rules::{load_rules_layered, ResolverKind};
 use crate::core::system::{UserState, Win32ServiceController};
 use crate::core::wsl::{
     build_wsl_commands, execute_wsl_cleanup, RealWslExecutor, WslCleanupOptions, WslCleanupSummary,
 };
+use custom_draw::{BarScale, DriveGauge};
+use theme::Theme;
+use tree::{TreePanel, TreeResult};
+use win::{
+    create_control, fit_into, message_box, open_folder, place, scale, set_text, to_wide,
+    window_dpi, window_text, work_area,
+};
 
+const WINDOW_CLASS: &str = "WgdMainWindowClass";
 const WM_APP_WORKER_EVENT: u32 = WM_APP + 1;
-const BCM_SETSHIELD: u32 = 0x160C;
-const CF_UNICODETEXT: u32 = 13;
-const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
-
-const fn rgb(r: u8, g: u8, b: u8) -> u32 {
-    (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
-}
-
-const DARK_BG: u32 = rgb(0x1E, 0x1E, 0x1E);
-const DARK_SURFACE: u32 = rgb(0x25, 0x25, 0x26);
-const DARK_TEXT: u32 = rgb(0xE6, 0xE6, 0xE6);
-const LIGHT_SURFACE: u32 = rgb(0xFF, 0xFF, 0xFF);
-const LIGHT_TEXT: u32 = rgb(0x00, 0x00, 0x00);
 
 const IDC_BTN_SCAN: usize = 1001;
 const IDC_BTN_CLEAN: usize = 1002;
@@ -100,37 +101,98 @@ const IDC_LOG: usize = 1013;
 const IDC_STATUSBAR: usize = 1014;
 const IDC_BTN_WSL: usize = 1015;
 const IDC_BTN_THEME: usize = 1016;
+const IDC_GAUGES: usize = 1017;
+const IDC_LBL_FILTER: usize = 1018;
+const IDC_EDT_FILTER: usize = 1019;
+const IDC_CMB_FILTER: usize = 1020;
+const IDC_ACTIVITY: usize = 1021;
+const IDC_TREE: usize = 1022;
+const IDC_TREE_HEADER: usize = 1023;
 
 const IDM_CTX_OPEN_EXPLORER: usize = 2001;
 const IDM_CTX_COPY_PATHS: usize = 2002;
 const IDM_CTX_INSPECT_LOG: usize = 2003;
 const IDM_CTX_IGNORE: usize = 2004;
+const IDM_CTX_INSPECT_TREE: usize = 2005;
 
-const BN_CLICKED: u16 = 0;
+const IDM_IMPORT_RULES: usize = 2101;
+const IDM_EXIT: usize = 2102;
+const IDM_IGNORE_LIST: usize = 2103;
+const IDM_HISTORY: usize = 2104;
+const IDM_WSL_ASSISTANT: usize = 2105;
+const IDM_TOGGLE_TREE: usize = 2106;
+const IDM_REFRESH_DRIVES: usize = 2107;
+const IDM_AUDIT_EMBEDDED: usize = 2108;
+const IDM_ABOUT: usize = 2109;
 
-const MIN_WINDOW_WIDTH: i32 = 780;
-const MIN_WINDOW_HEIGHT: i32 = 520;
-const DEFAULT_WINDOW_WIDTH: i32 = 980;
-const DEFAULT_WINDOW_HEIGHT: i32 = 680;
+const MIN_WINDOW_WIDTH: i32 = 900;
+const MIN_WINDOW_HEIGHT: i32 = 600;
+const DEFAULT_WINDOW_WIDTH: i32 = 1120;
+const DEFAULT_WINDOW_HEIGHT: i32 = 740;
+/// The Directory Inspector is shown by default from this window width.
+const TREE_MIN_WINDOW_WIDTH: i32 = 980;
+
+const COL_TIER: usize = 1;
+const COL_SIZE: usize = 3;
+const COL_FILES: usize = 4;
+const COL_STATUS: usize = 5;
+/// Title, width at 96 DPI, and alignment. Layout stretches the last column.
+const COLUMNS: [(&str, i32, i32); 6] = [
+    ("Name", 236, LVCFMT_LEFT),
+    ("Tier", 52, LVCFMT_LEFT),
+    ("Category", 80, LVCFMT_LEFT),
+    ("Size", 96, LVCFMT_RIGHT),
+    ("Files", 62, LVCFMT_RIGHT),
+    ("Status / Notes", 180, LVCFMT_LEFT),
+];
+const STATUS_PARTS: usize = 3;
 
 enum UiEvent {
     Progress {
         current: usize,
         total: usize,
-        message: String,
+        activity: String,
     },
-    ScanComplete(ScanReport),
+    ScanComplete {
+        report: ScanReport,
+        /// Bytes per drive for the rules whose targets span more than one drive.
+        drive_splits: HashMap<String, Vec<(char, u64)>>,
+    },
     CleanComplete(CleanupReport),
     RadarComplete {
         root: PathBuf,
         report: RadarReport,
     },
+    TreeReady(TreeResult),
+    Drives(Vec<DriveSpaceInfo>),
     LogLine(String),
     WslCleanComplete(WslCleanupSummary),
     Error(String),
 }
 
+/// Sends events from worker threads to the main window.
+#[derive(Clone)]
+struct WorkerQueue {
+    events: Arc<Mutex<VecDeque<UiEvent>>>,
+    hwnd: isize,
+}
+
+impl WorkerQueue {
+    fn push(&self, event: UiEvent) {
+        self.events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push_back(event);
+        unsafe {
+            PostMessageW(self.hwnd as HWND, WM_APP_WORKER_EVENT, 0, 0);
+        }
+    }
+}
+
 struct UiRow {
+    /// Identity that survives sorting, filtering, and reloads.
+    uid: u64,
+    checked: bool,
     rule_id: String,
     name: String,
     tier_label: String,
@@ -140,12 +202,186 @@ struct UiRow {
     files: u64,
     status: String,
     paths: Vec<PathBuf>,
+    /// `bytes` split by drive letter, for the projected gain in the drive gauges.
+    drive_bytes: Vec<(char, u64)>,
     requires_admin: bool,
     read_only: bool,
     is_radar: bool,
     scan_item: Option<ScanItem>,
 }
 
+impl UiRow {
+    fn cell_text(&self, column: usize) -> String {
+        match column {
+            0 => self.name.clone(),
+            COL_TIER => self.tier_label.clone(),
+            2 => self.category.clone(),
+            COL_SIZE => format_bytes(self.bytes),
+            COL_FILES => tree::group_digits(self.files),
+            _ => self.status.clone(),
+        }
+    }
+
+    fn set_bytes(&mut self, bytes: u64) {
+        for (_, part) in &mut self.drive_bytes {
+            *part = (*part as f64 * bytes as f64 / self.bytes.max(1) as f64) as u64;
+        }
+        self.bytes = bytes;
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum RowKind {
+    #[default]
+    All,
+    Tier1,
+    Tier2,
+    AdminRequired,
+    ReadOnly,
+}
+
+const ROW_KINDS: [(&str, RowKind); 5] = [
+    ("All", RowKind::All),
+    ("Tier 1 (Safe)", RowKind::Tier1),
+    ("Tier 2 (Review)", RowKind::Tier2),
+    ("Admin Required", RowKind::AdminRequired),
+    ("Read-Only / Radar", RowKind::ReadOnly),
+];
+
+#[derive(Debug, Clone, Default)]
+struct RowFilter {
+    /// Lowercase; matches name, category, status, rule id, and target paths.
+    text: String,
+    kind: RowKind,
+}
+
+impl RowFilter {
+    fn matches(&self, row: &UiRow) -> bool {
+        let kind_matches = match self.kind {
+            RowKind::All => true,
+            RowKind::Tier1 => !row.read_only && row.tier == 1,
+            RowKind::Tier2 => !row.read_only && row.tier != 1,
+            RowKind::AdminRequired => row.requires_admin,
+            RowKind::ReadOnly => row.read_only,
+        };
+        let contains = |s: &str| s.to_lowercase().contains(&self.text);
+        kind_matches
+            && (self.text.is_empty()
+                || contains(&row.name)
+                || contains(&row.category)
+                || contains(&row.status)
+                || contains(&row.rule_id)
+                || row.paths.iter().any(|p| contains(&p.to_string_lossy())))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SortOrder {
+    column: usize,
+    ascending: bool,
+}
+
+/// Maps ListView positions to indices into the master rows.
+fn compute_visible(rows: &[UiRow], filter: &RowFilter, sort: Option<SortOrder>) -> Vec<usize> {
+    let mut visible: Vec<usize> = (0..rows.len())
+        .filter(|&i| filter.matches(&rows[i]))
+        .collect();
+    if let Some(sort) = sort {
+        visible.sort_by(|&a, &b| {
+            let (a, b) = (&rows[a], &rows[b]);
+            let order = match sort.column {
+                COL_SIZE => a.bytes.cmp(&b.bytes),
+                COL_FILES => a.files.cmp(&b.files),
+                column => a
+                    .cell_text(column)
+                    .to_lowercase()
+                    .cmp(&b.cell_text(column).to_lowercase()),
+            };
+            if sort.ascending {
+                order
+            } else {
+                order.reverse()
+            }
+        });
+    }
+    visible
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct SelectionTotals {
+    bytes: u64,
+    count: usize,
+    /// Checked rows that the current filter does not show.
+    hidden: usize,
+}
+
+fn selection_totals(rows: &[UiRow], visible: &[usize]) -> SelectionTotals {
+    let mut totals = SelectionTotals::default();
+    for row in rows.iter().filter(|r| r.checked) {
+        totals.bytes = totals.bytes.saturating_add(row.bytes);
+        totals.count += 1;
+    }
+    let shown = visible.iter().filter(|&&i| rows[i].checked).count();
+    totals.hidden = totals.count - shown;
+    totals
+}
+
+fn drive_letter(path: &Path) -> Option<char> {
+    let plain = strip_extended_prefix(path);
+    let text = plain.to_string_lossy();
+    let mut chars = text.chars();
+    match (chars.next(), chars.next()) {
+        (Some(letter), Some(':')) if letter.is_ascii_alphabetic() => {
+            Some(letter.to_ascii_uppercase())
+        }
+        _ => None,
+    }
+}
+
+/// Drive attribution without a disk walk. `None` if the targets span several drives.
+fn single_drive_split(paths: &[PathBuf], bytes: u64) -> Option<Vec<(char, u64)>> {
+    let mut letters: Vec<char> = paths.iter().filter_map(|p| drive_letter(p)).collect();
+    letters.sort_unstable();
+    letters.dedup();
+    (letters.len() < 2).then(|| letters.into_iter().map(|l| (l, bytes)).collect())
+}
+
+fn measured_drive_split(item: &ScanItem, blocklist: &HardBlocklist) -> Vec<(char, u64)> {
+    let mut split: Vec<(char, u64)> = Vec::new();
+    for path in &item.paths {
+        let Some(letter) = drive_letter(path) else {
+            continue;
+        };
+        let bytes = measure_path(path, &item.excludes, blocklist, None).bytes;
+        match split.iter_mut().find(|(l, _)| *l == letter) {
+            Some((_, total)) => *total += bytes,
+            None => split.push((letter, bytes)),
+        }
+    }
+    split
+}
+
+fn drive_gauges(drives: &[DriveSpaceInfo], rows: &[UiRow]) -> Vec<DriveGauge> {
+    drives
+        .iter()
+        .map(|drive| {
+            let letter = drive_letter(Path::new(&drive.root));
+            let reclaimable = rows
+                .iter()
+                .filter(|r| r.checked)
+                .flat_map(|r| &r.drive_bytes)
+                .filter(|(l, _)| Some(*l) == letter)
+                .map(|(_, bytes)| bytes)
+                .sum();
+            DriveGauge {
+                drive: drive.clone(),
+                reclaimable,
+            }
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy)]
 struct WindowControls {
     btn_scan: HWND,
     btn_clean: HWND,
@@ -159,225 +395,77 @@ struct WindowControls {
     btn_theme: HWND,
     lbl_radar: HWND,
     cmb_radar: HWND,
+    gauges: HWND,
+    lbl_filter: HWND,
+    edt_filter: HWND,
+    cmb_filter: HWND,
     listview: HWND,
+    activity: HWND,
     progress: HWND,
     log: HWND,
     statusbar: HWND,
 }
 
-impl Default for WindowControls {
-    fn default() -> Self {
-        Self {
-            btn_scan: null_mut(),
-            btn_clean: null_mut(),
-            btn_radar: null_mut(),
-            chk_dry_run: null_mut(),
-            btn_admin: null_mut(),
-            btn_sel_t1: null_mut(),
-            btn_sel_none: null_mut(),
-            btn_ignore: null_mut(),
-            btn_wsl: null_mut(),
-            btn_theme: null_mut(),
-            lbl_radar: null_mut(),
-            cmb_radar: null_mut(),
-            listview: null_mut(),
-            progress: null_mut(),
-            log: null_mut(),
-            statusbar: null_mut(),
-        }
-    }
-}
-
+/// Window procedures are re-entered while a Win32 call is active (notifications, nested message
+/// loops of dialogs and menus). All mutable state is therefore behind `Cell`/`RefCell`, and no
+/// mutable borrow may be held across a Win32 call.
 struct WindowState {
     ctx: UserContext,
     exe_dir: Option<PathBuf>,
     state_dir: PathBuf,
-    ignore_list: HashSet<String>,
-    covered_paths: HashSet<String>,
-    rows: Vec<UiRow>,
-    controls: WindowControls,
-    font: HFONT,
+    enumeration_engine: &'static str,
+    theme: Theme,
     icon_big: HICON,
     icon_small: HICON,
-    dark_mode: bool,
-    dark_bg_brush: HBRUSH,
-    dark_surface_brush: HBRUSH,
-    sort_col: Option<usize>,
-    sort_asc: bool,
-    dpi: u32,
+    hwnd: Cell<HWND>,
+    controls: Cell<Option<WindowControls>>,
+    font: Cell<HFONT>,
+    dpi: Cell<u32>,
+    ignore_list: RefCell<HashSet<String>>,
+    covered_paths: RefCell<HashSet<String>>,
+    wsl_reports: RefCell<Vec<WslDiskReport>>,
+    rows: RefCell<Vec<UiRow>>,
+    visible_indices: RefCell<Vec<usize>>,
+    next_uid: Cell<u64>,
+    filter: RefCell<RowFilter>,
+    sort: Cell<Option<SortOrder>>,
+    bar_scale: Cell<BarScale>,
+    drives: RefCell<Option<Vec<DriveSpaceInfo>>>,
+    tree: TreePanel,
+    operation: RefCell<Option<String>>,
+    tree_activity: RefCell<Option<String>>,
     events: Arc<Mutex<VecDeque<UiEvent>>>,
-    busy: bool,
-    updating_list: bool,
+    busy: Cell<bool>,
+    /// A live cleanup is deleting files, so the inspector must not open folders.
+    deleting: Cell<bool>,
+    updating_list: Cell<bool>,
 }
 
-fn to_wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-fn scale(px: i32, dpi: u32) -> i32 {
-    ((px as f64) * (dpi as f64) / 96.0).round() as i32
-}
-
-fn get_window_dpi(hwnd: HWND) -> u32 {
-    unsafe {
-        let hdc = GetDC(hwnd);
-        if hdc.is_null() {
-            return 96;
-        }
-        let dpi = GetDeviceCaps(hdc, LOGPIXELSY as i32);
-        ReleaseDC(hwnd, hdc);
-        if dpi > 0 {
-            dpi as u32
-        } else {
-            96
+impl Drop for WindowState {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.font.get().is_null() {
+                DeleteObject(self.font.get());
+            }
+            for icon in [self.icon_big, self.icon_small] {
+                if !icon.is_null() {
+                    DestroyIcon(icon);
+                }
+            }
         }
     }
 }
 
-fn state_image_mask(index: u32) -> u32 {
-    index << 12
-}
-
 pub fn run_gui(ctx: UserContext, exe_dir: Option<PathBuf>) -> i32 {
     unsafe {
-        let icc = INITCOMMONCONTROLSEX {
-            dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
-            dwICC: ICC_LISTVIEW_CLASSES | ICC_PROGRESS_CLASS | ICC_BAR_CLASSES | ICC_STANDARD_CLASSES,
+        let state = match create_main_window(ctx, exe_dir, theme::detect_system_dark_mode()) {
+            Ok(state) => state,
+            Err(text) => {
+                message_box(null_mut(), &text, "wgd Error", MB_OK | MB_ICONWARNING);
+                return 1;
+            }
         };
-        InitCommonControlsEx(&icc);
-
-        let hinstance: HINSTANCE = GetModuleHandleW(null());
-        let class_name = to_wide("WgdMainWindowClass");
-
-        let icon_big = LoadImageW(
-            hinstance,
-            1usize as *const u16,
-            IMAGE_ICON,
-            32,
-            32,
-            LR_DEFAULTCOLOR,
-        ) as HICON;
-        let icon_small = LoadImageW(
-            hinstance,
-            1usize as *const u16,
-            IMAGE_ICON,
-            16,
-            16,
-            LR_DEFAULTCOLOR,
-        ) as HICON;
-
-        let wc = WNDCLASSEXW {
-            cbSize: size_of::<WNDCLASSEXW>() as u32,
-            style: 0,
-            lpfnWndProc: Some(wnd_proc),
-            cbClsExtra: 0,
-            cbWndExtra: 0,
-            hInstance: hinstance,
-            hIcon: icon_big,
-            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
-            hbrBackground: ((COLOR_BTNFACE + 1) as isize) as HBRUSH,
-            lpszMenuName: null(),
-            lpszClassName: class_name.as_ptr(),
-            hIconSm: icon_small,
-        };
-
-        if RegisterClassExW(&wc) == 0 {
-            let err = GetLastError();
-            if !icon_big.is_null() {
-                DestroyIcon(icon_big);
-            }
-            if !icon_small.is_null() {
-                DestroyIcon(icon_small);
-            }
-            let msg = to_wide(&format!("Failed to register window class (error {err})."));
-            let title = to_wide("wgd Error");
-            MessageBoxW(null_mut(), msg.as_ptr(), title.as_ptr(), MB_OK | MB_ICONWARNING);
-            return 1;
-        }
-
-        let state_dir = UserState::resolve_state_dir(exe_dir.as_deref(), &ctx);
-        let ignore_list = UserState::load_ignore_list(&state_dir);
-        let dark_mode = detect_system_dark_mode();
-
-        let elev_label = if ctx.is_elevated {
-            "Administrator"
-        } else {
-            "Standard"
-        };
-        let window_title = to_wide(&format!(
-            "windows-gunk-decimator (wgd) v{} [{elev_label} | Profile: {}]",
-            env!("CARGO_PKG_VERSION"),
-            ctx.profile_display_name()
-        ));
-
-        let initial_state = Box::new(WindowState {
-            ctx,
-            exe_dir,
-            state_dir,
-            ignore_list,
-            covered_paths: HashSet::new(),
-            rows: Vec::new(),
-            controls: WindowControls::default(),
-            font: null_mut(),
-            icon_big,
-            icon_small,
-            dark_mode,
-            dark_bg_brush: null_mut(),
-            dark_surface_brush: null_mut(),
-            sort_col: None,
-            sort_asc: true,
-            dpi: 96,
-            events: Arc::new(Mutex::new(VecDeque::new())),
-            busy: false,
-            updating_list: false,
-        });
-        let state_ptr = Box::into_raw(initial_state);
-
-        let hwnd = CreateWindowExW(
-            0,
-            class_name.as_ptr(),
-            window_title.as_ptr(),
-            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            DEFAULT_WINDOW_WIDTH,
-            DEFAULT_WINDOW_HEIGHT,
-            null_mut(),
-            null_mut(),
-            hinstance,
-            state_ptr as *const c_void,
-        );
-
-        if hwnd.is_null() {
-            // WM_CREATE never ran or failed before storing state; reclaim if still unset.
-            let _ = Box::from_raw(state_ptr);
-            UnregisterClassW(class_name.as_ptr(), hinstance);
-            if !icon_big.is_null() {
-                DestroyIcon(icon_big);
-            }
-            if !icon_small.is_null() {
-                DestroyIcon(icon_small);
-            }
-            let err = GetLastError();
-            let msg = to_wide(&format!("Failed to create main window (error {err})."));
-            let title = to_wide("wgd Error");
-            MessageBoxW(null_mut(), msg.as_ptr(), title.as_ptr(), MB_OK | MB_ICONWARNING);
-            return 1;
-        }
-
-        // Resize initial window for DPI if higher than 96 DPI.
-        let dpi = get_window_dpi(hwnd);
-        if dpi != 96 {
-            MoveWindow(
-                hwnd,
-                100,
-                100,
-                scale(DEFAULT_WINDOW_WIDTH, dpi),
-                scale(DEFAULT_WINDOW_HEIGHT, dpi),
-                1,
-            );
-        }
-
+        let hwnd = state.hwnd.get();
         ShowWindow(hwnd, SW_SHOWNORMAL);
         UpdateWindow(hwnd);
 
@@ -387,29 +475,223 @@ pub fn run_gui(ctx: UserContext, exe_dir: Option<PathBuf>) -> i32 {
             if ret == 0 || ret == -1 {
                 break;
             }
+            // A multiline EDIT under IsDialogMessage closes its parent when Escape is pressed.
+            let escape_in_log = msg.message == WM_KEYDOWN
+                && msg.wParam == VK_ESCAPE as WPARAM
+                && state.controls.get().is_some_and(|c| c.log == msg.hwnd);
+            if escape_in_log || IsDialogMessageW(hwnd, &msg) != 0 {
+                continue;
+            }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-
-        UnregisterClassW(class_name.as_ptr(), hinstance);
-        if !icon_big.is_null() {
-            DestroyIcon(icon_big);
-        }
-        if !icon_small.is_null() {
-            DestroyIcon(icon_small);
-        }
-
         msg.wParam as i32
     }
 }
 
-unsafe fn get_state(hwnd: HWND) -> Option<&'static mut WindowState> {
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowState;
-    if ptr.is_null() {
-        None
+/// Creates the hidden main window. The window holds its own reference to the returned state.
+unsafe fn create_main_window(
+    ctx: UserContext,
+    exe_dir: Option<PathBuf>,
+    dark: bool,
+) -> Result<Rc<WindowState>, String> {
+    let icc = INITCOMMONCONTROLSEX {
+        dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
+        dwICC: ICC_LISTVIEW_CLASSES
+            | ICC_TREEVIEW_CLASSES
+            | ICC_PROGRESS_CLASS
+            | ICC_BAR_CLASSES
+            | ICC_STANDARD_CLASSES,
+    };
+    InitCommonControlsEx(&icc);
+
+    let hinstance = win::instance();
+    let class_name = to_wide(WINDOW_CLASS);
+    let mut wc: WNDCLASSEXW = std::mem::zeroed();
+    wc.cbSize = size_of::<WNDCLASSEXW>() as u32;
+    wc.lpfnWndProc = Some(wnd_proc);
+    wc.hInstance = hinstance;
+    wc.hCursor = LoadCursorW(null_mut(), IDC_ARROW);
+    wc.lpszClassName = class_name.as_ptr();
+    // A failure here also makes CreateWindowExW fail, which is reported below.
+    RegisterClassExW(&wc);
+
+    let load_icon = |size| {
+        LoadImageW(
+            hinstance,
+            std::ptr::without_provenance(1),
+            IMAGE_ICON,
+            size,
+            size,
+            LR_DEFAULTCOLOR,
+        ) as HICON
+    };
+    let state_dir = UserState::resolve_state_dir(exe_dir.as_deref(), &ctx);
+    let ignore_list = UserState::load_ignore_list(&state_dir);
+    let enumeration_engine = if read_dir_nt(&ctx.user_profile).is_ok() {
+        "NtQueryDirectoryFileEx"
     } else {
-        Some(&mut *ptr)
+        "FindFirstFileExW"
+    };
+    let title = to_wide(&format!(
+        "windows-gunk-decimator (wgd) v{} [{} | Profile: {}]",
+        env!("CARGO_PKG_VERSION"),
+        if ctx.is_elevated {
+            "Administrator"
+        } else {
+            "Standard"
+        },
+        ctx.profile_display_name()
+    ));
+
+    let state = Rc::new(WindowState {
+        ctx,
+        exe_dir,
+        state_dir,
+        enumeration_engine,
+        theme: Theme::new(dark),
+        icon_big: load_icon(32),
+        icon_small: load_icon(16),
+        hwnd: Cell::new(null_mut()),
+        controls: Cell::new(None),
+        font: Cell::new(null_mut()),
+        dpi: Cell::new(96),
+        ignore_list: RefCell::new(ignore_list),
+        covered_paths: RefCell::default(),
+        wsl_reports: RefCell::default(),
+        rows: RefCell::default(),
+        visible_indices: RefCell::default(),
+        next_uid: Cell::new(1),
+        filter: RefCell::default(),
+        sort: Cell::new(None),
+        bar_scale: Cell::default(),
+        drives: RefCell::default(),
+        tree: TreePanel::new(),
+        operation: RefCell::default(),
+        tree_activity: RefCell::default(),
+        events: Arc::default(),
+        busy: Cell::new(false),
+        deleting: Cell::new(false),
+        updating_list: Cell::new(false),
+    });
+
+    let menu = create_menu_bar();
+    let hwnd = CreateWindowExW(
+        0,
+        class_name.as_ptr(),
+        title.as_ptr(),
+        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+        CW_USEDEFAULT,
+        CW_USEDEFAULT,
+        DEFAULT_WINDOW_WIDTH,
+        DEFAULT_WINDOW_HEIGHT,
+        null_mut(),
+        menu,
+        hinstance,
+        Rc::as_ptr(&state) as *const c_void,
+    );
+    if hwnd.is_null() {
+        let err = GetLastError();
+        DestroyMenu(menu);
+        return Err(format!("Failed to create main window (error {err})."));
     }
+
+    let mut rc: RECT = std::mem::zeroed();
+    GetWindowRect(hwnd, &mut rc);
+    let bounds = fit_into(
+        work_area(hwnd),
+        rc.left,
+        rc.top,
+        scale(DEFAULT_WINDOW_WIDTH, state.dpi.get()),
+        scale(DEFAULT_WINDOW_HEIGHT, state.dpi.get()),
+    );
+    SetWindowPos(
+        hwnd,
+        null_mut(),
+        bounds.left,
+        bounds.top,
+        bounds.right - bounds.left,
+        bounds.bottom - bounds.top,
+        SWP_NOZORDER | SWP_NOACTIVATE,
+    );
+    Ok(state)
+}
+
+unsafe fn append_menu_item(menu: HMENU, id: usize, label: &str) {
+    let wide = to_wide(label);
+    AppendMenuW(menu, MF_STRING, id, wide.as_ptr());
+}
+
+/// Items with id 0 are separators.
+unsafe fn append_submenu(bar: HMENU, label: &str, items: &[(usize, &str)]) {
+    let popup = CreatePopupMenu();
+    for &(id, text) in items {
+        if id == 0 {
+            AppendMenuW(popup, MF_SEPARATOR, 0, null());
+        } else {
+            append_menu_item(popup, id, text);
+        }
+    }
+    let wide = to_wide(label);
+    AppendMenuW(bar, MF_POPUP, popup as usize, wide.as_ptr());
+}
+
+/// Submenus belong to the bar, and the bar is destroyed together with its window.
+unsafe fn create_menu_bar() -> HMENU {
+    let bar = CreateMenu();
+    append_submenu(
+        bar,
+        "&File",
+        &[
+            (IDC_BTN_SCAN, "&Scan"),
+            (IDC_BTN_RADAR, "Run Large Folder &Radar"),
+            (IDM_IMPORT_RULES, "&Import && Audit Rule Pack..."),
+            (0, ""),
+            (IDM_EXIT, "E&xit"),
+        ],
+    );
+    append_submenu(
+        bar,
+        "&Tools",
+        &[
+            (IDM_IGNORE_LIST, "&Ignore List && Overrides..."),
+            (IDM_HISTORY, "Cleanup &History..."),
+            (
+                IDM_WSL_ASSISTANT,
+                "WSL VHDX &Repack Assistant (Read-Only)...",
+            ),
+            (IDC_BTN_WSL, "&Opt-In WSL Cache Cleanup..."),
+        ],
+    );
+    append_submenu(
+        bar,
+        "&View",
+        &[
+            (IDM_TOGGLE_TREE, "Toggle &Directory Tree Panel"),
+            (IDC_BTN_THEME, "Toggle Dark/Light &Theme"),
+            (IDM_REFRESH_DRIVES, "&Refresh Drive Gauges"),
+        ],
+    );
+    append_submenu(
+        bar,
+        "&Help",
+        &[
+            (IDM_AUDIT_EMBEDDED, "Audit &Embedded Rules"),
+            (IDM_ABOUT, "&About wgd"),
+        ],
+    );
+    bar
+}
+
+/// Returns a counted reference, so the state outlives the window if a nested message loop
+/// destroys it.
+unsafe fn get_state(hwnd: HWND) -> Option<Rc<WindowState>> {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WindowState;
+    if ptr.is_null() {
+        return None;
+    }
+    Rc::increment_strong_count(ptr);
+    Some(Rc::from_raw(ptr))
 }
 
 unsafe extern "system" fn wnd_proc(
@@ -418,1955 +700,1761 @@ unsafe extern "system" fn wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    match msg {
-        WM_CREATE => {
-            let cs = &*(lparam as *const CREATESTRUCTW);
-            let state_ptr = cs.lpCreateParams as *mut WindowState;
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
-            let state = &mut *state_ptr;
-            on_create(hwnd, state);
-            0
-        }
-        WM_GETMINMAXINFO => {
-            let mmi = &mut *(lparam as *mut MINMAXINFO);
-            let dpi = get_state(hwnd).map(|s| s.dpi).unwrap_or(96);
-            mmi.ptMinTrackSize.x = scale(MIN_WINDOW_WIDTH, dpi);
-            mmi.ptMinTrackSize.y = scale(MIN_WINDOW_HEIGHT, dpi);
-            0
-        }
-        WM_SIZE => {
-            if let Some(state) = get_state(hwnd) {
-                let width = (lparam & 0xFFFF) as i16 as i32;
-                let height = ((lparam >> 16) & 0xFFFF) as i16 as i32;
-                layout_controls(state, width, height);
+    if msg == WM_CREATE {
+        let create = &*(lparam as *const CREATESTRUCTW);
+        let ptr = create.lpCreateParams as *const WindowState;
+        Rc::increment_strong_count(ptr);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
+    }
+    match get_state(hwnd) {
+        Some(state) => state.handle_message(hwnd, msg, wparam, lparam),
+        None => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+impl WindowState {
+    unsafe fn handle_message(
+        &self,
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match msg {
+            WM_CREATE => {
+                self.on_create(hwnd);
+                0
             }
-            0
-        }
-        WM_COMMAND => {
-            if let Some(state) = get_state(hwnd) {
-                let id = (wparam & 0xFFFF) as usize;
-                let code = ((wparam >> 16) & 0xFFFF) as u16;
-                if code == BN_CLICKED {
-                    on_button_click(hwnd, state, id);
+            WM_GETMINMAXINFO => {
+                let info = &mut *(lparam as *mut MINMAXINFO);
+                let dpi = self.dpi.get();
+                // On a small screen with high scaling, the window must still fit.
+                let min = fit_into(
+                    work_area(hwnd),
+                    0,
+                    0,
+                    scale(MIN_WINDOW_WIDTH, dpi),
+                    scale(MIN_WINDOW_HEIGHT, dpi),
+                );
+                info.ptMinTrackSize.x = min.right - min.left;
+                info.ptMinTrackSize.y = min.bottom - min.top;
+                0
+            }
+            WM_SIZE => {
+                self.layout();
+                0
+            }
+            WM_DPICHANGED => {
+                self.on_dpi_changed((wparam & 0xFFFF) as u32, &*(lparam as *const RECT));
+                0
+            }
+            WM_COMMAND => {
+                let id = wparam & 0xFFFF;
+                let code = ((wparam >> 16) & 0xFFFF) as u32;
+                match (id, code) {
+                    (IDC_EDT_FILTER, EN_CHANGE) | (IDC_CMB_FILTER, CBN_SELCHANGE) => {
+                        self.on_filter_changed()
+                    }
+                    // Buttons and menu items both report code 0.
+                    (_, 0) => self.on_command(id),
+                    _ => {}
                 }
+                0
             }
-            0
-        }
-        WM_NOTIFY => {
-            if let Some(state) = get_state(hwnd) {
-                let hdr = &*(lparam as *const NMHDR);
-                if hdr.idFrom == IDC_LISTVIEW {
-                    on_listview_notify(hwnd, state, hdr.code, lparam);
-                }
+            WM_NOTIFY => self.on_notify(lparam),
+            WM_DRAWITEM => {
+                self.on_draw_item(&*(lparam as *const DRAWITEMSTRUCT));
+                1
             }
-            0
-        }
-        WM_APP_WORKER_EVENT => {
-            if let Some(state) = get_state(hwnd) {
-                drain_worker_events(state);
+            WM_APP_WORKER_EVENT => {
+                self.drain_worker_events();
+                0
             }
-            0
-        }
-        WM_CLOSE => {
-            if let Some(state) = get_state(hwnd) {
-                if state.busy {
-                    let text = to_wide(
-                        "An operation is currently running in the background.\n\nExit anyway?",
-                    );
-                    let title = to_wide("Operation in Progress");
-                    let resp = MessageBoxW(
+            WM_CLOSE => {
+                let confirmed = !self.busy.get()
+                    || message_box(
                         hwnd,
-                        text.as_ptr(),
-                        title.as_ptr(),
+                        "An operation is currently running in the background.\n\nExit anyway?",
+                        "Operation in Progress",
                         MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
-                    );
-                    if resp != IDYES {
-                        return 0;
-                    }
+                    ) == IDYES;
+                if confirmed {
+                    DestroyWindow(hwnd);
+                }
+                0
+            }
+            WM_ERASEBKGND => {
+                self.theme.erase_background(hwnd, wparam as HDC);
+                1
+            }
+            WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORBTN | WM_CTLCOLORLISTBOX => self
+                .theme
+                .control_color(msg, wparam as HDC, lparam as HWND)
+                .unwrap_or_else(|| DefWindowProcW(hwnd, msg, wparam, lparam)),
+            theme::WM_UAHDRAWMENU | theme::WM_UAHDRAWMENUITEM => {
+                if theme::paint_menu_bar(&self.theme, hwnd, msg, lparam) {
+                    0
+                } else {
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
                 }
             }
-            DestroyWindow(hwnd);
-            0
-        }
-        WM_ERASEBKGND => {
-            if let Some(state) = get_state(hwnd) {
-                if state.dark_mode && !state.dark_bg_brush.is_null() {
-                    let hdc = wparam as HDC;
-                    let mut rc: RECT = std::mem::zeroed();
-                    GetClientRect(hwnd, &mut rc);
-                    FillRect(hdc, &rc, state.dark_bg_brush);
-                    return 1;
-                }
+            WM_NCPAINT | WM_NCACTIVATE => {
+                let result = DefWindowProcW(hwnd, msg, wparam, lparam);
+                theme::paint_menu_separator(&self.theme, hwnd);
+                result
             }
-            DefWindowProcW(hwnd, msg, wparam, lparam)
-        }
-        WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => {
-            if let Some(state) = get_state(hwnd) {
-                if state.dark_mode && !state.dark_bg_brush.is_null() && !state.dark_surface_brush.is_null() {
-                    let hdc = wparam as HDC;
-                    let ctrl = lparam as HWND;
-                    SetTextColor(hdc, DARK_TEXT);
-                    if ctrl == state.controls.log {
-                        SetBkColor(hdc, DARK_SURFACE);
-                        return state.dark_surface_brush as LRESULT;
-                    }
-                    SetBkColor(hdc, DARK_BG);
-                    return state.dark_bg_brush as LRESULT;
-                }
+            WM_DESTROY => {
+                PostQuitMessage(0);
+                0
             }
-            DefWindowProcW(hwnd, msg, wparam, lparam)
-        }
-        WM_CTLCOLORBTN => {
-            if let Some(state) = get_state(hwnd) {
-                if state.dark_mode && !state.dark_bg_brush.is_null() {
-                    let hdc = wparam as HDC;
-                    SetTextColor(hdc, DARK_TEXT);
-                    SetBkColor(hdc, DARK_BG);
-                    return state.dark_bg_brush as LRESULT;
-                }
+            WM_NCDESTROY => {
+                let ptr = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *const WindowState;
+                // Releases the reference taken in WM_CREATE; the caller still holds another one.
+                Rc::decrement_strong_count(ptr);
+                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
-            DefWindowProcW(hwnd, msg, wparam, lparam)
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
-        WM_CTLCOLORLISTBOX => {
-            if let Some(state) = get_state(hwnd) {
-                if state.dark_mode && !state.dark_surface_brush.is_null() {
-                    let hdc = wparam as HDC;
-                    SetTextColor(hdc, DARK_TEXT);
-                    SetBkColor(hdc, DARK_SURFACE);
-                    return state.dark_surface_brush as LRESULT;
-                }
-            }
-            DefWindowProcW(hwnd, msg, wparam, lparam)
-        }
-        WM_DESTROY => {
-            if let Some(state) = get_state(hwnd) {
-                if !state.font.is_null() {
-                    DeleteObject(state.font as *mut c_void);
-                    state.font = null_mut();
-                }
-                if !state.dark_bg_brush.is_null() {
-                    DeleteObject(state.dark_bg_brush as *mut c_void);
-                    state.dark_bg_brush = null_mut();
-                }
-                if !state.dark_surface_brush.is_null() {
-                    DeleteObject(state.dark_surface_brush as *mut c_void);
-                    state.dark_surface_brush = null_mut();
-                }
-            }
-            PostQuitMessage(0);
-            0
-        }
-        WM_NCDESTROY => {
-            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowState;
-            if !ptr.is_null() {
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                let _ = Box::from_raw(ptr);
-            }
-            DefWindowProcW(hwnd, msg, wparam, lparam)
-        }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
-}
 
-unsafe fn create_control(
-    class_name: *const u16,
-    text: &str,
-    style: u32,
-    ex_style: u32,
-    parent: HWND,
-    id: usize,
-    hinstance: HINSTANCE,
-    font: HFONT,
-) -> HWND {
-    let wide_text = to_wide(text);
-    let hwnd = CreateWindowExW(
-        ex_style,
-        class_name,
-        wide_text.as_ptr(),
-        style,
-        0,
-        0,
-        10,
-        10,
-        parent,
-        id as *mut c_void,
-        hinstance,
-        null(),
-    );
-    if !hwnd.is_null() && !font.is_null() {
-        SendMessageW(hwnd, WM_SETFONT, font as WPARAM, 1);
+    fn controls(&self) -> WindowControls {
+        self.controls.get().expect("controls exist after WM_CREATE")
     }
-    hwnd
-}
 
-unsafe fn on_create(hwnd: HWND, state: &mut WindowState) {
-    let hinstance: HINSTANCE = GetModuleHandleW(null());
-    state.dpi = get_window_dpi(hwnd);
-
-    if !state.icon_big.is_null() {
-        SendMessageW(hwnd, WM_SETICON, ICON_BIG as WPARAM, state.icon_big as LPARAM);
+    fn queue(&self) -> WorkerQueue {
+        WorkerQueue {
+            events: Arc::clone(&self.events),
+            hwnd: self.hwnd.get() as isize,
+        }
     }
-    if !state.icon_small.is_null() {
+
+    unsafe fn on_create(&self, hwnd: HWND) {
+        self.hwnd.set(hwnd);
+        self.dpi.set(window_dpi(hwnd));
+        self.font.set(win::create_ui_font(self.dpi.get()));
+        SendMessageW(
+            hwnd,
+            WM_SETICON,
+            ICON_BIG as WPARAM,
+            self.icon_big as LPARAM,
+        );
         SendMessageW(
             hwnd,
             WM_SETICON,
             ICON_SMALL as WPARAM,
-            state.icon_small as LPARAM,
+            self.icon_small as LPARAM,
+        );
+
+        self.controls.set(Some(self.create_controls(hwnd)));
+        self.init_controls();
+        self.layout();
+        self.theme.apply(hwnd);
+        self.sync_theme_label();
+        self.update_totals();
+        self.update_activity();
+        self.refresh_drives();
+        self.log_welcome();
+    }
+
+    /// Creation order is also the keyboard tab order.
+    unsafe fn create_controls(&self, hwnd: HWND) -> WindowControls {
+        let make = |class: &str, text: &str, style: u32, id: usize| {
+            create_control(
+                class,
+                text,
+                WS_CHILD | WS_VISIBLE | style,
+                hwnd,
+                id,
+                self.font.get(),
+            )
+        };
+        let push = |text: &str, id: usize| make("BUTTON", text, WS_TABSTOP, id);
+        let combo_style = WS_TABSTOP | WS_VSCROLL;
+        let admin_label = if self.ctx.is_elevated {
+            "Admin Active"
+        } else {
+            "Restart as Admin"
+        };
+
+        let btn_scan = push("Scan", IDC_BTN_SCAN);
+        let btn_clean = push("Clean Selected", IDC_BTN_CLEAN);
+        let btn_radar = push("Large Folder Radar", IDC_BTN_RADAR);
+        let chk_dry_run = make(
+            "BUTTON",
+            "Dry Run (Preview)",
+            WS_TABSTOP | BS_AUTOCHECKBOX as u32,
+            IDC_CHK_DRY_RUN,
+        );
+        let btn_admin = push(admin_label, IDC_BTN_ADMIN);
+        let btn_sel_t1 = push("Select Tier 1", IDC_BTN_SEL_T1);
+        let btn_sel_none = push("Select None", IDC_BTN_SEL_NONE);
+        let btn_ignore = push("Ignore Selected", IDC_BTN_IGNORE);
+        let btn_wsl = push("WSL Cleanup...", IDC_BTN_WSL);
+        let btn_theme = push("", IDC_BTN_THEME);
+        let lbl_radar = make("STATIC", "Radar Root:", SS_CENTERIMAGE, IDC_LBL_RADAR);
+        let cmb_radar = make(
+            "COMBOBOX",
+            "",
+            combo_style | (CBS_DROPDOWN | CBS_AUTOHSCROLL) as u32,
+            IDC_CMB_RADAR,
+        );
+        let gauges = make("STATIC", "", SS_OWNERDRAW, IDC_GAUGES);
+        let lbl_filter = make("STATIC", "Filter:", SS_CENTERIMAGE, IDC_LBL_FILTER);
+        let edt_filter = make(
+            "EDIT",
+            "",
+            WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32,
+            IDC_EDT_FILTER,
+        );
+        let cmb_filter = make(
+            "COMBOBOX",
+            "",
+            combo_style | CBS_DROPDOWNLIST as u32,
+            IDC_CMB_FILTER,
+        );
+        let listview = make(
+            "SysListView32",
+            "",
+            WS_BORDER | WS_TABSTOP | LVS_REPORT | LVS_SHOWSELALWAYS,
+            IDC_LISTVIEW,
+        );
+        self.tree.create(hwnd, self.font.get());
+        let activity = make(
+            "STATIC",
+            "",
+            SS_CENTERIMAGE | SS_ENDELLIPSIS | SS_NOPREFIX,
+            IDC_ACTIVITY,
+        );
+        let progress = make("msctls_progress32", "", 0, IDC_PROGRESS);
+        let log = make(
+            "EDIT",
+            "",
+            WS_BORDER | WS_VSCROLL | (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32,
+            IDC_LOG,
+        );
+        let statusbar = make("msctls_statusbar32", "", SBARS_SIZEGRIP, IDC_STATUSBAR);
+
+        WindowControls {
+            btn_scan,
+            btn_clean,
+            btn_radar,
+            chk_dry_run,
+            btn_admin,
+            btn_sel_t1,
+            btn_sel_none,
+            btn_ignore,
+            btn_wsl,
+            btn_theme,
+            lbl_radar,
+            cmb_radar,
+            gauges,
+            lbl_filter,
+            edt_filter,
+            cmb_filter,
+            listview,
+            activity,
+            progress,
+            log,
+            statusbar,
+        }
+    }
+
+    unsafe fn init_controls(&self) {
+        let c = self.controls();
+        // Dry Run is checked by default for safety.
+        SendMessageW(c.chk_dry_run, BM_SETCHECK, BST_CHECKED as WPARAM, 0);
+        if self.ctx.is_elevated {
+            EnableWindow(c.btn_admin, 0);
+        } else {
+            SendMessageW(c.btn_admin, BCM_SETSHIELD, 0, 1);
+        }
+
+        let mut roots = vec![
+            self.ctx.user_profile.to_string_lossy().into_owned(),
+            r"C:\".to_string(),
+        ];
+        if Path::new(r"D:\").exists() {
+            roots.push(r"D:\".to_string());
+        }
+        fill_combo(c.cmb_radar, roots.iter().map(String::as_str));
+        fill_combo(c.cmb_filter, ROW_KINDS.iter().map(|(label, _)| *label));
+        let cue = to_wide("Name, category, or path");
+        SendMessageW(c.edt_filter, EM_SETCUEBANNER, 1, cue.as_ptr() as LPARAM);
+
+        let ex_style = LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER;
+        SendMessageW(
+            c.listview,
+            LVM_SETEXTENDEDLISTVIEWSTYLE,
+            ex_style as WPARAM,
+            ex_style as LPARAM,
+        );
+        for (index, (title, width, format)) in COLUMNS.iter().enumerate() {
+            let mut title = to_wide(title);
+            let mut column: LVCOLUMNW = std::mem::zeroed();
+            column.mask = LVCF_FMT | LVCF_WIDTH | LVCF_TEXT;
+            column.fmt = *format;
+            column.cx = scale(*width, self.dpi.get());
+            column.pszText = title.as_mut_ptr();
+            column.iSubItem = index as i32;
+            SendMessageW(
+                c.listview,
+                LVM_INSERTCOLUMNW,
+                index as WPARAM,
+                &column as *const _ as LPARAM,
+            );
+        }
+        custom_draw::install_header_colors(c.listview, &self.theme);
+        custom_draw::install_status_bar_colors(c.statusbar, &self.theme);
+
+        SendMessageW(c.progress, PBM_SETRANGE32, 0, 100);
+        // The default limit of 32 KB also applies to appended log lines.
+        SendMessageW(c.log, EM_SETLIMITTEXT, 0x7FFF_FFFE, 0);
+    }
+
+    unsafe fn log_welcome(&self) {
+        self.log(&format!(
+            "Welcome to windows-gunk-decimator (wgd) v{} [{} | Profile: {} | Theme: {}].",
+            env!("CARGO_PKG_VERSION"),
+            self.privilege_label(),
+            self.ctx.user_profile.display(),
+            self.theme.label()
+        ));
+        self.log(
+            "Safety active: Hard Blocklist enforced. Dry Run (Preview) is checked by default. Nothing is deleted automatically.",
+        );
+        self.log(&format!(
+            "State dir: {} ({} ignored path(s) loaded). Click [Scan] to inspect reclaimable space.",
+            self.state_dir.display(),
+            self.ignore_list.borrow().len()
+        ));
+    }
+
+    fn privilege_label(&self) -> &'static str {
+        if self.ctx.is_elevated {
+            "Administrator"
+        } else {
+            "Standard User"
+        }
+    }
+
+    unsafe fn on_dpi_changed(&self, dpi: u32, bounds: &RECT) {
+        let old_font = self.font.replace(win::create_ui_font(dpi));
+        self.dpi.set(dpi);
+        let hwnd = self.hwnd.get();
+        EnumChildWindows(hwnd, Some(apply_font), self.font.get() as LPARAM);
+        DeleteObject(old_font);
+        for (index, (_, width, _)) in COLUMNS.iter().enumerate() {
+            SendMessageW(
+                self.controls().listview,
+                LVM_SETCOLUMNWIDTH,
+                index,
+                scale(*width, dpi) as LPARAM,
+            );
+        }
+        SetWindowPos(
+            hwnd,
+            null_mut(),
+            bounds.left,
+            bounds.top,
+            bounds.right - bounds.left,
+            bounds.bottom - bounds.top,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        self.layout();
+    }
+
+    unsafe fn layout(&self) {
+        let Some(c) = self.controls.get() else {
+            return;
+        };
+        let mut client: RECT = std::mem::zeroed();
+        GetClientRect(self.hwnd.get(), &mut client);
+        let (width, height) = (client.right, client.bottom);
+        if width <= 0 || height <= 0 {
+            return;
+        }
+        let dpi = self.dpi.get();
+        let px = |v: i32| scale(v, dpi);
+        let (margin, gap, row_h) = (px(10), px(6), px(28));
+        let inner_w = (width - 2 * margin).max(px(100));
+
+        // The status bar positions itself; its height is needed for the rows above it.
+        SendMessageW(c.statusbar, WM_SIZE, 0, 0);
+        let mut status_rc: RECT = std::mem::zeroed();
+        GetWindowRect(c.statusbar, &mut status_rc);
+        let status_h = status_rc.bottom - status_rc.top;
+        let parts: [i32; STATUS_PARTS] = [width * 28 / 100, width * 78 / 100, -1];
+        SendMessageW(
+            c.statusbar,
+            SB_SETPARTS,
+            STATUS_PARTS,
+            parts.as_ptr() as LPARAM,
+        );
+
+        let place_row = |y: i32, items: &[(HWND, i32)]| {
+            let mut x = margin;
+            for &(control, w) in items {
+                place(control, x, y, px(w), row_h);
+                x += px(w) + gap;
+            }
+            x
+        };
+
+        let mut y = margin;
+        let row1_end = place_row(
+            y,
+            &[
+                (c.btn_scan, 88),
+                (c.btn_clean, 120),
+                (c.btn_radar, 142),
+                (c.chk_dry_run, 144),
+            ],
+        );
+        let admin_w = px(146);
+        let admin_x = (width - margin - admin_w).max(row1_end);
+        place(c.btn_admin, admin_x, y, admin_w, row_h);
+
+        y += row_h + gap;
+        let radar_x = place_row(
+            y,
+            &[
+                (c.btn_sel_t1, 86),
+                (c.btn_sel_none, 80),
+                (c.btn_ignore, 100),
+                (c.btn_wsl, 104),
+                (c.btn_theme, 92),
+                (c.lbl_radar, 68),
+            ],
+        );
+        let radar_w = (width - margin - radar_x).max(px(120));
+        // The height of a combo box includes its open drop-down list.
+        place(c.cmb_radar, radar_x, y + px(2), radar_w, px(180));
+        // Resizing an editable combo box selects its whole text.
+        SendMessageW(c.cmb_radar, CB_SETEDITSEL, 0, 0);
+
+        y += row_h + gap;
+        let drive_count = self.drives.borrow().as_ref().map_or(1, Vec::len);
+        let gauges_h = custom_draw::gauge_strip_height(drive_count, inner_w, dpi);
+        place(c.gauges, margin, y, inner_w, gauges_h);
+        custom_draw::redraw(c.gauges);
+        y += gauges_h + gap;
+
+        let mut window_rc: RECT = std::mem::zeroed();
+        GetWindowRect(self.hwnd.get(), &mut window_rc);
+        let wide_window = window_rc.right - window_rc.left >= px(TREE_MIN_WINDOW_WIDTH);
+        let show_tree = self.tree.update_visibility(wide_window);
+        let tree_w = if show_tree {
+            (inner_w * 32 / 100).max(px(260))
+        } else {
+            0
+        };
+        let list_w = if show_tree {
+            inner_w - tree_w - gap
+        } else {
+            inner_w
+        };
+        let tree_x = margin + list_w + gap;
+        let check = if show_tree { MF_CHECKED } else { MF_UNCHECKED };
+        CheckMenuItem(GetMenu(self.hwnd.get()), IDM_TOGGLE_TREE as u32, check);
+
+        let filter_h = px(24);
+        let label_w = px(40);
+        let kind_w = px(150);
+        place(c.lbl_filter, margin, y, label_w, filter_h);
+        let edit_x = margin + label_w;
+        let edit_w = (list_w - label_w - kind_w - gap).clamp(px(80), px(360));
+        place(c.edt_filter, edit_x, y, edit_w, filter_h);
+        place(c.cmb_filter, edit_x + edit_w + gap, y, kind_w, px(200));
+        place(self.tree.header(), tree_x, y, tree_w, filter_h);
+        y += filter_h + gap;
+
+        let log_h = px(108);
+        let progress_h = px(12);
+        let activity_h = px(20);
+        let log_y = height - status_h - gap - log_h;
+        let progress_y = log_y - gap - progress_h;
+        let activity_y = progress_y - px(2) - activity_h;
+        place(c.log, margin, log_y, inner_w, log_h);
+        place(c.progress, margin, progress_y, inner_w, progress_h);
+        place(c.activity, margin, activity_y, inner_w, activity_h);
+
+        let content_h = (activity_y - px(2) - y).max(px(80));
+        place(c.listview, margin, y, list_w, content_h);
+        place(self.tree.tree(), tree_x, y, tree_w, content_h);
+
+        let fixed: i32 = COLUMNS[..COL_STATUS].iter().map(|(_, w, _)| px(*w)).sum();
+        let status_w = (list_w - fixed - px(24)).max(px(150));
+        SendMessageW(
+            c.listview,
+            LVM_SETCOLUMNWIDTH,
+            COL_STATUS,
+            status_w as LPARAM,
         );
     }
 
-    state.dark_bg_brush = CreateSolidBrush(DARK_BG);
-    state.dark_surface_brush = CreateSolidBrush(DARK_SURFACE);
-
-    // Create DPI-scaled Segoe UI 9pt font.
-    let font_height = -((9 * state.dpi as i32 + 36) / 72);
-    let face = to_wide("Segoe UI");
-    state.font = CreateFontW(
-        font_height,
-        0,
-        0,
-        0,
-        FW_NORMAL as i32,
-        0,
-        0,
-        0,
-        DEFAULT_CHARSET as u32,
-        OUT_DEFAULT_PRECIS as u32,
-        CLIP_DEFAULT_PRECIS as u32,
-        CLEARTYPE_QUALITY as u32,
-        (DEFAULT_PITCH | FF_DONTCARE) as u32,
-        face.as_ptr(),
-    );
-
-    let cls_button = to_wide("BUTTON");
-    let cls_static = to_wide("STATIC");
-    let cls_combobox = to_wide("COMBOBOX");
-    let cls_edit = to_wide("EDIT");
-
-    let base_btn = WS_CHILD | WS_VISIBLE | WS_TABSTOP;
-
-    // Row 1 controls
-    state.controls.btn_scan = create_control(
-        cls_button.as_ptr(),
-        "Scan",
-        base_btn,
-        0,
-        hwnd,
-        IDC_BTN_SCAN,
-        hinstance,
-        state.font,
-    );
-    state.controls.btn_clean = create_control(
-        cls_button.as_ptr(),
-        "Clean Selected",
-        base_btn,
-        0,
-        hwnd,
-        IDC_BTN_CLEAN,
-        hinstance,
-        state.font,
-    );
-    state.controls.btn_radar = create_control(
-        cls_button.as_ptr(),
-        "Large Folder Radar",
-        base_btn,
-        0,
-        hwnd,
-        IDC_BTN_RADAR,
-        hinstance,
-        state.font,
-    );
-    state.controls.chk_dry_run = create_control(
-        cls_button.as_ptr(),
-        "Dry Run (Preview)",
-        base_btn | BS_AUTOCHECKBOX as u32,
-        0,
-        hwnd,
-        IDC_CHK_DRY_RUN,
-        hinstance,
-        state.font,
-    );
-    // Dry Run is CHECKED by default for safety.
-    SendMessageW(
-        state.controls.chk_dry_run,
-        BM_SETCHECK,
-        BST_CHECKED as WPARAM,
-        0,
-    );
-
-    let admin_label = if state.ctx.is_elevated {
-        "Admin Active"
-    } else {
-        "Restart as Admin"
-    };
-    state.controls.btn_admin = create_control(
-        cls_button.as_ptr(),
-        admin_label,
-        base_btn,
-        0,
-        hwnd,
-        IDC_BTN_ADMIN,
-        hinstance,
-        state.font,
-    );
-    if state.ctx.is_elevated {
-        EnableWindow(state.controls.btn_admin, 0);
-    } else {
-        SendMessageW(state.controls.btn_admin, BCM_SETSHIELD, 0, 1);
-    }
-
-    // Row 2 controls
-    state.controls.btn_sel_t1 = create_control(
-        cls_button.as_ptr(),
-        "Select Tier 1",
-        base_btn,
-        0,
-        hwnd,
-        IDC_BTN_SEL_T1,
-        hinstance,
-        state.font,
-    );
-    state.controls.btn_sel_none = create_control(
-        cls_button.as_ptr(),
-        "Select None",
-        base_btn,
-        0,
-        hwnd,
-        IDC_BTN_SEL_NONE,
-        hinstance,
-        state.font,
-    );
-    state.controls.btn_ignore = create_control(
-        cls_button.as_ptr(),
-        "Ignore Selected",
-        base_btn,
-        0,
-        hwnd,
-        IDC_BTN_IGNORE,
-        hinstance,
-        state.font,
-    );
-    state.controls.btn_wsl = create_control(
-        cls_button.as_ptr(),
-        "WSL Cleanup...",
-        base_btn,
-        0,
-        hwnd,
-        IDC_BTN_WSL,
-        hinstance,
-        state.font,
-    );
-    let theme_label = if state.dark_mode {
-        "Theme: Dark"
-    } else {
-        "Theme: Light"
-    };
-    state.controls.btn_theme = create_control(
-        cls_button.as_ptr(),
-        theme_label,
-        base_btn,
-        0,
-        hwnd,
-        IDC_BTN_THEME,
-        hinstance,
-        state.font,
-    );
-    state.controls.lbl_radar = create_control(
-        cls_static.as_ptr(),
-        "Radar Root:",
-        WS_CHILD | WS_VISIBLE | 0x0000_0200, // SS_CENTERIMAGE
-        0,
-        hwnd,
-        IDC_LBL_RADAR,
-        hinstance,
-        state.font,
-    );
-    state.controls.cmb_radar = create_control(
-        cls_combobox.as_ptr(),
-        "",
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | (CBS_DROPDOWN as u32) | (CBS_AUTOHSCROLL as u32),
-        0,
-        hwnd,
-        IDC_CMB_RADAR,
-        hinstance,
-        state.font,
-    );
-    populate_radar_roots(state.controls.cmb_radar, &state.ctx);
-
-    // Main ListView
-    state.controls.listview = create_control(
-        WC_LISTVIEWW,
-        "",
-        WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | LVS_REPORT | LVS_SHOWSELALWAYS,
-        0,
-        hwnd,
-        IDC_LISTVIEW,
-        hinstance,
-        state.font,
-    );
-    let lv_ex = LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_GRIDLINES;
-    SendMessageW(
-        state.controls.listview,
-        LVM_SETEXTENDEDLISTVIEWSTYLE,
-        lv_ex as WPARAM,
-        lv_ex as LPARAM,
-    );
-    init_listview_columns(state.controls.listview, state.dpi);
-
-    // Progress bar
-    state.controls.progress = create_control(
-        PROGRESS_CLASSW,
-        "",
-        WS_CHILD | WS_VISIBLE,
-        0,
-        hwnd,
-        IDC_PROGRESS,
-        hinstance,
-        state.font,
-    );
-    SendMessageW(state.controls.progress, PBM_SETRANGE32, 0, 100);
-    SendMessageW(state.controls.progress, PBM_SETPOS, 0, 0);
-
-    // Multiline read-only log box
-    state.controls.log = create_control(
-        cls_edit.as_ptr(),
-        "",
-        WS_CHILD
-            | WS_VISIBLE
-            | WS_BORDER
-            | WS_VSCROLL
-            | (ES_MULTILINE as u32)
-            | (ES_READONLY as u32)
-            | (ES_AUTOVSCROLL as u32),
-        0,
-        hwnd,
-        IDC_LOG,
-        hinstance,
-        state.font,
-    );
-
-    // Status bar
-    state.controls.statusbar = create_control(
-        STATUSCLASSNAMEW,
-        "",
-        WS_CHILD | WS_VISIBLE | SBARS_SIZEGRIP,
-        0,
-        hwnd,
-        IDC_STATUSBAR,
-        hinstance,
-        state.font,
-    );
-
-    // Initial layout & theme
-    let mut rc: RECT = std::mem::zeroed();
-    GetClientRect(hwnd, &mut rc);
-    layout_controls(state, rc.right - rc.left, rc.bottom - rc.top);
-    apply_theme(hwnd, state);
-    update_status_bar(state);
-
-    // Startup safety/welcome banner (never scans or deletes automatically)
-    let priv_mode = if state.ctx.is_elevated {
-        "Administrator"
-    } else {
-        "Standard User"
-    };
-    append_log(
-        state.controls.log,
-        &format!(
-            "Welcome to windows-gunk-decimator (wgd) v{} [{priv_mode} | Profile: {} | Theme: {}].",
-            env!("CARGO_PKG_VERSION"),
-            state.ctx.user_profile.display(),
-            if state.dark_mode { "Dark" } else { "Light" }
-        ),
-    );
-    append_log(
-        state.controls.log,
-        "Safety active: Hard Blocklist enforced. Dry Run (Preview) is checked by default. Nothing is deleted automatically.",
-    );
-    append_log(
-        state.controls.log,
-        &format!(
-            "State dir: {} ({} ignored path(s) loaded). Click [Scan] to inspect reclaimable space.",
-            state.state_dir.display(),
-            state.ignore_list.len()
-        ),
-    );
-}
-
-unsafe fn populate_radar_roots(cmb: HWND, ctx: &UserContext) {
-    let profile_str = ctx.user_profile.to_string_lossy().into_owned();
-    let mut candidates = vec![profile_str, r"C:\".to_string()];
-    if Path::new(r"D:\").exists() {
-        candidates.push(r"D:\".to_string());
-    }
-    for root in &candidates {
-        let wide = to_wide(root);
-        SendMessageW(cmb, CB_ADDSTRING, 0, wide.as_ptr() as LPARAM);
-    }
-    SendMessageW(cmb, CB_SETCURSEL, 0, 0);
-}
-
-unsafe fn init_listview_columns(lv: HWND, dpi: u32) {
-    let cols: [(&str, i32, i32); 6] = [
-        ("Name", scale(270, dpi), LVCFMT_LEFT),
-        ("Tier", scale(52, dpi), LVCFMT_LEFT),
-        ("Category", scale(80, dpi), LVCFMT_LEFT),
-        ("Size", scale(90, dpi), LVCFMT_RIGHT),
-        ("Files", scale(72, dpi), LVCFMT_RIGHT),
-        ("Status / Notes", scale(360, dpi), LVCFMT_LEFT),
-    ];
-
-    for (idx, (title, width, fmt)) in cols.iter().enumerate() {
-        let mut wide = to_wide(title);
-        let col = LVCOLUMNW {
-            mask: LVCF_FMT | LVCF_WIDTH | LVCF_TEXT,
-            fmt: *fmt,
-            cx: *width,
-            pszText: wide.as_mut_ptr(),
-            cchTextMax: 0,
-            iSubItem: idx as i32,
-            iImage: 0,
-            iOrder: 0,
-            cxMin: 0,
-            cxDefault: 0,
-            cxIdeal: 0,
-        };
-        SendMessageW(lv, LVM_INSERTCOLUMNW, idx as WPARAM, &col as *const _ as LPARAM);
-    }
-}
-
-unsafe fn layout_controls(state: &WindowState, width: i32, height: i32) {
-    if width <= 0 || height <= 0 {
-        return;
-    }
-    let dpi = state.dpi;
-    let m = scale(10, dpi);
-    let g = scale(6, dpi);
-    let btn_h = scale(28, dpi);
-    let inner_w = (width - 2 * m).max(100);
-
-    // Status bar first so we know its exact height.
-    SendMessageW(state.controls.statusbar, WM_SIZE, 0, 0);
-    let mut sb_rc: RECT = std::mem::zeroed();
-    GetWindowRect(state.controls.statusbar, &mut sb_rc);
-    let sb_h = (sb_rc.bottom - sb_rc.top).max(scale(22, dpi));
-    let parts: [i32; 3] = [(width * 34) / 100, (width * 76) / 100, -1];
-    SendMessageW(
-        state.controls.statusbar,
-        SB_SETPARTS,
-        3,
-        parts.as_ptr() as LPARAM,
-    );
-
-    // Row 1: [Scan] [Clean Selected] [Large Folder Radar] [x] Dry Run (Preview) ... [Restart as Admin]
-    let y1 = m;
-    let mut x = m;
-    let w_scan = scale(88, dpi);
-    let w_clean = scale(120, dpi);
-    let w_radar = scale(142, dpi);
-    let w_dry = scale(140, dpi);
-    let w_admin = scale(146, dpi);
-
-    MoveWindow(state.controls.btn_scan, x, y1, w_scan, btn_h, 1);
-    x += w_scan + g;
-    MoveWindow(state.controls.btn_clean, x, y1, w_clean, btn_h, 1);
-    x += w_clean + g;
-    MoveWindow(state.controls.btn_radar, x, y1, w_radar, btn_h, 1);
-    x += w_radar + g + scale(4, dpi);
-    MoveWindow(state.controls.chk_dry_run, x, y1, w_dry, btn_h, 1);
-
-    let admin_x = (width - m - w_admin).max(x + w_dry + g);
-    MoveWindow(state.controls.btn_admin, admin_x, y1, w_admin, btn_h, 1);
-
-    // Row 2: [Select Tier 1] [Select None] [Ignore Selected] [WSL Cleanup...] [Theme: Dark]  Radar Root: [ComboBox...]
-    let y2 = y1 + btn_h + g;
-    let mut x2 = m;
-    let w_t1 = scale(86, dpi);
-    let w_none = scale(78, dpi);
-    let w_ign = scale(96, dpi);
-    let w_wsl = scale(104, dpi);
-    let w_theme = scale(92, dpi);
-    let w_lbl = scale(68, dpi);
-
-    MoveWindow(state.controls.btn_sel_t1, x2, y2, w_t1, btn_h, 1);
-    x2 += w_t1 + g;
-    MoveWindow(state.controls.btn_sel_none, x2, y2, w_none, btn_h, 1);
-    x2 += w_none + g;
-    MoveWindow(state.controls.btn_ignore, x2, y2, w_ign, btn_h, 1);
-    x2 += w_ign + g;
-    MoveWindow(state.controls.btn_wsl, x2, y2, w_wsl, btn_h, 1);
-    x2 += w_wsl + g;
-    MoveWindow(state.controls.btn_theme, x2, y2, w_theme, btn_h, 1);
-    x2 += w_theme + g + scale(4, dpi);
-    MoveWindow(state.controls.lbl_radar, x2, y2, w_lbl, btn_h, 1);
-    x2 += w_lbl + scale(2, dpi);
-    let cmb_w = (width - m - x2).max(scale(120, dpi));
-    // Give ComboBox extra height so its dropdown list renders cleanly.
-    MoveWindow(
-        state.controls.cmb_radar,
-        x2,
-        y2 + scale(2, dpi),
-        cmb_w,
-        scale(180, dpi),
-        1,
-    );
-
-    // Bottom region: Log + Progress above StatusBar
-    let log_h = scale(126, dpi);
-    let prog_h = scale(18, dpi);
-    let log_y = height - sb_h - g - log_h;
-    let prog_y = log_y - g - prog_h;
-
-    MoveWindow(state.controls.log, m, log_y, inner_w, log_h, 1);
-    MoveWindow(state.controls.progress, m, prog_y, inner_w, prog_h, 1);
-
-    // ListView fills middle area
-    let lv_y = y2 + btn_h + g + scale(2, dpi);
-    let lv_h = (prog_y - g - lv_y).max(scale(120, dpi));
-    MoveWindow(state.controls.listview, m, lv_y, inner_w, lv_h, 1);
-
-    // Resize last column ("Status / Notes") to fill remaining width cleanly.
-    let fixed_cols = scale(270 + 52 + 80 + 90 + 72, dpi) + scale(24, dpi);
-    let last_col_w = (inner_w - fixed_cols).max(scale(160, dpi));
-    SendMessageW(
-        state.controls.listview,
-        LVM_SETCOLUMNWIDTH,
-        5,
-        last_col_w as LPARAM,
-    );
-}
-
-unsafe fn set_controls_busy(state: &mut WindowState, busy: bool) {
-    state.busy = busy;
-    let en = if busy { 0 } else { 1 };
-    EnableWindow(state.controls.btn_scan, en);
-    EnableWindow(state.controls.btn_clean, en);
-    EnableWindow(state.controls.btn_radar, en);
-    EnableWindow(state.controls.chk_dry_run, en);
-    EnableWindow(state.controls.btn_sel_t1, en);
-    EnableWindow(state.controls.btn_sel_none, en);
-    EnableWindow(state.controls.btn_ignore, en);
-    EnableWindow(state.controls.btn_wsl, en);
-    EnableWindow(state.controls.cmb_radar, en);
-    if !state.ctx.is_elevated {
-        EnableWindow(state.controls.btn_admin, en);
-    }
-}
-
-unsafe fn detect_system_dark_mode() -> bool {
-    let subkey = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
-    let value_name = to_wide("AppsUseLightTheme");
-    let mut data: u32 = 1;
-    let mut data_size: u32 = size_of::<u32>() as u32;
-    let status = RegGetValueW(
-        HKEY_CURRENT_USER,
-        subkey.as_ptr(),
-        value_name.as_ptr(),
-        RRF_RT_REG_DWORD,
-        null_mut(),
-        &mut data as *mut u32 as *mut c_void,
-        &mut data_size,
-    );
-    status == 0 && data == 0
-}
-
-unsafe fn apply_theme(hwnd: HWND, state: &WindowState) {
-    type DwmSetWindowAttributeFn =
-        unsafe extern "system" fn(HWND, u32, *const c_void, u32) -> i32;
-    type SetWindowThemeFn =
-        unsafe extern "system" fn(HWND, *const u16, *const u16) -> i32;
-
-    let dark = state.dark_mode;
-
-    // 1. Style native title bar via dwmapi.dll!DwmSetWindowAttribute (best effort).
-    let dwm_name = to_wide("dwmapi.dll");
-    let h_dwm = LoadLibraryW(dwm_name.as_ptr());
-    if !h_dwm.is_null() {
-        if let Some(proc_addr) = GetProcAddress(h_dwm, b"DwmSetWindowAttribute\0".as_ptr()) {
-            let func: DwmSetWindowAttributeFn = std::mem::transmute(proc_addr);
-            let value: i32 = if dark { 1 } else { 0 };
-            let _ = func(
-                hwnd,
-                DWMWA_USE_IMMERSIVE_DARK_MODE,
-                &value as *const i32 as *const c_void,
-                size_of::<i32>() as u32,
+    unsafe fn on_draw_item(&self, dis: &DRAWITEMSTRUCT) {
+        if dis.CtlID as usize == IDC_GAUGES {
+            let drives = self.drives.borrow();
+            let gauges = drives
+                .as_ref()
+                .map(|list| drive_gauges(list, &self.rows.borrow()));
+            custom_draw::draw_gauge_strip(
+                dis,
+                gauges.as_deref(),
+                &self.theme,
+                self.font.get(),
+                self.dpi.get(),
             );
         }
-        FreeLibrary(h_dwm);
     }
 
-    // 2. Apply Explorer / DarkMode_Explorer visual theme via uxtheme.dll!SetWindowTheme.
-    let theme_name = to_wide(if dark {
-        "DarkMode_Explorer"
-    } else {
-        "Explorer"
-    });
-    let ux_name = to_wide("uxtheme.dll");
-    let h_ux = LoadLibraryW(ux_name.as_ptr());
-    if !h_ux.is_null() {
-        if let Some(proc_addr) = GetProcAddress(h_ux, b"SetWindowTheme\0".as_ptr()) {
-            let func: SetWindowThemeFn = std::mem::transmute(proc_addr);
-            let header = SendMessageW(state.controls.listview, LVM_GETHEADER, 0, 0) as HWND;
-            let targets = [
-                state.controls.listview,
-                header,
-                state.controls.cmb_radar,
-                state.controls.log,
-                state.controls.statusbar,
-                state.controls.btn_scan,
-                state.controls.btn_clean,
-                state.controls.btn_radar,
-                state.controls.chk_dry_run,
-                state.controls.btn_admin,
-                state.controls.btn_sel_t1,
-                state.controls.btn_sel_none,
-                state.controls.btn_ignore,
-                state.controls.btn_wsl,
-                state.controls.btn_theme,
-            ];
-            for ctrl in targets {
-                if !ctrl.is_null() {
-                    let _ = func(ctrl, theme_name.as_ptr(), null());
+    unsafe fn log(&self, message: &str) {
+        let log = self.controls().log;
+        let timestamp = UserState::local_timestamp_iso();
+        let time = timestamp.split('T').nth(1).unwrap_or(&timestamp);
+        let line = to_wide(&format!("[{time}] {message}\r\n"));
+        // A start position past the end moves the caret behind the last character.
+        SendMessageW(log, EM_SETSEL, 0x7FFF_FFFE, 0x7FFF_FFFE);
+        SendMessageW(log, EM_REPLACESEL, 0, line.as_ptr() as LPARAM);
+    }
+
+    unsafe fn set_status_part(&self, part: usize, text: &str) {
+        let text = to_wide(text);
+        SendMessageW(
+            self.controls().statusbar,
+            SB_SETTEXTW,
+            part,
+            text.as_ptr() as LPARAM,
+        );
+    }
+
+    /// Recomputes everything that depends on the checked rows.
+    unsafe fn update_totals(&self) {
+        let (totals, shown, total) = {
+            let rows = self.rows.borrow();
+            let visible = self.visible_indices.borrow();
+            (selection_totals(&rows, &visible), visible.len(), rows.len())
+        };
+        let mut text = format!(
+            "Selected: {} ({} item{}",
+            format_bytes(totals.bytes),
+            totals.count,
+            if totals.count == 1 { "" } else { "s" }
+        );
+        if totals.hidden > 0 {
+            text.push_str(&format!(", {} hidden by filter", totals.hidden));
+        }
+        text.push(')');
+        if shown < total {
+            text.push_str(&format!("   Showing {shown} of {total} rows"));
+        }
+        self.set_status_part(
+            0,
+            &format!(
+                "{} | {}",
+                self.privilege_label(),
+                self.ctx.profile_display_name()
+            ),
+        );
+        self.set_status_part(1, &text);
+        self.set_status_part(2, "Hard Blocklist: Active");
+        custom_draw::redraw(self.controls().gauges);
+    }
+
+    /// Shows the foreground operation, else the running tree inspection, else the idle text.
+    unsafe fn update_activity(&self) {
+        let text = self
+            .operation
+            .borrow()
+            .clone()
+            .or_else(|| self.tree_activity.borrow().clone())
+            .unwrap_or_else(|| {
+                format!(
+                    "Idle — Ready ({} + FileDispositionInfoEx)",
+                    self.enumeration_engine
+                )
+            });
+        set_text(self.controls().activity, &text);
+    }
+
+    unsafe fn set_operation(&self, text: String) {
+        self.operation.replace(Some(text));
+        self.update_activity();
+    }
+
+    unsafe fn begin_operation(&self, activity: String, progress: usize) {
+        self.set_busy(true);
+        SendMessageW(self.controls().progress, PBM_SETPOS, progress, 0);
+        self.set_operation(activity);
+    }
+
+    unsafe fn finish_operation(&self, progress: usize) {
+        SendMessageW(self.controls().progress, PBM_SETPOS, progress, 0);
+        self.operation.replace(None);
+        self.deleting.set(false);
+        self.update_activity();
+        self.set_busy(false);
+        self.update_totals();
+    }
+
+    unsafe fn set_busy(&self, busy: bool) {
+        self.busy.set(busy);
+        let c = self.controls();
+        let enabled = i32::from(!busy);
+        for control in [
+            c.btn_scan,
+            c.btn_clean,
+            c.btn_radar,
+            c.chk_dry_run,
+            c.btn_sel_t1,
+            c.btn_sel_none,
+            c.btn_ignore,
+            c.btn_wsl,
+            c.cmb_radar,
+        ] {
+            EnableWindow(control, enabled);
+        }
+        if !self.ctx.is_elevated {
+            EnableWindow(c.btn_admin, enabled);
+        }
+        let menu = GetMenu(self.hwnd.get());
+        for id in [IDC_BTN_SCAN, IDC_BTN_RADAR, IDC_BTN_WSL] {
+            let flag = if busy { MF_GRAYED } else { MF_ENABLED };
+            EnableMenuItem(menu, id as u32, flag);
+        }
+    }
+
+    unsafe fn sync_theme_label(&self) {
+        let label = format!("Theme: {}", self.theme.label());
+        set_text(self.controls().btn_theme, &label);
+    }
+
+    unsafe fn toggle_theme(&self) {
+        self.theme.set_dark(!self.theme.is_dark());
+        self.theme.apply(self.hwnd.get());
+        self.sync_theme_label();
+        self.log(&format!("Switched theme to {}.", self.theme.label()));
+    }
+
+    unsafe fn refresh_drives(&self) {
+        let queue = self.queue();
+        // A sleeping hard disk can take seconds to answer.
+        thread::spawn(move || queue.push(UiEvent::Drives(query_fixed_drives())));
+    }
+
+    unsafe fn on_filter_changed(&self) {
+        let c = self.controls();
+        let text = window_text(c.edt_filter).trim().to_lowercase();
+        let index = SendMessageW(c.cmb_filter, CB_GETCURSEL, 0, 0).max(0) as usize;
+        let kind = ROW_KINDS.get(index).map_or(RowKind::All, |(_, kind)| *kind);
+        self.filter.replace(RowFilter { text, kind });
+        self.rebuild_list(self.selected_uid());
+    }
+
+    unsafe fn sort_by_column(&self, column: usize) {
+        let ascending = match self.sort.get() {
+            Some(sort) if sort.column == column => !sort.ascending,
+            // Numbers start with the largest value, text with A.
+            _ => !matches!(column, COL_SIZE | COL_FILES),
+        };
+        self.sort.set(Some(SortOrder { column, ascending }));
+        self.rebuild_list(self.selected_uid());
+    }
+
+    unsafe fn update_sort_arrow(&self) {
+        let header = SendMessageW(self.controls().listview, LVM_GETHEADER, 0, 0) as HWND;
+        for column in 0..COLUMNS.len() {
+            let mut item: HDITEMW = std::mem::zeroed();
+            item.mask = HDI_FORMAT;
+            SendMessageW(header, HDM_GETITEMW, column, &mut item as *mut _ as LPARAM);
+            item.fmt &= !(HDF_SORTUP | HDF_SORTDOWN);
+            if let Some(sort) = self.sort.get().filter(|s| s.column == column) {
+                item.fmt |= if sort.ascending {
+                    HDF_SORTUP
+                } else {
+                    HDF_SORTDOWN
+                };
+            }
+            SendMessageW(header, HDM_SETITEMW, column, &item as *const _ as LPARAM);
+        }
+    }
+
+    /// Refills the ListView from the master rows with the current filter and sort order.
+    /// `selected` must be read before the master rows change, because positions are remapped.
+    unsafe fn rebuild_list(&self, selected: Option<u64>) {
+        let list = self.controls().listview;
+        let visible = compute_visible(&self.rows.borrow(), &self.filter.borrow(), self.sort.get());
+
+        self.updating_list.set(true);
+        SendMessageW(list, WM_SETREDRAW, 0, 0);
+        SendMessageW(list, LVM_DELETEALLITEMS, 0, 0);
+        self.visible_indices.replace(visible);
+        {
+            let rows = self.rows.borrow();
+            let visible = self.visible_indices.borrow();
+            self.bar_scale
+                .set(BarScale::of(visible.iter().map(|&i| &rows[i])));
+            for (position, &index) in visible.iter().enumerate() {
+                let row = &rows[index];
+                insert_list_row(list, position, row);
+                if selected == Some(row.uid) {
+                    let flags = LVIS_SELECTED | LVIS_FOCUSED;
+                    set_item_state(list, position, flags, flags);
                 }
             }
         }
-        FreeLibrary(h_ux);
+        if let Some(position) = self.selected_position() {
+            SendMessageW(list, LVM_ENSUREVISIBLE, position, 0);
+        }
+        SendMessageW(list, WM_SETREDRAW, 1, 0);
+        self.updating_list.set(false);
+
+        custom_draw::redraw(list);
+        self.update_sort_arrow();
+        self.update_totals();
     }
 
-    // 3. Apply ListView colors.
-    let (lv_bg, lv_text) = if dark {
-        (DARK_SURFACE, DARK_TEXT)
-    } else {
-        (LIGHT_SURFACE, LIGHT_TEXT)
-    };
-    SendMessageW(state.controls.listview, LVM_SETBKCOLOR, 0, lv_bg as LPARAM);
-    SendMessageW(
-        state.controls.listview,
-        LVM_SETTEXTBKCOLOR,
-        0,
-        lv_bg as LPARAM,
-    );
-    SendMessageW(
-        state.controls.listview,
-        LVM_SETTEXTCOLOR,
-        0,
-        lv_text as LPARAM,
-    );
-
-    // 4. Update toggle button caption.
-    let btn_label = to_wide(if dark { "Theme: Dark" } else { "Theme: Light" });
-    SetWindowTextW(state.controls.btn_theme, btn_label.as_ptr());
-
-    // 5. Force non-client frame + child repaint.
-    SetWindowPos(
-        hwnd,
-        null_mut(),
-        0,
-        0,
-        0,
-        0,
-        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
-    );
-    RedrawWindow(
-        hwnd,
-        null(),
-        null_mut(),
-        RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
-    );
-}
-
-unsafe fn update_header_sort_arrow(lv: HWND, sort_col: Option<usize>, sort_asc: bool) {
-    let header = SendMessageW(lv, LVM_GETHEADER, 0, 0) as HWND;
-    if header.is_null() {
-        return;
+    unsafe fn selected_position(&self) -> Option<usize> {
+        let position = SendMessageW(
+            self.controls().listview,
+            LVM_GETNEXTITEM,
+            usize::MAX,
+            LVNI_SELECTED as LPARAM,
+        );
+        usize::try_from(position).ok()
     }
-    let sort_mask = (HDF_SORTUP | HDF_SORTDOWN) as i32;
-    for col in 0..6usize {
-        let mut hdi: HDITEMW = std::mem::zeroed();
-        hdi.mask = HDI_FORMAT;
-        if SendMessageW(
-            header,
-            HDM_GETITEMW,
-            col as WPARAM,
-            &mut hdi as *mut _ as LPARAM,
-        ) == 0
+
+    fn master_index(&self, position: usize) -> Option<usize> {
+        self.visible_indices.borrow().get(position).copied()
+    }
+
+    unsafe fn selected_master_index(&self) -> Option<usize> {
+        self.selected_position().and_then(|p| self.master_index(p))
+    }
+
+    unsafe fn selected_uid(&self) -> Option<u64> {
+        self.selected_master_index()
+            .map(|index| self.rows.borrow()[index].uid)
+    }
+
+    /// Checks exactly the rows for which `want` is true, including rows hidden by the filter.
+    unsafe fn set_checks(&self, want: impl Fn(&UiRow) -> bool) {
+        for row in self.rows.borrow_mut().iter_mut() {
+            row.checked = !row.read_only && want(row);
+        }
+        self.updating_list.set(true);
         {
-            continue;
-        }
-        hdi.fmt &= !sort_mask;
-        if sort_col == Some(col) {
-            hdi.fmt |= if sort_asc {
-                HDF_SORTUP as i32
-            } else {
-                HDF_SORTDOWN as i32
-            };
-        }
-        SendMessageW(header, HDM_SETITEMW, col as WPARAM, &hdi as *const _ as LPARAM);
-    }
-}
-
-unsafe fn sort_rows_by_column(state: &mut WindowState, col: usize) {
-    if state.sort_col == Some(col) {
-        state.sort_asc = !state.sort_asc;
-    } else {
-        state.sort_col = Some(col);
-        // Numeric columns (Size = 3, Files = 4) default to descending; text columns ascending.
-        state.sort_asc = !matches!(col, 3 | 4);
-    }
-
-    let sort_asc = state.sort_asc;
-    let lv = state.controls.listview;
-
-    // Snapshot every row's checked state BEFORE sorting.
-    let mut paired: Vec<(UiRow, bool)> = state
-        .rows
-        .drain(..)
-        .enumerate()
-        .map(|(i, row)| (row, is_row_checked(lv, i)))
-        .collect();
-
-    paired.sort_by(|(a, _), (b, _)| {
-        let ord = match col {
-            0 => a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()),
-            1 => a
-                .tier_label
-                .to_ascii_lowercase()
-                .cmp(&b.tier_label.to_ascii_lowercase())
-                .then_with(|| a.tier.cmp(&b.tier)),
-            2 => a
-                .category
-                .to_ascii_lowercase()
-                .cmp(&b.category.to_ascii_lowercase()),
-            3 => a.bytes.cmp(&b.bytes),
-            4 => a.files.cmp(&b.files),
-            5 => a
-                .status
-                .to_ascii_lowercase()
-                .cmp(&b.status.to_ascii_lowercase()),
-            _ => std::cmp::Ordering::Equal,
-        };
-        if sort_asc {
-            ord
-        } else {
-            ord.reverse()
-        }
-    });
-
-    state.updating_list = true;
-    SendMessageW(lv, LVM_DELETEALLITEMS, 0, 0);
-    for (idx, (row, checked)) in paired.into_iter().enumerate() {
-        insert_listview_row(lv, idx, &row);
-        state.rows.push(row);
-        set_row_checked(state, idx, checked);
-    }
-    state.updating_list = false;
-
-    update_header_sort_arrow(lv, state.sort_col, state.sort_asc);
-}
-
-unsafe fn append_log(hwnd_log: HWND, message: &str) {
-    let ts_full = UserState::local_timestamp_iso();
-    let ts = ts_full.split('T').nth(1).unwrap_or(&ts_full);
-    let line = format!("[{ts}] {message}\r\n");
-    let wide = to_wide(&line);
-    let text_len = GetWindowTextLengthW(hwnd_log) as isize;
-    SendMessageW(hwnd_log, EM_SETSEL, text_len as WPARAM, text_len as LPARAM);
-    SendMessageW(hwnd_log, EM_REPLACESEL, 0, wide.as_ptr() as LPARAM);
-}
-
-unsafe fn set_status_part(statusbar: HWND, part: usize, text: &str) {
-    let wide = to_wide(text);
-    SendMessageW(statusbar, SB_SETTEXTW, part as WPARAM, wide.as_ptr() as LPARAM);
-}
-
-unsafe fn is_row_checked(lv: HWND, index: usize) -> bool {
-    let st = SendMessageW(lv, LVM_GETITEMSTATE, index as WPARAM, LVIS_STATEIMAGEMASK as LPARAM) as u32;
-    ((st & LVIS_STATEIMAGEMASK) >> 12) == 2
-}
-
-unsafe fn set_row_checked(state: &mut WindowState, index: usize, checked: bool) {
-    let prev = state.updating_list;
-    state.updating_list = true;
-    let img_idx = if checked { 2u32 } else { 1u32 };
-    let lvi = LVITEMW {
-        mask: LVIF_STATE,
-        iItem: index as i32,
-        iSubItem: 0,
-        state: state_image_mask(img_idx),
-        stateMask: LVIS_STATEIMAGEMASK,
-        pszText: null_mut(),
-        cchTextMax: 0,
-        iImage: 0,
-        lParam: 0,
-        iIndent: 0,
-        iGroupId: 0,
-        cColumns: 0,
-        puColumns: null_mut(),
-        piColFmt: null_mut(),
-        iGroup: 0,
-    };
-    SendMessageW(
-        state.controls.listview,
-        LVM_SETITEMSTATE,
-        index as WPARAM,
-        &lvi as *const _ as LPARAM,
-    );
-    state.updating_list = prev;
-}
-
-unsafe fn update_status_bar(state: &WindowState) {
-    let priv_text = if state.ctx.is_elevated {
-        format!("Administrator | {}", state.ctx.profile_display_name())
-    } else {
-        format!("Standard User | {}", state.ctx.profile_display_name())
-    };
-    set_status_part(state.controls.statusbar, 0, &priv_text);
-
-    let mut sel_bytes = 0u64;
-    let mut sel_count = 0usize;
-    for (idx, row) in state.rows.iter().enumerate() {
-        if !row.read_only && is_row_checked(state.controls.listview, idx) {
-            sel_bytes = sel_bytes.saturating_add(row.bytes);
-            sel_count += 1;
-        }
-    }
-    let sel_text = format!(
-        "Selected: {} ({sel_count} item{})",
-        format_bytes(sel_bytes),
-        if sel_count == 1 { "" } else { "s" }
-    );
-    set_status_part(state.controls.statusbar, 1, &sel_text);
-    set_status_part(state.controls.statusbar, 2, "Hard Blocklist: Active");
-}
-
-unsafe fn set_subitem_text(lv: HWND, row: usize, col: usize, text: &str) {
-    let mut wide = to_wide(text);
-    let lvi = LVITEMW {
-        mask: LVIF_TEXT,
-        iItem: row as i32,
-        iSubItem: col as i32,
-        state: 0,
-        stateMask: 0,
-        pszText: wide.as_mut_ptr(),
-        cchTextMax: 0,
-        iImage: 0,
-        lParam: 0,
-        iIndent: 0,
-        iGroupId: 0,
-        cColumns: 0,
-        puColumns: null_mut(),
-        piColFmt: null_mut(),
-        iGroup: 0,
-    };
-    SendMessageW(lv, LVM_SETITEMTEXTW, row as WPARAM, &lvi as *const _ as LPARAM);
-}
-
-unsafe fn insert_listview_row(lv: HWND, idx: usize, row: &UiRow) {
-    let mut name_wide = to_wide(&row.name);
-    let lvi = LVITEMW {
-        mask: LVIF_TEXT,
-        iItem: idx as i32,
-        iSubItem: 0,
-        state: 0,
-        stateMask: 0,
-        pszText: name_wide.as_mut_ptr(),
-        cchTextMax: 0,
-        iImage: 0,
-        lParam: idx as LPARAM,
-        iIndent: 0,
-        iGroupId: 0,
-        cColumns: 0,
-        puColumns: null_mut(),
-        piColFmt: null_mut(),
-        iGroup: 0,
-    };
-    SendMessageW(lv, LVM_INSERTITEMW, 0, &lvi as *const _ as LPARAM);
-    set_subitem_text(lv, idx, 1, &row.tier_label);
-    set_subitem_text(lv, idx, 2, &row.category);
-    set_subitem_text(lv, idx, 3, &format_bytes(row.bytes));
-    set_subitem_text(lv, idx, 4, &row.files.to_string());
-    set_subitem_text(lv, idx, 5, &row.status);
-}
-
-unsafe fn populate_scan_report(state: &mut WindowState, report: ScanReport) {
-    state.updating_list = true;
-    SendMessageW(state.controls.listview, LVM_DELETEALLITEMS, 0, 0);
-    state.rows.clear();
-    state.sort_col = None;
-    state.sort_asc = true;
-    update_header_sort_arrow(state.controls.listview, None, true);
-    state.covered_paths = report.covered_paths.clone();
-
-    let mut tier1_bytes = 0u64;
-    let mut tier1_count = 0usize;
-    let mut tier2_bytes = 0u64;
-    let mut tier2_count = 0usize;
-
-    for item in report.items {
-        if item.resolver == ResolverKind::WslReport {
-            // Individual WSL .vhdx files are added below as read-only rows.
-            continue;
-        }
-        if item.bytes == 0 && item.paths.is_empty() {
-            continue;
-        }
-        if !item.read_only {
-            if item.tier == 1 {
-                tier1_bytes = tier1_bytes.saturating_add(item.bytes);
-                tier1_count += 1;
-            } else {
-                tier2_bytes = tier2_bytes.saturating_add(item.bytes);
-                tier2_count += 1;
+            let rows = self.rows.borrow();
+            for (position, &index) in self.visible_indices.borrow().iter().enumerate() {
+                set_item_checked(self.controls().listview, position, rows[index].checked);
             }
         }
-        let status = if item.notes.is_empty() {
-            item.status.clone()
-        } else {
-            format!("{} — {}", item.status, item.notes)
-        };
-        let checked = item.checked_default && !item.read_only;
-        let row = UiRow {
-            rule_id: item.rule_id.clone(),
-            name: item.name.clone(),
-            tier_label: format!("T{}", item.tier),
-            tier: item.tier,
-            category: item.category.clone(),
-            bytes: item.bytes,
-            files: item.files,
-            status,
-            paths: item.paths.clone(),
-            requires_admin: item.requires_admin,
-            read_only: item.read_only,
-            is_radar: false,
-            scan_item: Some(item),
-        };
-        let idx = state.rows.len();
-        insert_listview_row(state.controls.listview, idx, &row);
-        state.rows.push(row);
-        set_row_checked(state, idx, checked);
+        self.updating_list.set(false);
+        self.update_totals();
     }
 
-    for disk in &report.wsl_reports {
-        let fname = disk
-            .path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| disk.path.display().to_string());
-        let row = UiRow {
-            rule_id: "__wsl_vhdx__".to_string(),
-            name: format!("[WSL] {fname}"),
-            tier_label: "WSL".to_string(),
-            tier: 2,
-            category: "WSL".to_string(),
-            bytes: disk.bytes,
-            files: 1,
-            status: "Read-only (never deletable)".to_string(),
-            paths: vec![disk.path.clone()],
-            requires_admin: false,
-            read_only: true,
-            is_radar: false,
-            scan_item: None,
-        };
-        let idx = state.rows.len();
-        insert_listview_row(state.controls.listview, idx, &row);
-        state.rows.push(row);
-        set_row_checked(state, idx, false);
+    fn take_uid(&self) -> u64 {
+        self.next_uid.replace(self.next_uid.get() + 1)
     }
 
-    state.updating_list = false;
-    update_status_bar(state);
+    unsafe fn on_command(&self, id: usize) {
+        match id {
+            IDC_BTN_SCAN => self.start_scan(),
+            IDC_BTN_CLEAN => self.start_clean(),
+            IDC_BTN_RADAR => self.start_radar(),
+            IDC_BTN_ADMIN => self.restart_as_admin(),
+            IDC_BTN_SEL_T1 => {
+                let elevated = self.ctx.is_elevated;
+                self.set_checks(|row| row.tier == 1 && (elevated || !row.requires_admin));
+            }
+            IDC_BTN_SEL_NONE => self.set_checks(|_| false),
+            IDC_BTN_IGNORE => match self.selected_master_index() {
+                Some(index) => self.ignore_row(index),
+                None => {
+                    self.log("Select a row first to add its target path(s) to wgd-ignore.json.")
+                }
+            },
+            IDC_BTN_WSL => self.start_wsl_cleanup(),
+            IDC_BTN_THEME => self.toggle_theme(),
+            IDM_IMPORT_RULES => dialogs::import_rule_pack(self),
+            IDM_EXIT => {
+                PostMessageW(self.hwnd.get(), WM_CLOSE, 0, 0);
+            }
+            IDM_IGNORE_LIST => dialogs::manage_ignore_list(self),
+            IDM_HISTORY => dialogs::show_history(self),
+            IDM_WSL_ASSISTANT => dialogs::show_wsl_assistant(self),
+            IDM_TOGGLE_TREE => self.show_tree(!self.tree.is_visible()),
+            IDM_REFRESH_DRIVES => {
+                self.refresh_drives();
+                self.log("Refreshing drive gauges.");
+            }
+            IDM_AUDIT_EMBEDDED => dialogs::audit_embedded_rules(self),
+            IDM_ABOUT => self.show_about(),
+            _ => {}
+        }
+    }
 
-    append_log(
-        state.controls.log,
-        &format!(
-            "Scan complete in {:.2}s: {tier1_count} Tier 1 item(s) ({}), {tier2_count} Tier 2 item(s) ({}).",
+    unsafe fn show_about(&self) {
+        let text = format!(
+            "windows-gunk-decimator (wgd) v{}\n\n\
+             Fast, safe, single-binary native Windows disk cleaner.\n\n\
+             Enumeration: {}\n\
+             Deletion: FileDispositionInfoEx (POSIX semantics)\n\
+             State folder: {}\n\n\
+             The Hard Blocklist is always active.",
+            env!("CARGO_PKG_VERSION"),
+            self.enumeration_engine,
+            self.state_dir.display()
+        );
+        message_box(
+            self.hwnd.get(),
+            &text,
+            "About wgd",
+            MB_OK | MB_ICONINFORMATION,
+        );
+    }
+
+    unsafe fn on_notify(&self, lparam: LPARAM) -> LRESULT {
+        let header = &*(lparam as *const NMHDR);
+        match (header.idFrom, header.code) {
+            (IDC_LISTVIEW, NM_CUSTOMDRAW) => {
+                let cd = &mut *(lparam as *mut NMLVCUSTOMDRAW);
+                let rows = self.rows.borrow();
+                let row = self
+                    .master_index(cd.nmcd.dwItemSpec)
+                    .and_then(|i| rows.get(i));
+                return custom_draw::draw_list_cell(
+                    cd,
+                    row,
+                    self.bar_scale.get(),
+                    self.theme.palette(),
+                    self.dpi.get(),
+                );
+            }
+            (IDC_CHK_DRY_RUN, NM_CUSTOMDRAW) => {
+                let cd = &*(lparam as *const NMCUSTOMDRAW);
+                return custom_draw::draw_dark_checkbox(cd, &self.theme, self.dpi.get());
+            }
+            (IDC_TREE, TVN_ITEMEXPANDINGW) => {
+                self.tree.on_expanding(&*(lparam as *const NMTREEVIEWW));
+            }
+            (IDC_LISTVIEW, LVN_ITEMCHANGED) if !self.updating_list.get() => {
+                self.on_item_changed(&*(lparam as *const NMLISTVIEW));
+            }
+            (IDC_LISTVIEW, LVN_COLUMNCLICK) => {
+                let info = &*(lparam as *const NMLISTVIEW);
+                if let Ok(column) = usize::try_from(info.iSubItem) {
+                    self.sort_by_column(column);
+                }
+            }
+            (IDC_LISTVIEW, NM_RCLICK | NM_DBLCLK) => {
+                let info = &*(lparam as *const NMITEMACTIVATE);
+                let index = usize::try_from(info.iItem)
+                    .ok()
+                    .and_then(|position| self.master_index(position));
+                match index {
+                    Some(index) if header.code == NM_RCLICK => self.show_context_menu(index),
+                    Some(index) => self.open_row(index),
+                    None => {}
+                }
+            }
+            _ => {}
+        }
+        0
+    }
+
+    unsafe fn on_item_changed(&self, change: &NMLISTVIEW) {
+        let Ok(position) = usize::try_from(change.iItem) else {
+            return;
+        };
+        let Some(index) = self.master_index(position) else {
+            return;
+        };
+        if change.uChanged & LVIF_STATE == 0 {
+            return;
+        }
+        if change.uNewState & LVIS_SELECTED != 0 && change.uOldState & LVIS_SELECTED == 0 {
+            self.inspect_row(index);
+        }
+
+        let old_image = (change.uOldState & LVIS_STATEIMAGEMASK) >> 12;
+        let new_image = (change.uNewState & LVIS_STATEIMAGEMASK) >> 12;
+        if old_image == new_image || new_image == 0 {
+            return;
+        }
+        let checked = new_image == 2;
+        let (read_only, needs_admin, name) = {
+            let mut rows = self.rows.borrow_mut();
+            let row = &mut rows[index];
+            row.checked = checked && !row.read_only;
+            let needs_admin = row.requires_admin && !self.ctx.is_elevated;
+            (row.read_only, needs_admin, row.name.clone())
+        };
+        if checked && read_only {
+            self.updating_list.set(true);
+            set_item_checked(self.controls().listview, position, false);
+            self.updating_list.set(false);
+            self.log("Read-only item cannot be selected for deletion (double-click to open in Explorer).");
+        } else if checked && needs_admin {
+            self.log(&format!(
+                "Note: \"{name}\" requires Administrator privileges — click [Restart as Admin] to clean it."
+            ));
+        }
+        self.update_totals();
+    }
+
+    unsafe fn show_tree(&self, show: bool) {
+        self.tree.set_preference(show);
+        self.layout();
+        if show {
+            if let Some(index) = self.selected_master_index() {
+                self.inspect_row(index);
+            }
+        }
+    }
+
+    unsafe fn inspect_row(&self, index: usize) {
+        if !self.tree.is_visible() {
+            return;
+        }
+        if self.deleting.get() {
+            self.tree.clear("paused during cleanup");
+            return;
+        }
+        let (name, paths) = {
+            let rows = self.rows.borrow();
+            (rows[index].name.clone(), rows[index].paths.clone())
+        };
+        let started = self.tree.request(&name, &paths, &self.ctx, &self.queue());
+        self.tree_activity
+            .replace(started.then(|| format!("Directory Tree: inspecting {name}")));
+        self.update_activity();
+    }
+
+    unsafe fn reset_tree(&self, hint: &str) {
+        self.tree.clear(hint);
+        self.tree_activity.replace(None);
+        self.update_activity();
+    }
+
+    unsafe fn drain_worker_events(&self) {
+        loop {
+            // Take one event at a time: a handler can open a nested message loop.
+            let event = self
+                .events
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pop_front();
+            match event {
+                Some(event) => self.on_worker_event(event),
+                None => return,
+            }
+        }
+    }
+
+    unsafe fn on_worker_event(&self, event: UiEvent) {
+        match event {
+            UiEvent::Progress {
+                current,
+                total,
+                activity,
+            } => {
+                let percent = (current * 100).checked_div(total).unwrap_or(0).min(100);
+                SendMessageW(self.controls().progress, PBM_SETPOS, percent, 0);
+                self.set_operation(activity);
+            }
+            UiEvent::ScanComplete {
+                report,
+                drive_splits,
+            } => {
+                self.show_scan_report(report, drive_splits);
+                self.finish_operation(100);
+                self.refresh_drives();
+            }
+            UiEvent::CleanComplete(report) => {
+                let live = !report.dry_run;
+                self.show_clean_report(report);
+                self.finish_operation(100);
+                if live {
+                    self.refresh_drives();
+                    if let Some(index) = self.selected_master_index() {
+                        self.inspect_row(index);
+                    }
+                }
+            }
+            UiEvent::RadarComplete { root, report } => {
+                self.show_radar_report(&root, report);
+                self.finish_operation(100);
+            }
+            UiEvent::TreeReady(result) => {
+                if self.tree.show(result) {
+                    self.tree_activity.replace(None);
+                    self.update_activity();
+                }
+            }
+            UiEvent::Drives(drives) => {
+                self.drives.replace(Some(drives));
+                // More drives can need another line of gauges.
+                self.layout();
+            }
+            UiEvent::LogLine(line) => self.log(&line),
+            UiEvent::WslCleanComplete(summary) => {
+                self.log(&format!(
+                    "WSL cleanup complete: {} step(s) succeeded, {} failed.",
+                    summary.succeeded, summary.failed
+                ));
+                self.finish_operation(100);
+            }
+            UiEvent::Error(err) => {
+                self.log(&format!("Error: {err}"));
+                self.finish_operation(0);
+            }
+        }
+    }
+
+    unsafe fn start_scan(&self) {
+        if self.busy.get() {
+            return;
+        }
+        let engine = self.enumeration_engine;
+        self.begin_operation(format!("Scanning [{engine}]: loading rules"), 0);
+        self.log("Starting read-only scan...");
+
+        let ctx = self.ctx.clone();
+        let exe_dir = self.exe_dir.clone();
+        let state_dir = self.state_dir.clone();
+        let ignore_list = self.ignore_list.borrow().clone();
+        let queue = self.queue();
+        thread::spawn(move || {
+            let rules = match load_rules_layered(exe_dir.as_deref(), &state_dir) {
+                Ok(rules) => rules,
+                Err(e) => return queue.push(UiEvent::Error(format!("Failed to load rules: {e}"))),
+            };
+            let report = scan_all(&ctx, &rules, &ignore_list, |current, total, name| {
+                queue.push(UiEvent::Progress {
+                    current,
+                    total,
+                    activity: format!("Scanning [{engine}]: {current}/{total} — {name}"),
+                });
+            });
+            let blocklist = HardBlocklist::from_context(&ctx);
+            let drive_splits = report
+                .items
+                .iter()
+                .filter(|i| !i.read_only && single_drive_split(&i.paths, 0).is_none())
+                .map(|i| (i.rule_id.clone(), measured_drive_split(i, &blocklist)))
+                .collect();
+            queue.push(UiEvent::ScanComplete {
+                report,
+                drive_splits,
+            });
+        });
+    }
+
+    unsafe fn show_scan_report(
+        &self,
+        report: ScanReport,
+        mut drive_splits: HashMap<String, Vec<(char, u64)>>,
+    ) {
+        let mut rows = Vec::new();
+        // (count, bytes) of the cleanable rows per tier.
+        let (mut tier1, mut tier2) = ((0usize, 0u64), (0usize, 0u64));
+
+        for item in report.items {
+            // Individual .vhdx files are added below as read-only rows.
+            if item.resolver == ResolverKind::WslReport
+                || (item.bytes == 0 && item.paths.is_empty())
+            {
+                continue;
+            }
+            if !item.read_only {
+                let tier = if item.tier == 1 {
+                    &mut tier1
+                } else {
+                    &mut tier2
+                };
+                tier.0 += 1;
+                tier.1 = tier.1.saturating_add(item.bytes);
+            }
+            rows.push(UiRow {
+                uid: self.take_uid(),
+                checked: item.checked_default && !item.read_only,
+                rule_id: item.rule_id.clone(),
+                name: item.name.clone(),
+                tier_label: format!("T{}", item.tier),
+                tier: item.tier,
+                category: item.category.clone(),
+                bytes: item.bytes,
+                files: item.files,
+                status: if item.notes.is_empty() {
+                    item.status.clone()
+                } else {
+                    format!("{} — {}", item.status, item.notes)
+                },
+                paths: item.paths.clone(),
+                drive_bytes: drive_splits
+                    .remove(&item.rule_id)
+                    .or_else(|| single_drive_split(&item.paths, item.bytes))
+                    .unwrap_or_default(),
+                requires_admin: item.requires_admin,
+                read_only: item.read_only,
+                is_radar: false,
+                scan_item: Some(item),
+            });
+        }
+        for disk in &report.wsl_reports {
+            let file_name = disk.path.file_name().unwrap_or(disk.path.as_os_str());
+            rows.push(self.read_only_row(
+                "WSL",
+                format!("[WSL] {}", file_name.to_string_lossy()),
+                disk.path.clone(),
+                disk.bytes,
+                1,
+                "Read-only (never deletable)",
+            ));
+        }
+
+        self.log(&format!(
+            "Scan complete in {:.2}s: {} Tier 1 item(s) ({}), {} Tier 2 item(s) ({}).",
             report.elapsed_ms as f64 / 1000.0,
-            format_bytes(tier1_bytes),
-            format_bytes(tier2_bytes)
-        ),
-    );
-    for disk in &report.wsl_reports {
-        append_log(
-            state.controls.log,
-            &format!(
+            tier1.0,
+            format_bytes(tier1.1),
+            tier2.0,
+            format_bytes(tier2.1)
+        ));
+        for disk in &report.wsl_reports {
+            self.log(&format!(
                 "WSL VHDX (read-only): {} = {}",
                 disk.path.display(),
                 format_bytes(disk.bytes)
-            ),
-        );
-    }
-}
+            ));
+        }
 
-unsafe fn populate_radar_report(state: &mut WindowState, root: PathBuf, report: RadarReport) {
-    state.updating_list = true;
-    // Remove previous Radar rows in reverse order so indices stay valid.
-    for i in (0..state.rows.len()).rev() {
-        if state.rows[i].is_radar {
-            SendMessageW(state.controls.listview, LVM_DELETEITEM, i as WPARAM, 0);
-            state.rows.remove(i);
+        self.rows.replace(rows);
+        self.covered_paths.replace(report.covered_paths);
+        self.wsl_reports.replace(report.wsl_reports);
+        self.sort.set(None);
+        self.rebuild_list(None);
+        self.reset_tree("select a row to see its folders");
+    }
+
+    fn read_only_row(
+        &self,
+        kind: &str,
+        name: String,
+        path: PathBuf,
+        bytes: u64,
+        files: u64,
+        status: &str,
+    ) -> UiRow {
+        UiRow {
+            uid: self.take_uid(),
+            checked: false,
+            rule_id: format!("__{}__", kind.to_lowercase()),
+            name,
+            tier_label: kind.to_string(),
+            tier: 2,
+            category: kind.to_string(),
+            bytes,
+            files,
+            status: status.to_string(),
+            paths: vec![path],
+            drive_bytes: Vec::new(),
+            requires_admin: false,
+            read_only: true,
+            is_radar: kind == "Radar",
+            scan_item: None,
         }
     }
 
-    let count = report.entries.len();
-    for entry in report.entries {
-        let row = UiRow {
-            rule_id: "__radar__".to_string(),
-            name: format!("[Radar] {}", entry.path.display()),
-            tier_label: "Radar".to_string(),
-            tier: 2,
-            category: "Radar".to_string(),
-            bytes: entry.bytes,
-            files: entry.files,
-            status: "Read-only (double-click to open)".to_string(),
-            paths: vec![entry.path],
-            requires_admin: false,
-            read_only: true,
-            is_radar: true,
-            scan_item: None,
-        };
-        let idx = state.rows.len();
-        insert_listview_row(state.controls.listview, idx, &row);
-        state.rows.push(row);
-        set_row_checked(state, idx, false);
-    }
-    state.updating_list = false;
-    update_status_bar(state);
+    unsafe fn start_radar(&self) {
+        if self.busy.get() {
+            return;
+        }
+        let root = PathBuf::from(window_text(self.controls().cmb_radar).trim());
+        if !root.is_dir() {
+            self.log(&format!(
+                "Radar Root is not an existing directory: \"{}\"",
+                root.display()
+            ));
+            return;
+        }
 
-    let engine = if report.used_mft {
-        "[MFT Fast-Path]"
-    } else {
-        "[Win32 Parallel]"
-    };
-    append_log(
-        state.controls.log,
-        &format!(
-            "Radar complete {engine} for {} in {:.2}s (timed_out={}): {count} unknown folder(s) >= {}.",
+        // The engine tries the MFT only when elevated and falls back without a notification.
+        let engine = if self.ctx.is_elevated {
+            "MFT Fast-Path / Win32 Parallel"
+        } else {
+            "Win32 Parallel"
+        };
+        self.begin_operation(format!("Radar [{engine}]: {} ...", root.display()), 50);
+        self.log(&format!(
+            "Running read-only Large Folder Radar (> {}) on {} (30s cap)...",
+            format_bytes(DEFAULT_RADAR_THRESHOLD_BYTES),
+            root.display()
+        ));
+
+        let ctx = self.ctx.clone();
+        let covered = self.covered_paths.borrow().clone();
+        let queue = self.queue();
+        thread::spawn(move || {
+            let report = scan_large_folder_radar_ex(
+                std::slice::from_ref(&root),
+                DEFAULT_RADAR_THRESHOLD_BYTES,
+                Duration::from_secs(30),
+                &covered,
+                &HardBlocklist::from_context(&ctx),
+                ctx.is_elevated,
+            );
+            queue.push(UiEvent::RadarComplete { root, report });
+        });
+    }
+
+    unsafe fn show_radar_report(&self, root: &Path, report: RadarReport) {
+        self.log(&format!(
+            "Radar complete [{}] for {} in {:.2}s (timed_out={}): {} unknown folder(s) >= {}.",
+            if report.used_mft {
+                "MFT Fast-Path"
+            } else {
+                "Win32 Parallel"
+            },
             root.display(),
             report.elapsed_ms as f64 / 1000.0,
             report.timed_out,
+            report.entries.len(),
             format_bytes(report.threshold_bytes)
-        ),
-    );
-}
+        ));
+        let found: Vec<UiRow> = report
+            .entries
+            .into_iter()
+            .map(|e| {
+                self.read_only_row(
+                    "Radar",
+                    format!("[Radar] {}", e.path.display()),
+                    e.path,
+                    e.bytes,
+                    e.files,
+                    "Read-only (double-click to open)",
+                )
+            })
+            .collect();
 
-unsafe fn apply_clean_report(state: &mut WindowState, report: CleanupReport) {
-    let mode_label = if report.dry_run {
-        "Dry Run preview"
-    } else {
-        "Cleanup"
-    };
-    append_log(
-        state.controls.log,
-        &format!(
-            "{mode_label} complete: {} ({} files, {} dirs, {} locked, {} blocked).",
+        let selected = self.selected_uid();
+        {
+            let mut rows = self.rows.borrow_mut();
+            rows.retain(|r| !r.is_radar);
+            rows.extend(found);
+        }
+        self.rebuild_list(selected);
+    }
+
+    unsafe fn is_dry_run(&self) -> bool {
+        SendMessageW(self.controls().chk_dry_run, BM_GETCHECK, 0, 0) == BST_CHECKED as LRESULT
+    }
+
+    unsafe fn start_clean(&self) {
+        if self.busy.get() {
+            return;
+        }
+        let hwnd = self.hwnd.get();
+        // Checked rows hidden by the filter are included; the confirmation says so.
+        let (mut items, hidden) = {
+            let rows = self.rows.borrow();
+            let items: Vec<ScanItem> = rows
+                .iter()
+                .filter(|r| r.checked && !r.read_only)
+                .filter_map(|r| {
+                    let mut item = r.scan_item.clone()?;
+                    item.bytes = r.bytes;
+                    Some(item)
+                })
+                .collect();
+            let totals = selection_totals(&rows, &self.visible_indices.borrow());
+            (items, totals.hidden)
+        };
+        if items.is_empty() {
+            message_box(
+                hwnd,
+                "No cleanable items are checked.\n\nRun [Scan] first and check one or more items.",
+                "Nothing Selected",
+                MB_OK | MB_ICONINFORMATION,
+            );
+            return;
+        }
+
+        let dry_run = self.is_dry_run();
+        if !dry_run
+            && !(self.confirm_admin_items(&mut items) && self.confirm_delete(&items, hidden))
+        {
+            return;
+        }
+
+        let verb = if dry_run { "Previewing" } else { "Cleaning" };
+        self.deleting.set(!dry_run);
+        if !dry_run {
+            self.reset_tree("paused during cleanup");
+        }
+        self.begin_operation(format!("{verb}: preparing"), 0);
+        self.log(if dry_run {
+            "Starting Dry Run preview (no files will be deleted)..."
+        } else {
+            "Starting cleanup..."
+        });
+
+        let ctx = self.ctx.clone();
+        let state_dir = self.state_dir.clone();
+        let engine = self.enumeration_engine;
+        let queue = self.queue();
+        thread::spawn(move || {
+            let ids: HashSet<String> = items.iter().map(|i| i.rule_id.clone()).collect();
+            let report = clean_selected(
+                &ctx,
+                &items,
+                &ids,
+                dry_run,
+                false,
+                &Win32ServiceController,
+                Some(&state_dir),
+                |current, total, name| {
+                    let services = items
+                        .get(current - 1)
+                        .filter(|i| !dry_run && !i.service_hook.is_empty())
+                        .map(|i| format!(" (ServiceGuard: {})", i.service_hook.join(", ")))
+                        .unwrap_or_default();
+                    let path = if dry_run {
+                        engine
+                    } else {
+                        "FileDispositionInfoEx"
+                    };
+                    queue.push(UiEvent::Progress {
+                        current,
+                        total,
+                        activity: format!("{verb} [{path}]: {current}/{total} — {name}{services}"),
+                    });
+                },
+            );
+            queue.push(UiEvent::CleanComplete(report));
+        });
+    }
+
+    /// Offers to skip admin-only items in a standard session. Returns `false` to stop.
+    unsafe fn confirm_admin_items(&self, items: &mut Vec<ScanItem>) -> bool {
+        if self.ctx.is_elevated {
+            return true;
+        }
+        let names: Vec<&str> = items
+            .iter()
+            .filter(|i| i.requires_admin)
+            .map(|i| i.name.as_str())
+            .collect();
+        if names.is_empty() {
+            return true;
+        }
+        let prompt = format!(
+            "{} selected item(s) require Administrator privileges:\n\n- {}\n\nClick [Yes] to skip them and continue with non-admin items, or [No] to cancel (then click [Restart as Admin]).",
+            names.len(),
+            names.join("\n- ")
+        );
+        if message_box(
+            self.hwnd.get(),
+            &prompt,
+            "Administrator Privileges Required",
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+        ) != IDYES
+        {
+            self.log("Clean canceled. Click [Restart as Admin] to include admin-only items.");
+            return false;
+        }
+        items.retain(|i| !i.requires_admin);
+        if items.is_empty() {
+            self.log("No non-admin items remain to clean.");
+        }
+        !items.is_empty()
+    }
+
+    unsafe fn confirm_delete(&self, items: &[ScanItem], hidden: usize) -> bool {
+        let total_bytes: u64 = items.iter().map(|i| i.bytes).sum();
+        let mut processes: Vec<&str> = Vec::new();
+        for name in items.iter().flat_map(|i| &i.running_processes) {
+            if !processes.contains(&name.as_str()) {
+                processes.push(name);
+            }
+        }
+        let mut prompt = format!(
+            "Permanently delete {} selected item(s) (est. {})?\n\nThis BYPASSES the Recycle Bin and cannot be undone.",
+            items.len(),
+            format_bytes(total_bytes)
+        );
+        if hidden > 0 {
+            prompt.push_str(&format!(
+                "\n\nNOTE — {hidden} checked item(s) are hidden by the current filter and are included."
+            ));
+        }
+        if !processes.is_empty() {
+            prompt.push_str(&format!(
+                "\n\nWARNING — Running process(es) detected: {}\nLocked files will be skipped automatically.",
+                processes.join(", ")
+            ));
+        }
+        let confirmed = message_box(
+            self.hwnd.get(),
+            &prompt,
+            "Confirm Permanent Deletion",
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+        ) == IDYES;
+        if !confirmed {
+            self.log("Clean canceled by user.");
+        }
+        confirmed
+    }
+
+    unsafe fn show_clean_report(&self, report: CleanupReport) {
+        self.log(&format!(
+            "{} complete: {} ({} files, {} dirs, {} locked, {} blocked).",
+            if report.dry_run {
+                "Dry Run preview"
+            } else {
+                "Cleanup"
+            },
             format_bytes(report.total_bytes_freed),
             report.total_files_deleted,
             report.total_dirs_deleted,
             report.total_skipped_locked,
             report.total_skipped_blocked
-        ),
-    );
-
-    for res in &report.results {
-        if let Some(idx) = state.rows.iter().position(|r| r.rule_id == res.rule_id) {
-            let status = if report.dry_run {
-                format!(
-                    "Dry Run: would free {} ({} locked, {} blocked)",
-                    format_bytes(res.bytes_freed),
-                    res.skipped_locked,
-                    res.skipped_blocked
-                )
-            } else {
-                format!(
-                    "Freed {} ({} locked, {} blocked)",
-                    format_bytes(res.bytes_freed),
-                    res.skipped_locked,
-                    res.skipped_blocked
-                )
-            };
-            state.rows[idx].status = status.clone();
-            set_subitem_text(state.controls.listview, idx, 5, &status);
-            if !report.dry_run {
-                let remaining = state.rows[idx].bytes.saturating_sub(res.bytes_freed);
-                state.rows[idx].bytes = remaining;
-                set_subitem_text(state.controls.listview, idx, 3, &format_bytes(remaining));
-            }
+        ));
+        for delta in &report.drive_deltas {
+            self.log(&format!(
+                "  {} free space: {} -> {}",
+                delta.root,
+                format_bytes(delta.free_before),
+                format_bytes(delta.free_after)
+            ));
         }
-        if !res.errors.is_empty() {
-            append_log(
-                state.controls.log,
-                &format!(
-                    "  [{}] {} error sample(s): {}",
-                    res.rule_id,
-                    res.errors.len(),
-                    res.errors
-                        .iter()
-                        .take(3)
-                        .cloned()
-                        .collect::<Vec<_>>()
-                        .join(" | ")
-                ),
-            );
-        }
-    }
 
-    if let Some(ref p) = report.log_json_path {
-        append_log(state.controls.log, &format!("Saved JSON log: {}", p.display()));
-    }
-    if let Some(ref p) = report.log_txt_path {
-        append_log(state.controls.log, &format!("Saved TXT log: {}", p.display()));
-    }
-
-    update_status_bar(state);
-}
-
-unsafe fn drain_worker_events(state: &mut WindowState) {
-    let drained: Vec<UiEvent> = {
-        let mut q = match state.events.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        q.drain(..).collect()
-    };
-
-    for ev in drained {
-        match ev {
-            UiEvent::Progress {
-                current,
-                total,
-                message,
-            } => {
-                let pct = if total > 0 {
-                    ((current * 100) / total).min(100)
-                } else {
-                    0
+        let selected = self.selected_uid();
+        {
+            let mut rows = self.rows.borrow_mut();
+            for result in &report.results {
+                let Some(row) = rows.iter_mut().find(|r| r.rule_id == result.rule_id) else {
+                    continue;
                 };
-                SendMessageW(state.controls.progress, PBM_SETPOS, pct as WPARAM, 0);
-                set_status_part(state.controls.statusbar, 1, &message);
-            }
-            UiEvent::ScanComplete(report) => {
-                SendMessageW(state.controls.progress, PBM_SETPOS, 100, 0);
-                populate_scan_report(state, report);
-                set_controls_busy(state, false);
-            }
-            UiEvent::CleanComplete(report) => {
-                SendMessageW(state.controls.progress, PBM_SETPOS, 100, 0);
-                apply_clean_report(state, report);
-                set_controls_busy(state, false);
-            }
-            UiEvent::RadarComplete { root, report } => {
-                SendMessageW(state.controls.progress, PBM_SETPOS, 100, 0);
-                populate_radar_report(state, root, report);
-                set_controls_busy(state, false);
-            }
-            UiEvent::LogLine(line) => {
-                append_log(state.controls.log, &line);
-            }
-            UiEvent::WslCleanComplete(summary) => {
-                SendMessageW(state.controls.progress, PBM_SETPOS, 100, 0);
-                append_log(
-                    state.controls.log,
-                    &format!(
-                        "WSL cleanup complete: {} step(s) succeeded, {} failed.",
-                        summary.succeeded, summary.failed
-                    ),
+                row.status = format!(
+                    "{} {} ({} locked, {} blocked)",
+                    if report.dry_run {
+                        "Dry Run: would free"
+                    } else {
+                        "Freed"
+                    },
+                    format_bytes(result.bytes_freed),
+                    result.skipped_locked,
+                    result.skipped_blocked
                 );
-                set_controls_busy(state, false);
-                update_status_bar(state);
-            }
-            UiEvent::Error(err) => {
-                SendMessageW(state.controls.progress, PBM_SETPOS, 0, 0);
-                append_log(state.controls.log, &format!("Error: {err}"));
-                set_controls_busy(state, false);
-                update_status_bar(state);
-            }
-        }
-    }
-}
-
-fn push_event(events: &Arc<Mutex<VecDeque<UiEvent>>>, hwnd_raw: isize, ev: UiEvent) {
-    {
-        let mut q = match events.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        q.push_back(ev);
-    }
-    unsafe {
-        PostMessageW(hwnd_raw as HWND, WM_APP_WORKER_EVENT, 0, 0);
-    }
-}
-
-unsafe fn on_button_click(hwnd: HWND, state: &mut WindowState, id: usize) {
-    match id {
-        IDC_BTN_SCAN => start_scan(hwnd, state),
-        IDC_BTN_CLEAN => start_clean(hwnd, state),
-        IDC_BTN_RADAR => start_radar(hwnd, state),
-        IDC_BTN_ADMIN => restart_as_admin(hwnd, state),
-        IDC_BTN_SEL_T1 => {
-            for i in 0..state.rows.len() {
-                let check = !state.rows[i].read_only
-                    && state.rows[i].tier == 1
-                    && (state.ctx.is_elevated || !state.rows[i].requires_admin);
-                set_row_checked(state, i, check);
-            }
-            update_status_bar(state);
-        }
-        IDC_BTN_SEL_NONE => {
-            for i in 0..state.rows.len() {
-                set_row_checked(state, i, false);
-            }
-            update_status_bar(state);
-        }
-        IDC_BTN_IGNORE => ignore_selected_row(state),
-        IDC_BTN_WSL => start_wsl_cleanup(hwnd, state),
-        IDC_BTN_THEME => {
-            state.dark_mode = !state.dark_mode;
-            apply_theme(hwnd, state);
-            append_log(
-                state.controls.log,
-                &format!(
-                    "Switched theme to {}.",
-                    if state.dark_mode { "Dark" } else { "Light" }
-                ),
-            );
-        }
-        _ => {}
-    }
-}
-
-unsafe fn start_wsl_cleanup(hwnd: HWND, state: &mut WindowState) {
-    if state.busy {
-        return;
-    }
-
-    let dry_run = SendMessageW(state.controls.chk_dry_run, BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
-    let mode_note = if dry_run {
-        "\n\nMode: DRY RUN (Preview) is checked — commands will only be printed to the log and wsl.exe will NOT be executed."
-    } else {
-        "\n\nMode: Live execution via wsl.exe (streaming output into the log)."
-    };
-
-    let msg1 = format!(
-        "Run opt-in WSL user-cache cleanup?\n\n\
-         User-cache commands:\n\
-         - npm cache clean --force\n\
-         - rm -rf ~/.npm/_npx ~/.cache/uv ~/.cache/t3code ~/.t3/userdata/logs/*\n\n\
-         Safety guarantee:\n\
-         .vhdx virtual disks, ~/.claude/projects, ~/.codex/sessions, and tesis are NEVER touched.{mode_note}"
-    );
-    let wide_msg1 = to_wide(&msg1);
-    let wide_title1 = to_wide("Opt-In WSL Cache Cleanup");
-    let resp1 = MessageBoxW(
-        hwnd,
-        wide_msg1.as_ptr(),
-        wide_title1.as_ptr(),
-        MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
-    );
-    if resp1 != IDYES {
-        append_log(state.controls.log, "WSL cleanup canceled by user.");
-        return;
-    }
-
-    let msg2 = "Also include optional WSL root maintenance?\n\n\
-                Command:\n\
-                wsl -u root -- journalctl --vacuum-size=50M && apt-get clean\n\n\
-                Click [No] to run user-cache cleanup only.";
-    let wide_msg2 = to_wide(msg2);
-    let wide_title2 = to_wide("Optional WSL Root Maintenance");
-    let resp2 = MessageBoxW(
-        hwnd,
-        wide_msg2.as_ptr(),
-        wide_title2.as_ptr(),
-        MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
-    );
-    let clean_root_maintenance = resp2 == IDYES;
-
-    let opts = WslCleanupOptions {
-        distro: None,
-        clean_user_caches: true,
-        clean_root_maintenance,
-    };
-
-    if dry_run {
-        let steps = build_wsl_commands(&opts);
-        append_log(
-            state.controls.log,
-            &format!(
-                "[DRY RUN] Previewing {} allowlisted WSL command step(s) (wsl.exe was NOT executed):",
-                steps.len()
-            ),
-        );
-        for step in steps {
-            let prefix = if step.as_root {
-                "wsl.exe -u root -- sh -lc"
-            } else {
-                "wsl.exe -- sh -lc"
-            };
-            append_log(
-                state.controls.log,
-                &format!("  [DRY RUN] {} -> {prefix} \"{}\"", step.label, step.command),
-            );
-        }
-        return;
-    }
-
-    set_controls_busy(state, true);
-    SendMessageW(state.controls.progress, PBM_SETPOS, 20, 0);
-    set_status_part(
-        state.controls.statusbar,
-        1,
-        "Running opt-in WSL cache cleanup...",
-    );
-    append_log(
-        state.controls.log,
-        &format!(
-            "Starting opt-in WSL cleanup (user_caches=true, root_maintenance={clean_root_maintenance})..."
-        ),
-    );
-
-    let events = Arc::clone(&state.events);
-    let hwnd_raw = hwnd as isize;
-
-    thread::spawn(move || {
-        let summary = execute_wsl_cleanup(&RealWslExecutor, &opts, |line| {
-            push_event(&events, hwnd_raw, UiEvent::LogLine(format!("[WSL] {line}")));
-        });
-        push_event(&events, hwnd_raw, UiEvent::WslCleanComplete(summary));
-    });
-}
-
-unsafe fn start_scan(hwnd: HWND, state: &mut WindowState) {
-    if state.busy {
-        return;
-    }
-    set_controls_busy(state, true);
-    SendMessageW(state.controls.progress, PBM_SETPOS, 0, 0);
-    append_log(state.controls.log, "Starting read-only scan...");
-
-    let ctx = state.ctx.clone();
-    let exe_dir = state.exe_dir.clone();
-    let ignore_list = state.ignore_list.clone();
-    let events = Arc::clone(&state.events);
-    let hwnd_raw = hwnd as isize;
-
-    thread::spawn(move || {
-        let rules = match load_rules(exe_dir.as_deref()) {
-            Ok(r) => r,
-            Err(e) => {
-                push_event(&events, hwnd_raw, UiEvent::Error(format!("Failed to load rules: {e}")));
-                return;
-            }
-        };
-        let events_prog = Arc::clone(&events);
-        let report = scan_all(&ctx, &rules, &ignore_list, |cur, total, name| {
-            push_event(
-                &events_prog,
-                hwnd_raw,
-                UiEvent::Progress {
-                    current: cur,
-                    total,
-                    message: format!("Scanning {cur}/{total}: {name}"),
-                },
-            );
-        });
-        push_event(&events, hwnd_raw, UiEvent::ScanComplete(report));
-    });
-}
-
-unsafe fn start_clean(hwnd: HWND, state: &mut WindowState) {
-    if state.busy {
-        return;
-    }
-
-    let mut selected_items: Vec<ScanItem> = Vec::new();
-    for (idx, row) in state.rows.iter().enumerate() {
-        if row.read_only || !is_row_checked(state.controls.listview, idx) {
-            continue;
-        }
-        if let Some(ref item) = row.scan_item {
-            selected_items.push(item.clone());
-        }
-    }
-
-    if selected_items.is_empty() {
-        let msg = to_wide("No cleanable items are checked.\n\nRun [Scan] first and check one or more items.");
-        let title = to_wide("Nothing Selected");
-        MessageBoxW(hwnd, msg.as_ptr(), title.as_ptr(), MB_OK | MB_ICONINFORMATION);
-        return;
-    }
-
-    let dry_run = SendMessageW(state.controls.chk_dry_run, BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
-
-    if !dry_run {
-        // Check if any selected items require Administrator privileges.
-        let admin_items: Vec<&ScanItem> = selected_items
-            .iter()
-            .filter(|it| it.requires_admin && !state.ctx.is_elevated)
-            .collect();
-        if !admin_items.is_empty() {
-            let names: Vec<&str> = admin_items.iter().map(|i| i.name.as_str()).collect();
-            let prompt = format!(
-                "{} selected item(s) require Administrator privileges:\n\n- {}\n\nClick [Yes] to skip them and continue with non-admin items, or [No] to cancel (then click [Restart as Admin]).",
-                admin_items.len(),
-                names.join("\n- ")
-            );
-            let wide_prompt = to_wide(&prompt);
-            let wide_title = to_wide("Administrator Privileges Required");
-            let resp = MessageBoxW(
-                hwnd,
-                wide_prompt.as_ptr(),
-                wide_title.as_ptr(),
-                MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
-            );
-            if resp != IDYES {
-                append_log(
-                    state.controls.log,
-                    "Clean canceled. Click [Restart as Admin] to include admin-only items.",
-                );
-                return;
-            }
-            selected_items.retain(|it| !it.requires_admin);
-            if selected_items.is_empty() {
-                append_log(
-                    state.controls.log,
-                    "No non-admin items remain to clean.",
-                );
-                return;
-            }
-        }
-
-        let total_bytes: u64 = selected_items.iter().map(|i| i.bytes).sum();
-        let mut running_procs: Vec<String> = Vec::new();
-        for it in &selected_items {
-            for p in &it.running_processes {
-                if !running_procs.contains(p) {
-                    running_procs.push(p.clone());
+                if !report.dry_run {
+                    row.set_bytes(row.bytes.saturating_sub(result.bytes_freed));
                 }
             }
         }
-        let running_warn = if running_procs.is_empty() {
-            String::new()
+        for result in report.results.iter().filter(|r| !r.errors.is_empty()) {
+            let samples: Vec<&str> = result.errors.iter().take(3).map(String::as_str).collect();
+            self.log(&format!(
+                "  [{}] {} error sample(s): {}",
+                result.rule_id,
+                result.errors.len(),
+                samples.join(" | ")
+            ));
+        }
+        if let Some(path) = &report.log_json_path {
+            self.log(&format!("Saved JSON log: {}", path.display()));
+        }
+        if let Some(path) = &report.log_txt_path {
+            self.log(&format!("Saved TXT log: {}", path.display()));
+        }
+        self.rebuild_list(selected);
+    }
+
+    unsafe fn start_wsl_cleanup(&self) {
+        if self.busy.get() {
+            return;
+        }
+        let hwnd = self.hwnd.get();
+        let question = MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2;
+        let dry_run = self.is_dry_run();
+        let mode_note = if dry_run {
+            "Mode: DRY RUN (Preview) is checked — commands will only be printed to the log and wsl.exe will NOT be executed."
         } else {
-            format!(
-                "\n\nWARNING — Running process(es) detected: {}\nLocked files will be skipped automatically.",
-                running_procs.join(", ")
-            )
+            "Mode: Live execution via wsl.exe (streaming output into the log)."
         };
-        let confirm = format!(
-            "Permanently delete {} selected item(s) (est. {})?\n\nThis BYPASSES the Recycle Bin and cannot be undone.{running_warn}",
-            selected_items.len(),
-            format_bytes(total_bytes)
+        let prompt = format!(
+            "Run opt-in WSL user-cache cleanup?\n\n\
+             User-cache commands:\n\
+             - npm cache clean --force\n\
+             - rm -rf ~/.npm/_npx ~/.cache/uv ~/.cache/t3code ~/.t3/userdata/logs/*\n\n\
+             Safety guarantee:\n\
+             .vhdx virtual disks, ~/.claude/projects, ~/.codex/sessions, and tesis are NEVER touched.\n\n\
+             {mode_note}"
         );
-        let wide_confirm = to_wide(&confirm);
-        let wide_title = to_wide("Confirm Permanent Deletion");
-        let resp = MessageBoxW(
-            hwnd,
-            wide_confirm.as_ptr(),
-            wide_title.as_ptr(),
-            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
-        );
-        if resp != IDYES {
-            append_log(state.controls.log, "Clean canceled by user.");
+        if message_box(hwnd, &prompt, "Opt-In WSL Cache Cleanup", question) != IDYES {
+            self.log("WSL cleanup canceled by user.");
             return;
         }
-    }
+        let clean_root_maintenance = message_box(
+            hwnd,
+            "Also include optional WSL root maintenance?\n\n\
+             Command:\n\
+             wsl -u root -- journalctl --vacuum-size=50M && apt-get clean\n\n\
+             Click [No] to run user-cache cleanup only.",
+            "Optional WSL Root Maintenance",
+            question,
+        ) == IDYES;
+        // The confirmations pump messages, so another operation could have started.
+        if self.busy.get() {
+            return;
+        }
 
-    let selected_ids: HashSet<String> = selected_items.iter().map(|i| i.rule_id.clone()).collect();
-    set_controls_busy(state, true);
-    SendMessageW(state.controls.progress, PBM_SETPOS, 0, 0);
-    append_log(
-        state.controls.log,
+        let options = WslCleanupOptions {
+            distro: None,
+            clean_user_caches: true,
+            clean_root_maintenance,
+        };
         if dry_run {
-            "Starting Dry Run preview (no files will be deleted)..."
-        } else {
-            "Starting cleanup..."
-        },
-    );
-
-    let ctx = state.ctx.clone();
-    let state_dir = state.state_dir.clone();
-    let events = Arc::clone(&state.events);
-    let hwnd_raw = hwnd as isize;
-
-    thread::spawn(move || {
-        let events_prog = Arc::clone(&events);
-        let svc_ctrl = Win32ServiceController;
-        let report = clean_selected(
-            &ctx,
-            &selected_items,
-            &selected_ids,
-            dry_run,
-            false,
-            &svc_ctrl,
-            Some(&state_dir),
-            |cur, total, name| {
-                let verb = if dry_run { "Previewing" } else { "Cleaning" };
-                push_event(
-                    &events_prog,
-                    hwnd_raw,
-                    UiEvent::Progress {
-                        current: cur,
-                        total,
-                        message: format!("{verb} {cur}/{total}: {name}"),
-                    },
-                );
-            },
-        );
-        push_event(&events, hwnd_raw, UiEvent::CleanComplete(report));
-    });
-}
-
-unsafe fn get_window_text_string(hwnd: HWND) -> String {
-    let len = GetWindowTextLengthW(hwnd);
-    if len <= 0 {
-        return String::new();
-    }
-    let mut buf = vec![0u16; (len + 1) as usize];
-    let copied = GetWindowTextW(hwnd, buf.as_mut_ptr(), len + 1);
-    String::from_utf16_lossy(&buf[..copied.max(0) as usize])
-}
-
-unsafe fn start_radar(hwnd: HWND, state: &mut WindowState) {
-    if state.busy {
-        return;
-    }
-    let raw = get_window_text_string(state.controls.cmb_radar).trim().to_string();
-    if raw.is_empty() {
-        append_log(state.controls.log, "Enter a valid Radar Root directory first.");
-        return;
-    }
-    let root = PathBuf::from(&raw);
-    if !root.is_dir() {
-        append_log(
-            state.controls.log,
-            &format!("Radar Root does not exist or is not a directory: {}", root.display()),
-        );
-        return;
-    }
-
-    set_controls_busy(state, true);
-    SendMessageW(state.controls.progress, PBM_SETPOS, 50, 0);
-    set_status_part(
-        state.controls.statusbar,
-        1,
-        &format!("Scanning Radar: {}...", root.display()),
-    );
-    append_log(
-        state.controls.log,
-        &format!(
-            "Running read-only Large Folder Radar (> {}) on {} (30s cap)...",
-            format_bytes(DEFAULT_RADAR_THRESHOLD_BYTES),
-            root.display()
-        ),
-    );
-
-    let ctx = state.ctx.clone();
-    let covered = state.covered_paths.clone();
-    let events = Arc::clone(&state.events);
-    let hwnd_raw = hwnd as isize;
-
-    thread::spawn(move || {
-        let blocklist = HardBlocklist::from_context(&ctx);
-        let report = scan_large_folder_radar_ex(
-            &[root.clone()],
-            DEFAULT_RADAR_THRESHOLD_BYTES,
-            Duration::from_secs(30),
-            &covered,
-            &blocklist,
-            ctx.is_elevated,
-        );
-        push_event(&events, hwnd_raw, UiEvent::RadarComplete { root, report });
-    });
-}
-
-unsafe fn ignore_selected_row(state: &mut WindowState) {
-    let idx = SendMessageW(
-        state.controls.listview,
-        LVM_GETNEXTITEM,
-        (-1isize) as WPARAM,
-        LVNI_SELECTED as LPARAM,
-    );
-    if idx < 0 || (idx as usize) >= state.rows.len() {
-        append_log(
-            state.controls.log,
-            "Select a row first to add its target path(s) to wgd-ignore.json.",
-        );
-        return;
-    }
-    ignore_row_at(state, idx as usize);
-}
-
-unsafe fn ignore_row_at(state: &mut WindowState, i: usize) {
-    if i >= state.rows.len() {
-        return;
-    }
-    let paths = state.rows[i].paths.clone();
-    if paths.is_empty() {
-        append_log(state.controls.log, "Selected row has no target paths to ignore.");
-        return;
-    }
-    let row_name = state.rows[i].name.clone();
-    for p in &paths {
-        state.ignore_list.insert(normalize_for_match(p));
-    }
-    if let Err(e) = UserState::save_ignore_list(&state.state_dir, &state.ignore_list) {
-        append_log(state.controls.log, &format!("Failed to save ignore list: {e}"));
-        return;
-    }
-    state.updating_list = true;
-    SendMessageW(state.controls.listview, LVM_DELETEITEM, i as WPARAM, 0);
-    state.rows.remove(i);
-    state.updating_list = false;
-    update_status_bar(state);
-    append_log(
-        state.controls.log,
-        &format!(
-            "Ignored \"{row_name}\" ({} path(s) saved to wgd-ignore.json).",
-            paths.len()
-        ),
-    );
-}
-
-unsafe fn open_row_in_explorer(hwnd: HWND, state: &WindowState, idx: usize) {
-    if idx >= state.rows.len() {
-        return;
-    }
-    let target = state.rows[idx]
-        .paths
-        .iter()
-        .find(|p| p.exists())
-        .map(|p| {
-            if p.is_file() {
-                p.parent().map(PathBuf::from).unwrap_or_else(|| p.clone())
-            } else {
-                p.clone()
+            let steps = build_wsl_commands(&options);
+            self.log(&format!(
+                "[DRY RUN] Previewing {} allowlisted WSL command step(s) (wsl.exe was NOT executed):",
+                steps.len()
+            ));
+            for step in steps {
+                let user = if step.as_root { " -u root" } else { "" };
+                self.log(&format!(
+                    "  [DRY RUN] {} -> wsl.exe{user} -- sh -lc \"{}\"",
+                    step.label, step.command
+                ));
             }
+            return;
+        }
+
+        self.begin_operation(
+            "WSL [wsl.exe]: running opt-in cache cleanup".to_string(),
+            20,
+        );
+        self.log(&format!(
+            "Starting opt-in WSL cleanup (user_caches=true, root_maintenance={clean_root_maintenance})..."
+        ));
+        let queue = self.queue();
+        thread::spawn(move || {
+            let summary = execute_wsl_cleanup(&RealWslExecutor, &options, |line| {
+                queue.push(UiEvent::LogLine(format!("[WSL] {line}")));
+            });
+            queue.push(UiEvent::WslCleanComplete(summary));
         });
-    if let Some(dir) = target {
-        let verb = to_wide("open");
-        let wide_path = to_wide(&dir.to_string_lossy());
-        ShellExecuteW(
-            hwnd,
-            verb.as_ptr(),
-            wide_path.as_ptr(),
+    }
+
+    unsafe fn ignore_row(&self, index: usize) {
+        let (name, paths) = {
+            let rows = self.rows.borrow();
+            (rows[index].name.clone(), rows[index].paths.clone())
+        };
+        if paths.is_empty() {
+            self.log("Selected row has no target paths to ignore.");
+            return;
+        }
+        let mut ignored = self.ignore_list.borrow().clone();
+        ignored.extend(paths.iter().map(|p| normalize_for_match(p)));
+        if let Err(e) = UserState::save_ignore_list(&self.state_dir, &ignored) {
+            self.log(&format!("Failed to save ignore list: {e}"));
+            return;
+        }
+        self.ignore_list.replace(ignored);
+
+        let selected = self.selected_uid();
+        let removed = self.rows.borrow_mut().remove(index);
+        self.rebuild_list(selected);
+        if selected == Some(removed.uid) {
+            self.reset_tree("select a row to see its folders");
+        }
+        self.log(&format!(
+            "Ignored \"{name}\" ({} path(s) saved to wgd-ignore.json).",
+            paths.len()
+        ));
+    }
+
+    unsafe fn open_row(&self, index: usize) {
+        let target = self.rows.borrow()[index]
+            .paths
+            .iter()
+            .find(|p| p.exists())
+            .cloned();
+        match target {
+            Some(path) if path.is_file() => {
+                open_folder(self.hwnd.get(), path.parent().unwrap_or(&path))
+            }
+            Some(path) => open_folder(self.hwnd.get(), &path),
+            None => self.log("No existing target folder found for this row."),
+        }
+    }
+
+    unsafe fn show_context_menu(&self, index: usize) {
+        let uid = self.rows.borrow()[index].uid;
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return;
+        }
+        append_menu_item(menu, IDM_CTX_OPEN_EXPLORER, "Open in Explorer");
+        append_menu_item(menu, IDM_CTX_INSPECT_TREE, "Inspect Directory Tree");
+        append_menu_item(menu, IDM_CTX_COPY_PATHS, "Copy Path(s) to Clipboard");
+        append_menu_item(menu, IDM_CTX_INSPECT_LOG, "Inspect Target Paths in Log");
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        append_menu_item(menu, IDM_CTX_IGNORE, "Add to Ignore List");
+
+        let mut cursor = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut cursor);
+        let command = TrackPopupMenu(
+            menu,
+            TPM_RIGHTBUTTON | TPM_RETURNCMD,
+            cursor.x,
+            cursor.y,
+            0,
+            self.hwnd.get(),
             null(),
-            null(),
-            SW_SHOWNORMAL,
-        );
-    } else {
-        append_log(state.controls.log, "No existing target folder found for this row.");
-    }
-}
+        ) as usize;
+        DestroyMenu(menu);
 
-unsafe fn copy_text_to_clipboard(hwnd: HWND, text: &str) -> Result<(), String> {
-    let wide = to_wide(text);
-    let byte_len = wide.len() * size_of::<u16>();
-
-    if OpenClipboard(hwnd) == 0 {
-        return Err(format!("OpenClipboard failed (error {})", GetLastError()));
-    }
-    if EmptyClipboard() == 0 {
-        let err = GetLastError();
-        CloseClipboard();
-        return Err(format!("EmptyClipboard failed (error {err})"));
-    }
-
-    let hmem = GlobalAlloc(GMEM_MOVEABLE, byte_len);
-    if hmem.is_null() {
-        let err = GetLastError();
-        CloseClipboard();
-        return Err(format!("GlobalAlloc failed (error {err})"));
-    }
-
-    let ptr = GlobalLock(hmem);
-    if ptr.is_null() {
-        let err = GetLastError();
-        let _ = GlobalFree(hmem);
-        CloseClipboard();
-        return Err(format!("GlobalLock failed (error {err})"));
-    }
-
-    std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr as *mut u16, wide.len());
-    GlobalUnlock(hmem);
-
-    if SetClipboardData(CF_UNICODETEXT, hmem).is_null() {
-        let err = GetLastError();
-        let _ = GlobalFree(hmem);
-        CloseClipboard();
-        return Err(format!("SetClipboardData failed (error {err})"));
-    }
-
-    CloseClipboard();
-    Ok(())
-}
-
-unsafe fn show_row_context_menu(hwnd: HWND, state: &mut WindowState, idx: usize) {
-    if idx >= state.rows.len() {
-        return;
-    }
-    let hmenu = CreatePopupMenu();
-    if hmenu.is_null() {
-        return;
-    }
-
-    let lbl_open = to_wide("Open in Explorer");
-    let lbl_copy = to_wide("Copy Path(s) to Clipboard");
-    let lbl_inspect = to_wide("Inspect Target Paths in Log");
-    let lbl_ignore = to_wide("Add to Ignore List");
-
-    AppendMenuW(hmenu, MF_STRING, IDM_CTX_OPEN_EXPLORER, lbl_open.as_ptr());
-    AppendMenuW(hmenu, MF_STRING, IDM_CTX_COPY_PATHS, lbl_copy.as_ptr());
-    AppendMenuW(hmenu, MF_STRING, IDM_CTX_INSPECT_LOG, lbl_inspect.as_ptr());
-    AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
-    AppendMenuW(hmenu, MF_STRING, IDM_CTX_IGNORE, lbl_ignore.as_ptr());
-
-    let mut pt = POINT { x: 0, y: 0 };
-    GetCursorPos(&mut pt);
-
-    let cmd = TrackPopupMenu(
-        hmenu,
-        TPM_RIGHTBUTTON | TPM_RETURNCMD,
-        pt.x,
-        pt.y,
-        0,
-        hwnd,
-        null(),
-    ) as usize;
-    DestroyMenu(hmenu);
-
-    match cmd {
-        IDM_CTX_OPEN_EXPLORER => open_row_in_explorer(hwnd, state, idx),
-        IDM_CTX_COPY_PATHS => {
-            let paths = &state.rows[idx].paths;
-            if paths.is_empty() {
-                append_log(state.controls.log, "No target paths to copy for this row.");
-                return;
+        // The menu pumps messages, so a finished scan can have replaced the rows meanwhile.
+        let index = self.rows.borrow().iter().position(|r| r.uid == uid);
+        let Some(index) = index else {
+            return;
+        };
+        match command {
+            IDM_CTX_OPEN_EXPLORER => self.open_row(index),
+            IDM_CTX_INSPECT_TREE => {
+                self.tree.set_preference(true);
+                self.layout();
+                self.inspect_row(index);
             }
-            let joined = paths
-                .iter()
-                .map(|p| p.to_string_lossy().into_owned())
-                .collect::<Vec<_>>()
-                .join("\r\n");
-            match copy_text_to_clipboard(hwnd, &joined) {
-                Ok(()) => append_log(
-                    state.controls.log,
-                    &format!("Copied {} path(s) to clipboard.", paths.len()),
-                ),
-                Err(e) => append_log(state.controls.log, &format!("Clipboard error: {e}")),
-            }
+            IDM_CTX_COPY_PATHS => self.copy_row_paths(index),
+            IDM_CTX_INSPECT_LOG => self.log_row_paths(index),
+            IDM_CTX_IGNORE => self.ignore_row(index),
+            _ => {}
         }
-        IDM_CTX_INSPECT_LOG => {
-            let row = &state.rows[idx];
-            const MAX_LOGGED: usize = 20;
-            append_log(
-                state.controls.log,
-                &format!(
-                    "Target paths for \"{}\" ({} total):",
-                    row.name,
-                    row.paths.len()
-                ),
-            );
-            for p in row.paths.iter().take(MAX_LOGGED) {
-                append_log(state.controls.log, &format!("  - {}", p.display()));
-            }
-            if row.paths.len() > MAX_LOGGED {
-                append_log(
-                    state.controls.log,
-                    &format!("  ... and {} more path(s).", row.paths.len() - MAX_LOGGED),
-                );
-            }
-        }
-        IDM_CTX_IGNORE => ignore_row_at(state, idx),
-        _ => {}
     }
-}
 
-unsafe fn restart_as_admin(hwnd: HWND, state: &mut WindowState) {
-    if state.ctx.is_elevated {
-        return;
+    fn row_paths(&self, index: usize) -> Vec<String> {
+        self.rows.borrow()[index]
+            .paths
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect()
     }
-    let Ok(exe) = std::env::current_exe() else {
-        append_log(state.controls.log, "Failed to resolve current executable path.");
-        return;
-    };
-    let verb = to_wide("runas");
-    let file = to_wide(&exe.to_string_lossy());
-    let profile_trimmed = state
-        .ctx
-        .user_profile
-        .to_string_lossy()
-        .trim_end_matches('\\')
-        .to_string();
-    let params_str = format!("--user-profile \"{profile_trimmed}\"");
-    let params = to_wide(&params_str);
 
-    let mut sei: SHELLEXECUTEINFOW = std::mem::zeroed();
-    sei.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
-    sei.hwnd = hwnd;
-    sei.lpVerb = verb.as_ptr();
-    sei.lpFile = file.as_ptr();
-    sei.lpParameters = params.as_ptr();
-    sei.nShow = SW_SHOWNORMAL;
-
-    if ShellExecuteExW(&mut sei) != 0 {
-        PostMessageW(hwnd, WM_CLOSE, 0, 0);
-    } else {
-        let err = GetLastError();
-        append_log(
-            state.controls.log,
-            &format!("UAC relaunch canceled or failed (code {err})."),
-        );
-    }
-}
-
-unsafe fn on_listview_notify(hwnd: HWND, state: &mut WindowState, code: u32, lparam: LPARAM) {
-    if code == LVN_ITEMCHANGED {
-        if state.updating_list {
+    unsafe fn copy_row_paths(&self, index: usize) {
+        let paths = self.row_paths(index);
+        if paths.is_empty() {
+            self.log("No target paths to copy for this row.");
             return;
         }
-        let nmlv = &*(lparam as *const NMLISTVIEW);
-        if (nmlv.uChanged & LVIF_STATE) == 0 {
-            return;
-        }
-        let old_img = (nmlv.uOldState & LVIS_STATEIMAGEMASK) >> 12;
-        let new_img = (nmlv.uNewState & LVIS_STATEIMAGEMASK) >> 12;
-        if old_img == new_img {
-            return;
-        }
-        let idx = nmlv.iItem as usize;
-        if new_img == 2 && idx < state.rows.len() {
-            if state.rows[idx].read_only {
-                set_row_checked(state, idx, false);
-                append_log(
-                    state.controls.log,
-                    "Read-only item cannot be selected for deletion (double-click to open in Explorer).",
-                );
-            } else if state.rows[idx].requires_admin && !state.ctx.is_elevated {
-                append_log(
-                    state.controls.log,
-                    &format!(
-                        "Note: \"{}\" requires Administrator privileges — click [Restart as Admin] to clean it.",
-                        state.rows[idx].name
-                    ),
-                );
-            }
-        }
-        update_status_bar(state);
-    } else if code == LVN_COLUMNCLICK {
-        let nmlv = &*(lparam as *const NMLISTVIEW);
-        if nmlv.iSubItem >= 0 {
-            sort_rows_by_column(state, nmlv.iSubItem as usize);
-        }
-    } else if code == NM_RCLICK {
-        let nmia = &*(lparam as *const NMITEMACTIVATE);
-        if nmia.iItem >= 0 {
-            show_row_context_menu(hwnd, state, nmia.iItem as usize);
-        }
-    } else if code == NM_DBLCLK {
-        let nmia = &*(lparam as *const NMITEMACTIVATE);
-        if nmia.iItem >= 0 {
-            open_row_in_explorer(hwnd, state, nmia.iItem as usize);
+        match win::copy_to_clipboard(self.hwnd.get(), &paths.join("\r\n")) {
+            Ok(()) => self.log(&format!("Copied {} path(s) to clipboard.", paths.len())),
+            Err(e) => self.log(&format!("Clipboard error: {e}")),
         }
     }
+
+    unsafe fn log_row_paths(&self, index: usize) {
+        const MAX_LOGGED: usize = 20;
+        let name = self.rows.borrow()[index].name.clone();
+        let paths = self.row_paths(index);
+        self.log(&format!(
+            "Target paths for \"{name}\" ({} total):",
+            paths.len()
+        ));
+        for path in paths.iter().take(MAX_LOGGED) {
+            self.log(&format!("  - {path}"));
+        }
+        if paths.len() > MAX_LOGGED {
+            self.log(&format!(
+                "  ... and {} more path(s).",
+                paths.len() - MAX_LOGGED
+            ));
+        }
+    }
+
+    unsafe fn restart_as_admin(&self) {
+        if self.ctx.is_elevated {
+            return;
+        }
+        let Ok(exe) = std::env::current_exe() else {
+            self.log("Failed to resolve current executable path.");
+            return;
+        };
+        let hwnd = self.hwnd.get();
+        let verb = to_wide("runas");
+        let file = to_wide(&exe.to_string_lossy());
+        // A trailing backslash would escape the closing quote.
+        let profile = self.ctx.user_profile.to_string_lossy();
+        let parameters = to_wide(&format!(
+            "--user-profile \"{}\"",
+            profile.trim_end_matches('\\')
+        ));
+
+        let mut info: SHELLEXECUTEINFOW = std::mem::zeroed();
+        info.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
+        info.hwnd = hwnd;
+        info.lpVerb = verb.as_ptr();
+        info.lpFile = file.as_ptr();
+        info.lpParameters = parameters.as_ptr();
+        info.nShow = SW_SHOWNORMAL;
+        if ShellExecuteExW(&mut info) != 0 {
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        } else {
+            let err = GetLastError();
+            self.log(&format!("UAC relaunch canceled or failed (code {err})."));
+        }
+    }
+}
+
+unsafe extern "system" fn apply_font(hwnd: HWND, font: LPARAM) -> i32 {
+    SendMessageW(hwnd, WM_SETFONT, font as WPARAM, 1);
+    1
+}
+
+unsafe fn fill_combo<'a>(combo: HWND, items: impl Iterator<Item = &'a str>) {
+    for item in items {
+        let wide = to_wide(item);
+        SendMessageW(combo, CB_ADDSTRING, 0, wide.as_ptr() as LPARAM);
+    }
+    SendMessageW(combo, CB_SETCURSEL, 0, 0);
+}
+
+unsafe fn insert_list_row(list: HWND, position: usize, row: &UiRow) {
+    for column in 0..COLUMNS.len() {
+        let mut text = to_wide(&row.cell_text(column));
+        let mut item: LVITEMW = std::mem::zeroed();
+        item.mask = LVIF_TEXT;
+        item.iItem = position as i32;
+        item.iSubItem = column as i32;
+        item.pszText = text.as_mut_ptr();
+        let ptr = &item as *const _ as LPARAM;
+        if column == 0 {
+            SendMessageW(list, LVM_INSERTITEMW, 0, ptr);
+        } else {
+            SendMessageW(list, LVM_SETITEMTEXTW, position, ptr);
+        }
+    }
+    set_item_checked(list, position, row.checked);
+}
+
+unsafe fn set_item_state(list: HWND, position: usize, state: u32, mask: u32) {
+    let mut item: LVITEMW = std::mem::zeroed();
+    item.mask = LVIF_STATE;
+    item.state = state;
+    item.stateMask = mask;
+    SendMessageW(
+        list,
+        LVM_SETITEMSTATE,
+        position,
+        &item as *const _ as LPARAM,
+    );
+}
+
+unsafe fn set_item_checked(list: HWND, position: usize, checked: bool) {
+    // State image 1 is the empty box and 2 is the checked box.
+    let image = if checked { 2 } else { 1 };
+    set_item_state(list, position, image << 12, LVIS_STATEIMAGEMASK);
 }
