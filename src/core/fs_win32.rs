@@ -1,5 +1,6 @@
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
 use std::time::Instant;
 
@@ -24,8 +25,13 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 
 use crate::core::blocklist::{normalize_for_match, HardBlocklist};
+use crate::core::diagnostics::find_locking_processes;
 
 pub const MAX_ERROR_SAMPLES: usize = 25;
+
+/// Restart Manager lookups per `delete_path` call. Each lookup is slow, so mass-locked folders
+/// only get owner names for the first few files.
+const MAX_LOCK_OWNER_LOOKUPS: usize = 5;
 
 struct FindHandle(HANDLE);
 impl Drop for FindHandle {
@@ -661,6 +667,24 @@ fn is_lock_or_perm_error(err: u32) -> bool {
     )
 }
 
+fn skip_file_message(path: &Path, err: u32, lookups_used: &AtomicUsize) -> String {
+    let base = format!("Skip file {} (err={err})", path.display());
+    if !matches!(err, ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION) {
+        return base;
+    }
+    // Shared across rayon workers: each file has its own `DeleteStats`, so its error count
+    // cannot limit the lookups.
+    if lookups_used.fetch_add(1, Ordering::Relaxed) >= MAX_LOCK_OWNER_LOOKUPS {
+        return base;
+    }
+    let owners = find_locking_processes(path);
+    if owners.is_empty() {
+        base
+    } else {
+        format!("{base} locked by: {}", owners.join(", "))
+    }
+}
+
 fn fallback_delete_win32(wide: &[u16], is_dir: bool) -> Result<(), u32> {
     let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
     if attrs == INVALID_FILE_ATTRIBUTES {
@@ -789,6 +813,7 @@ pub fn delete_path(
     dry_run: bool,
 ) -> DeleteStats {
     let mut stats = DeleteStats::default();
+    let lock_lookups_used = AtomicUsize::new(0);
 
     if is_excluded(path, excludes) {
         return stats;
@@ -853,7 +878,7 @@ pub fn delete_path(
                 if is_lock_or_perm_error(err) {
                     stats.skipped_locked += 1;
                 }
-                stats.push_error(format!("Skip file {} (err={err})", path.display()));
+                stats.push_error(skip_file_message(path, err, &lock_lookups_used));
             }
         }
         return stats;
@@ -868,7 +893,14 @@ pub fn delete_path(
         }
     }
 
-    delete_dir_inner(path, delete_root_dir, excludes, blocklist, dry_run)
+    delete_dir_inner(
+        path,
+        delete_root_dir,
+        excludes,
+        blocklist,
+        dry_run,
+        &lock_lookups_used,
+    )
 }
 
 fn delete_dir_inner(
@@ -877,6 +909,7 @@ fn delete_dir_inner(
     excludes: &[String],
     blocklist: &HardBlocklist,
     dry_run: bool,
+    lock_lookups_used: &AtomicUsize,
 ) -> DeleteStats {
     let mut stats = DeleteStats::default();
 
@@ -938,7 +971,7 @@ fn delete_dir_inner(
                         if is_lock_or_perm_error(err) {
                             s.skipped_locked = 1;
                         }
-                        s.push_error(format!("Skip file {} (err={err})", entry.path.display()));
+                        s.push_error(skip_file_message(&entry.path, err, lock_lookups_used));
                     }
                 }
                 s
@@ -984,7 +1017,16 @@ fn delete_dir_inner(
     if !subdirs.is_empty() {
         let sub_stats = subdirs
             .par_iter()
-            .map(|entry| delete_dir_inner(&entry.path, true, excludes, blocklist, dry_run))
+            .map(|entry| {
+                delete_dir_inner(
+                    &entry.path,
+                    true,
+                    excludes,
+                    blocklist,
+                    dry_run,
+                    lock_lookups_used,
+                )
+            })
             .reduce(DeleteStats::default, |mut acc, s| {
                 acc.merge(s);
                 acc

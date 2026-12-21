@@ -1,15 +1,16 @@
 #![windows_subsystem = "windows"]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use windows_gunk_decimator::core::blocklist::HardBlocklist;
 use windows_gunk_decimator::core::context::UserContext;
+use windows_gunk_decimator::core::diagnostics::audit_rules_toml;
 use windows_gunk_decimator::core::engine::{format_bytes, scan_all};
 use windows_gunk_decimator::core::resolvers::{
     scan_large_folder_radar_ex, DEFAULT_RADAR_THRESHOLD_BYTES,
 };
-use windows_gunk_decimator::core::rules::load_rules;
+use windows_gunk_decimator::core::rules::{load_rules, EMBEDDED_RULES_TOML};
 use windows_gunk_decimator::core::system::UserState;
 use windows_gunk_decimator::ui;
 
@@ -37,12 +38,59 @@ fn print_help() {
          \t(no args)                Launch native Win32 GUI\n\
          \t--scan-only, --dry-run   Run read-only CLI scan of all rules and exit\n\
          \t--radar <PATH>           Run read-only Large Folder Radar (>500 MB) on PATH\n\
+         \t--audit-rules [PATH]     Check a rule pack (default: embedded rules) against the\n\
+         \t                         Hard Blocklist; exits with 1 if blocked or invalid\n\
          \t--user-profile <DIR>     Override target user profile directory\n\
          \t--json                   Emit JSON output (CLI mode)\n\
          \t--version                Print version and exit\n\
          \t--help                   Print this help and exit\n",
         env!("CARGO_PKG_VERSION")
     );
+}
+
+/// Returns the process exit code: 0 if the pack is safe, 1 if it is blocked or cannot be loaded.
+fn run_rule_audit(path: Option<&Path>, ctx: &UserContext, json_mode: bool) -> i32 {
+    let (source, loaded) = match path {
+        Some(p) => (
+            p.display().to_string(),
+            std::fs::read_to_string(p).map_err(|e| format!("Failed to read {}: {e}", p.display())),
+        ),
+        None => (
+            "embedded default_rules.toml".to_string(),
+            Ok(EMBEDDED_RULES_TOML.to_string()),
+        ),
+    };
+    let report = match loaded.and_then(|toml| audit_rules_toml(&toml, ctx)) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("Rule audit failed: {e}");
+            return 1;
+        }
+    };
+
+    let passed = report.blocked_targets.is_empty();
+    if json_mode {
+        println!("{}", serde_json::to_string_pretty(&report).unwrap());
+    } else {
+        println!("Rule Audit (read-only): {source}");
+        println!(
+            "Rules: {} | Accepted targets: {} | Read-only targets: {} | Blocked targets: {} | Warnings: {}",
+            report.total_rules,
+            report.accepted_targets,
+            report.read_only_targets,
+            report.blocked_targets.len(),
+            report.warnings.len()
+        );
+        for f in &report.blocked_targets {
+            println!("  BLOCKED  [{}] {} -> {}", f.rule_id, f.target, f.expanded);
+            println!("           {}", f.reason);
+        }
+        for w in &report.warnings {
+            println!("  WARNING  {w}");
+        }
+        println!("Result: {}", if passed { "PASS" } else { "FAIL" });
+    }
+    i32::from(!passed)
 }
 
 fn main() {
@@ -52,6 +100,8 @@ fn main() {
     let mut show_version = false;
     let mut json_mode = false;
     let mut radar_root: Option<PathBuf> = None;
+    let mut audit_mode = false;
+    let mut audit_path: Option<PathBuf> = None;
     let mut user_profile_override: Option<PathBuf> = None;
     let mut parse_error: Option<String> = None;
     let mut i = 0;
@@ -81,6 +131,14 @@ fn main() {
                     break;
                 }
                 radar_root = Some(PathBuf::from(&args[i]));
+            }
+            "--audit-rules" => {
+                cli_mode = true;
+                audit_mode = true;
+                if let Some(next) = args.get(i + 1).filter(|a| !a.starts_with('-')) {
+                    audit_path = Some(PathBuf::from(next));
+                    i += 1;
+                }
             }
             "--user-profile" => {
                 i += 1;
@@ -125,6 +183,10 @@ fn main() {
     if show_version {
         println!("wgd {}", env!("CARGO_PKG_VERSION"));
         return;
+    }
+
+    if audit_mode {
+        std::process::exit(run_rule_audit(audit_path.as_deref(), &ctx, json_mode));
     }
 
     let rules = match load_rules(exe_dir.as_deref()) {

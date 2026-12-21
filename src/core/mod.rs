@@ -1,5 +1,6 @@
 pub mod blocklist;
 pub mod context;
+pub mod diagnostics;
 pub mod engine;
 pub mod fs_win32;
 pub mod resolvers;

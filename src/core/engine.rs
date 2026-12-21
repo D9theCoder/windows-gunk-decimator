@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::core::blocklist::{normalize_for_match, HardBlocklist};
 use crate::core::context::UserContext;
+use crate::core::diagnostics::{compute_drive_deltas, query_fixed_drives, DriveSpaceDelta};
 use crate::core::fs_win32::{delete_path, measure_path, DeleteStats, ScanStats, MAX_ERROR_SAMPLES};
 use crate::core::resolvers::{
     discover_signatures, inspect_wsl_vhdx, resolve_keep_newest, resolve_keep_newest_entries,
@@ -74,6 +75,8 @@ pub struct CleanupReport {
     pub results: Vec<RuleCleanResult>,
     pub log_json_path: Option<PathBuf>,
     pub log_txt_path: Option<PathBuf>,
+    #[serde(default)]
+    pub drive_deltas: Vec<DriveSpaceDelta>,
 }
 
 pub fn scan_all(
@@ -357,6 +360,12 @@ pub fn clean_selected<C: ServiceController>(
         .filter(|it| selected_ids.contains(&it.rule_id))
         .collect();
 
+    let drives_before = if dry_run {
+        Vec::new()
+    } else {
+        query_fixed_drives()
+    };
+
     let total = selected.len();
     let mut results = Vec::new();
     let mut total_bytes_freed = 0u64;
@@ -419,6 +428,12 @@ pub fn clean_selected<C: ServiceController>(
         });
     }
 
+    let drive_deltas = if dry_run {
+        Vec::new()
+    } else {
+        compute_drive_deltas(&drives_before, &query_fixed_drives())
+    };
+
     let mut report = CleanupReport {
         timestamp: UserState::local_timestamp_iso(),
         is_elevated: ctx.is_elevated,
@@ -431,6 +446,7 @@ pub fn clean_selected<C: ServiceController>(
         results,
         log_json_path: None,
         log_txt_path: None,
+        drive_deltas,
     };
 
     if let Some(dir) = log_dir {

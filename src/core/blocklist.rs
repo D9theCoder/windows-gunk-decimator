@@ -102,10 +102,13 @@ fn is_packages_localcache_path(norm: &str) -> (bool, bool) {
     // Returns (is_same_or_descendant, is_strict_ancestor_of_protected).
     // Matches `\packages\<pkg>\localcache` (and anything under it), EXCEPT the verified
     // rebuildable Microsoft Teams cache (`MSTeams_8wekyb3d8bbwe\LocalCache`).
+    // Only treats `\packages\<pkg>` itself as an MSIX ancestor when under `\appdata\local\packages\`
+    // so non-MSIX package caches like `.nuget\packages\<pkg>` and `AnthropicClaude\packages` remain cleanable.
     let marker = r"\packages\";
     let Some(start) = norm.find(marker) else {
         return (false, false);
     };
+    let is_msix_packages_root = norm[..start].ends_with(r"\appdata\local");
     let rest = &norm[start + marker.len()..];
     let mut parts = rest.split('\\');
     let Some(pkg) = parts.next() else {
@@ -119,8 +122,8 @@ fn is_packages_localcache_path(norm: &str) -> (bool, bool) {
     }
     match parts.next() {
         Some("localcache") => (true, false),
-        None => {
-            // Candidate is `\packages\<pkg>` — recursive delete would wipe `LocalCache`.
+        None if is_msix_packages_root => {
+            // Candidate is `\AppData\Local\Packages\<pkg>` — recursive delete would wipe `LocalCache`.
             (false, true)
         }
         _ => (false, false),
@@ -419,12 +422,9 @@ impl HardBlocklist {
             return Some("Protected Cognosphere root directory");
         }
 
-        // Special check: recursive delete of `\packages` itself would wipe `\packages\*\localcache`
-        if recursive && (norm.ends_with(r"\packages") || contains_segment_seq(norm, r"packages")) {
-            // Only block `\packages` itself; individual package subdirs are checked above.
-            if norm.ends_with(r"\packages") {
-                return Some("Ancestor of protected MSIX LocalCache user-data store");
-            }
+        // Special check: recursive delete of `\AppData\Local\Packages` itself would wipe MSIX LocalCache.
+        if recursive && norm.ends_with(r"\appdata\local\packages") {
+            return Some("Ancestor of protected MSIX LocalCache user-data store");
         }
 
         // Special check: recursive delete of `.t3`, `.claude`, `.codex`, `.cargo`, `onedrive`, `service worker`

@@ -47,4 +47,8 @@ cargo build --release
 
 # Read-only Large Folder Radar (> 500 MB)
 .\target\release\wgd.exe --radar C:\Users\You
+
+# Read-only rule pack audit against the Hard Blocklist (exit code 1 if a target is blocked)
+.\target\release\wgd.exe --audit-rules | Out-String
+.\target\release\wgd.exe --audit-rules .\wgd-rules.toml --json | Out-String
 ```

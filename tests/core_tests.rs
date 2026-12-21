@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE,
@@ -15,7 +15,11 @@ use windows_sys::Win32::Storage::FileSystem::{
 
 use windows_gunk_decimator::core::blocklist::{normalize_for_match, HardBlocklist};
 use windows_gunk_decimator::core::context::UserContext;
-use windows_gunk_decimator::core::engine::{clean_selected, scan_all, ScanItem};
+use windows_gunk_decimator::core::diagnostics::{
+    audit_rules_toml, compute_drive_deltas, find_locking_processes, generate_wsl_repack_guide,
+    inspect_directory_tree, load_cleanup_history, query_fixed_drives,
+};
+use windows_gunk_decimator::core::engine::{clean_selected, scan_all, CleanupReport, ScanItem};
 use windows_gunk_decimator::core::fs_win32::{
     delete_path, delete_single_entry_win32, get_attributes, measure_path, read_dir_find_first,
     read_dir_nt, to_extended_wide,
@@ -23,7 +27,7 @@ use windows_gunk_decimator::core::fs_win32::{
 use windows_gunk_decimator::core::resolvers::{
     aggregate_mft_entries, discover_signatures, resolve_keep_newest, scan_large_folder_radar,
 };
-use windows_gunk_decimator::core::rules::{load_rules, ResolverKind};
+use windows_gunk_decimator::core::rules::{load_rules, ResolverKind, EMBEDDED_RULES_TOML};
 use windows_gunk_decimator::core::system::{ServiceController, ServiceGuard};
 use windows_gunk_decimator::core::wsl::{
     build_wsl_commands, execute_wsl_cleanup, WslCleanupOptions, WslExecutor, WslStep,
@@ -66,10 +70,9 @@ impl TempFixture {
 
 impl Drop for TempFixture {
     fn drop(&mut self) {
-        // Safe cleanup that unlinks junctions without traversing into their targets.
-        let ctx = UserContext::synthetic_for_test(&self.root.join("__cleanup_unused__"));
-        let bl = HardBlocklist::from_context(&ctx);
-        let _ = delete_path(&self.root, true, &[], &bl, false);
+        // Not `delete_path`: the Hard Blocklist refuses synthetic profiles and names like `Cookies`,
+        // which would leave the fixture behind. `remove_dir_all` does not follow junctions.
+        let _ = std::fs::remove_dir_all(&self.root);
     }
 }
 
@@ -231,6 +234,9 @@ fn test_03_hard_blocklist_comprehensive() {
         r"C:\Users\alice\AppData\Local\Google\Chrome\User Data\Default\Service Worker\CacheStorage",
         r"C:\Users\alice\AppData\Local\Microsoft\OneDrive\logs",
         r"C:\Users\alice\.cargo\registry\cache",
+        r"C:\Users\alice\.nuget\packages",
+        r"C:\Users\alice\.nuget\packages\serde\1.0.0",
+        r"C:\Users\alice\AppData\Local\AnthropicClaude\packages",
         r"C:\Users\alice\.gather\thumbs",
         r"C:\Users\alice\.gather\smooth-cache",
         r"C:\Users\alice\.gather\electron\Cache",
@@ -561,8 +567,6 @@ fn test_12_wsl_utf16le_decoder() {
 
 #[test]
 fn test_13_nt_query_directory_parity_and_benchmark() {
-    use std::time::Instant;
-
     let fx = TempFixture::new("nt-parity");
     let fx_target = TempFixture::new("nt-junction-target");
     fx_target.write_bytes("outside.bin", b"outside");
@@ -753,4 +757,272 @@ fn test_15_wsl_opt_in_executor_streaming_and_allowlist() {
         clean_root_maintenance: false,
     };
     assert!(build_wsl_commands(&none_opts).is_empty());
+}
+
+#[test]
+fn test_16_inspect_directory_tree_depth_and_reparse_safety() {
+    let fx = TempFixture::new("tree");
+    let fx_outside = TempFixture::new("tree-outside");
+    fx_outside.write_bytes("outside.bin", &vec![1u8; 50_000]);
+
+    fx.write_bytes("big/deep/nested.bin", &vec![1u8; 3000]);
+    fx.write_bytes("big/top.bin", &vec![1u8; 1000]);
+    fx.write_bytes("medium/m.bin", &vec![1u8; 2000]);
+    fx.write_bytes("small.bin", &vec![1u8; 100]);
+    fx.write_bytes("Cookies/session.sqlite", &vec![1u8; 9000]);
+    create_junction(&fx.path().join("link_out"), fx_outside.path());
+
+    let ctx = UserContext::synthetic_for_test(&fx.path().join("__ctx__"));
+    let bl = HardBlocklist::from_context(&ctx);
+
+    let tree = inspect_directory_tree(fx.path(), 2, 10, &bl, None).expect("tree root");
+    assert!(tree.is_dir);
+    assert_eq!(tree.bytes, 6100, "blocked and junction content must not be counted");
+    assert_eq!(tree.files, 4);
+    assert_eq!(tree.truncated_children, 0);
+    let names: Vec<&str> = tree.children.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["big", "medium", "small.bin", "Cookies", "link_out"]);
+    assert!(tree.children.windows(2).all(|w| w[0].bytes >= w[1].bytes));
+
+    let deep = &tree.children[0].children[0];
+    assert_eq!((deep.name.as_str(), deep.bytes, deep.files), ("deep", 3000, 1));
+    assert!(deep.children.is_empty(), "max_depth must stop expansion");
+
+    let cookies = &tree.children[3];
+    assert!(cookies.blocked_reason.as_deref().unwrap().contains("Cookies"));
+    assert_eq!(cookies.bytes, 0);
+    assert!(cookies.children.is_empty());
+
+    let link = &tree.children[4];
+    assert_eq!((link.bytes, link.files), (0, 0));
+    assert!(link.children.is_empty(), "junction must never be traversed");
+
+    let truncated = inspect_directory_tree(fx.path(), 1, 2, &bl, None).unwrap();
+    assert_eq!(truncated.children.len(), 2);
+    assert_eq!(truncated.truncated_children, 3);
+    assert_eq!(truncated.bytes, 6100, "totals must include truncated children");
+
+    let expired = inspect_directory_tree(fx.path(), 2, 10, &bl, Some(Instant::now())).unwrap();
+    assert!(expired.children.is_empty(), "expired deadline must stop enumeration");
+    assert!(inspect_directory_tree(&fx.path().join("missing"), 1, 1, &bl, None).is_none());
+}
+
+#[test]
+fn test_17_restart_manager_detects_current_process_lock() {
+    let fx = TempFixture::new("rm-lock");
+    let locked: Vec<PathBuf> = (0..12)
+        .map(|i| fx.write_bytes(&format!("dir/locked_{i}.bin"), &[1u8; 64]))
+        .collect();
+    let handles: Vec<_> = locked
+        .iter()
+        .map(|p| {
+            let handle = unsafe {
+                CreateFileW(
+                    to_extended_wide(p).as_ptr(),
+                    GENERIC_READ,
+                    0,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL,
+                    std::ptr::null_mut(),
+                )
+            };
+            assert_ne!(handle, INVALID_HANDLE_VALUE, "failed to open exclusive handle");
+            handle
+        })
+        .collect();
+
+    let ctx = UserContext::synthetic_for_test(&fx.path().join("__ctx__"));
+    let bl = HardBlocklist::from_context(&ctx);
+    let owners = find_locking_processes(&locked[0]);
+    let single = delete_path(&locked[0], false, &[], &bl, false);
+    let folder = delete_path(&fx.path().join("dir"), false, &[], &bl, false);
+
+    for handle in handles {
+        unsafe { CloseHandle(handle) };
+    }
+
+    let pid_label = format!("(PID {})", std::process::id());
+    assert!(
+        owners.iter().any(|o| o.contains(&pid_label) && o.contains(".exe")),
+        "expected current process in {owners:?}"
+    );
+    assert_eq!(single.skipped_locked, 1);
+    assert!(
+        single.errors[0].contains("locked by: ") && single.errors[0].contains(&pid_label),
+        "{:?}",
+        single.errors
+    );
+    assert_eq!(folder.skipped_locked, 12);
+    let hinted = folder.errors.iter().filter(|e| e.contains("locked by: ")).count();
+    assert_eq!(hinted, 5, "owner lookups must be capped: {:?}", folder.errors);
+    assert!(locked.iter().all(|p| p.exists()));
+}
+
+#[test]
+fn test_18_drive_space_and_cleanup_history_loader() {
+    let drives = query_fixed_drives();
+    assert!(!drives.is_empty(), "expected at least one fixed drive");
+    for d in &drives {
+        assert!(d.total_bytes > 0, "{d:?}");
+        assert!(d.root.ends_with(":\\"));
+    }
+
+    let mut after = drives.clone();
+    assert!(compute_drive_deltas(&drives, &after).is_empty());
+    after[0].free_bytes += 4096;
+    let deltas = compute_drive_deltas(&drives, &after);
+    assert_eq!(deltas.len(), 1);
+    assert_eq!(deltas[0].delta_bytes, 4096);
+    assert_eq!(compute_drive_deltas(&after, &drives)[0].delta_bytes, -4096);
+
+    let fx = TempFixture::new("history");
+    let report = |timestamp: &str, freed: u64| CleanupReport {
+        timestamp: timestamp.to_string(),
+        is_elevated: false,
+        dry_run: false,
+        total_bytes_freed: freed,
+        total_files_deleted: 1,
+        total_dirs_deleted: 0,
+        total_skipped_locked: 2,
+        total_skipped_blocked: 3,
+        results: Vec::new(),
+        log_json_path: None,
+        log_txt_path: None,
+        drive_deltas: deltas.clone(),
+    };
+
+    // Logs written before `drive_deltas` existed must still load.
+    let mut old = serde_json::to_value(report("2026-01-01T10:00:00", 111)).unwrap();
+    old.as_object_mut().unwrap().remove("drive_deltas");
+    fx.write_bytes("wgd-log-20260101-100000.json", old.to_string().as_bytes());
+    let new = serde_json::to_string(&report("2026-02-01T10:00:00", 222)).unwrap();
+    fx.write_bytes("wgd-log-20260201-100000.json", new.as_bytes());
+    fx.write_bytes("wgd-log-20260301-100000.json", b"{ not json");
+    fx.write_bytes("wgd-ignore.json", b"{}");
+
+    let history = load_cleanup_history(fx.path());
+    let freed: Vec<u64> = history.iter().map(|h| h.total_bytes_freed).collect();
+    assert_eq!(freed, [222, 111], "newest first, malformed skipped");
+    assert_eq!(history[0].timestamp, "2026-02-01T10:00:00");
+    assert_eq!(history[0].total_skipped_locked, 2);
+    assert_eq!(history[0].total_skipped_blocked, 3);
+    assert_eq!(history[0].drive_deltas.len(), 1);
+    assert!(history[1].drive_deltas.is_empty());
+    assert!(load_cleanup_history(&fx.path().join("missing")).is_empty());
+}
+
+#[test]
+fn test_19_rule_audit_validator_blocks_unsafe_pack_and_passes_default_rules() {
+    let ctx = UserContext::synthetic_for_test(Path::new(r"C:\SyntheticRoot"));
+
+    let default_report = audit_rules_toml(EMBEDDED_RULES_TOML, &ctx).unwrap();
+    assert!(
+        default_report.blocked_targets.is_empty(),
+        "{:?}",
+        default_report.blocked_targets
+    );
+    assert!(default_report.total_rules >= 25);
+    assert!(default_report.accepted_targets > 0);
+    assert!(default_report.read_only_targets > 0, "wsl_report counts as read-only");
+
+    let unsafe_toml = r#"
+[[rules]]
+id = "unsafe"
+name = "Unsafe"
+targets = [
+    'C:\Windows\Installer',
+    '%LOCALAPPDATA%\Google\Chrome\User Data\Default\Cookies',
+    '%LOCALAPPDATA%\Packages\Ubuntu\LocalState\ext4.vhdx',
+]
+
+[[rules]]
+id = "unsafe-wildcards"
+name = "Unsafe wildcards"
+targets = [
+    '%LOCALAPPDATA%\Google\Chrome\User Data\*\Cookies',
+    'C:\Windows\Installer\*.msi',
+    '%USERPROFILE%\*',
+    'D:\*',
+]
+
+[[rules]]
+id = "unsafe-discovery"
+name = "Unsafe discovery root"
+resolver = "signature_discovery"
+targets = ['%USERPROFILE%\.claude\projects']
+
+[[rules]]
+id = "safe"
+name = "Safe"
+targets = ['%USERPROFILE%\.claude', '%LOCALAPPDATA%\foo-*', '%LOCALAPPDATA%\Foo\Cache', '%WGD_UNKNOWN_VAR%\x']
+"#;
+    let report = audit_rules_toml(unsafe_toml, &ctx).unwrap();
+    let blocked = |id: &str| -> Vec<&str> {
+        report
+            .blocked_targets
+            .iter()
+            .filter(|f| f.rule_id == id)
+            .map(|f| f.target.as_str())
+            .collect()
+    };
+    let unsafe_hits = blocked("unsafe");
+    assert_eq!(unsafe_hits.len(), 3, "{unsafe_hits:?}");
+    assert!(unsafe_hits[0].ends_with("Installer"));
+    assert!(unsafe_hits[1].ends_with("Cookies"));
+    assert!(unsafe_hits[2].ends_with("ext4.vhdx"));
+    assert_eq!(blocked("unsafe-wildcards").len(), 4, "{:?}", report.blocked_targets);
+    assert_eq!(blocked("unsafe-discovery").len(), 1);
+    assert!(blocked("safe").is_empty(), "{:?}", report.blocked_targets);
+    assert_eq!(report.accepted_targets, 3);
+    assert_eq!(report.warnings.len(), 2, "{:?}", report.warnings);
+    assert!(report.warnings[0].contains(".claude"), "partly protected target");
+    assert!(report.warnings[1].contains("unknown environment variable"));
+
+    assert!(audit_rules_toml("not [ valid", &ctx).is_err());
+}
+
+#[test]
+fn test_20_wsl_repack_guide_generator_readonly() {
+    let ext4 = Path::new(r"C:\Users\alice\AppData\Local\wsl\{guid}\ext4.vhdx");
+    let wsl = generate_wsl_repack_guide(ext4, 5 * 1024 * 1024 * 1024);
+    assert!(!wsl.is_docker);
+    assert_eq!(wsl.vhdx_path, ext4);
+    assert!(wsl.instructions.contains("5.00 GB"));
+    assert!(wsl.instructions.contains("WARNING"));
+    assert!(wsl.instructions.contains("verified the .tar backup"));
+
+    let position = |needle: &str| {
+        wsl.commands
+            .iter()
+            .position(|c| c.contains(needle))
+            .unwrap_or_else(|| panic!("missing '{needle}' in {:?}", wsl.commands))
+    };
+    let order = [
+        position("wsl --list --verbose"),
+        position("wsl --shutdown"),
+        position(r"wsl --export <Distro> D:\wsl-backup.tar"),
+        position("Get-Item"),
+        position("wsl --unregister <Distro>"),
+        position(r"wsl --import <Distro> <InstallDir> D:\wsl-backup.tar --version 2"),
+    ];
+    assert!(order.windows(2).all(|w| w[0] < w[1]), "backup must precede unregister");
+
+    let docker_guides = [
+        r"C:\Users\alice\AppData\Local\Docker\wsl\disk\docker_data.vhdx",
+        r"C:\Users\alice\AppData\Local\Docker\wsl\data\ext4.vhdx",
+    ]
+    .map(|p| generate_wsl_repack_guide(Path::new(p), 1024));
+    for guide in &docker_guides {
+        assert!(guide.is_docker);
+        assert_eq!(guide.commands, ["docker system df", "docker system prune -a"]);
+        assert!(guide.instructions.contains("Docker Desktop > Settings"));
+    }
+
+    for cmd in docker_guides.iter().chain([&wsl]).flat_map(|g| &g.commands) {
+        let lower = cmd.to_ascii_lowercase();
+        for forbidden in [".vhdx", "remove-item", "del ", "rm ", "diskpart", "--volumes"] {
+            assert!(!lower.contains(forbidden), "destructive command: {cmd}");
+        }
+    }
 }

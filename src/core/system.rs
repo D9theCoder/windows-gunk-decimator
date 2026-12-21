@@ -342,6 +342,12 @@ impl UserState {
             report.total_skipped_locked,
             report.total_skipped_blocked
         ));
+        for d in &report.drive_deltas {
+            txt.push_str(&format!(
+                "Drive {} free: {} -> {} bytes ({:+})\n",
+                d.root, d.free_before, d.free_after, d.delta_bytes
+            ));
+        }
         for r in &report.results {
             txt.push_str(&format!(
                 "[{}] {} | freed={} bytes | files={} | dirs={} | locked={} | blocked={}\n",
