@@ -111,8 +111,8 @@ A rule with the `id` of an existing rule replaces the full rule. Set `enabled = 
 A tag that matches the version in `Cargo.toml` starts [`release.yml`](.github/workflows/release.yml):
 
 ```powershell
-git tag v0.1.0
-git push origin v0.1.0
+git tag v0.2.0
+git push origin v0.2.0
 ```
 
 The workflow runs the tests, builds the binary, checks the size limit, and publishes `wgd-x86_64-windows.exe` with `SHA256SUMS.txt`. A manual run (`workflow_dispatch`) uploads the same files as workflow artifacts and does not publish a release.

@@ -1,5 +1,5 @@
 {
-    "version": "0.1.0",
+    "version": "0.2.0",
     "description": "Fast, safe, single-binary native Windows disk cleaner",
     "homepage": "https://github.com/D9theCoder/windows-gunk-decimator",
     "license": "MIT",
@@ -9,7 +9,7 @@
     ],
     "architecture": {
         "64bit": {
-            "url": "https://github.com/D9theCoder/windows-gunk-decimator/releases/download/v0.1.0/wgd-x86_64-windows.exe",
+            "url": "https://github.com/D9theCoder/windows-gunk-decimator/releases/download/v0.2.0/wgd-x86_64-windows.exe",
             "hash": "0000000000000000000000000000000000000000000000000000000000000000"
         }
     },

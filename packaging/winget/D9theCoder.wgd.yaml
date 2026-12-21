@@ -6,7 +6,7 @@
 # Singleton manifests are for local and private use. The public microsoft/winget-pkgs repository
 # needs the multi-file format, which `wingetcreate new <InstallerUrl>` generates.
 PackageIdentifier: D9theCoder.wgd
-PackageVersion: 0.1.0
+PackageVersion: 0.2.0
 PackageLocale: en-US
 Publisher: D9theCoder
 PublisherUrl: https://github.com/D9theCoder
@@ -22,7 +22,7 @@ Tags:
 Installers:
   - Architecture: x64
     InstallerType: portable
-    InstallerUrl: https://github.com/D9theCoder/windows-gunk-decimator/releases/download/v0.1.0/wgd-x86_64-windows.exe
+    InstallerUrl: https://github.com/D9theCoder/windows-gunk-decimator/releases/download/v0.2.0/wgd-x86_64-windows.exe
     InstallerSha256: '0000000000000000000000000000000000000000000000000000000000000000'
     Commands:
       - wgd
