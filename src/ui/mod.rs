@@ -414,6 +414,7 @@ struct WindowState {
     ctx: UserContext,
     exe_dir: Option<PathBuf>,
     state_dir: PathBuf,
+    ignore_dirs: Vec<PathBuf>,
     enumeration_engine: &'static str,
     theme: Theme,
     icon_big: HICON,
@@ -528,7 +529,9 @@ unsafe fn create_main_window(
         ) as HICON
     };
     let state_dir = UserState::resolve_state_dir(exe_dir.as_deref(), &ctx);
-    let ignore_list = UserState::load_ignore_list(&state_dir);
+    let ignore_dirs = UserState::ignore_dirs(exe_dir.as_deref(), &state_dir, &ctx);
+    // An invalid list is reported in the log here, and it stops every scan until it is repaired.
+    let ignore_list = UserState::load_ignore_lists(&ignore_dirs).unwrap_or_default();
     let enumeration_engine = if read_dir_nt(&ctx.user_profile).is_ok() {
         "NtQueryDirectoryFileEx"
     } else {
@@ -549,6 +552,7 @@ unsafe fn create_main_window(
         ctx,
         exe_dir,
         state_dir,
+        ignore_dirs,
         enumeration_engine,
         theme: Theme::new(dark),
         icon_big: load_icon(32),
@@ -829,6 +833,28 @@ impl WindowState {
         }
     }
 
+    /// Reads the ignore list again. Returns `false` if it is not valid, because a scan without it
+    /// would offer ignored folders for deletion.
+    unsafe fn reload_ignore_list(&self) -> bool {
+        match UserState::load_ignore_lists(&self.ignore_dirs) {
+            Ok(list) => {
+                self.ignore_list.replace(list);
+                true
+            }
+            Err(e) => {
+                let text = format!("The ignore list cannot be loaded: {e}");
+                self.log(&text);
+                message_box(
+                    self.hwnd.get(),
+                    &format!("{text}\n\nRepair or delete the file, then try again."),
+                    "Ignore List",
+                    MB_OK | MB_ICONWARNING,
+                );
+                false
+            }
+        }
+    }
+
     unsafe fn on_create(&self, hwnd: HWND) {
         self.hwnd.set(hwnd);
         self.dpi.set(window_dpi(hwnd));
@@ -1028,6 +1054,11 @@ impl WindowState {
             self.state_dir.display(),
             self.ignore_list.borrow().len()
         ));
+        if let Err(e) = UserState::load_ignore_lists(&self.ignore_dirs) {
+            self.log(&format!(
+                "WARNING: {e}. Scan and Radar are blocked until the ignore list is repaired."
+            ));
+        }
     }
 
     fn privilege_label(&self) -> &'static str {
@@ -1727,6 +1758,9 @@ impl WindowState {
         if self.busy.get() {
             return;
         }
+        if !self.reload_ignore_list() {
+            return;
+        }
         let engine = self.enumeration_engine;
         self.begin_operation(format!("Scanning [{engine}]: loading rules"), 0);
         self.log("Starting read-only scan...");
@@ -1893,6 +1927,9 @@ impl WindowState {
             return;
         }
 
+        if !self.reload_ignore_list() {
+            return;
+        }
         // The engine tries the MFT only when elevated and falls back without a notification.
         let engine = if self.ctx.is_elevated {
             "MFT Fast-Path / Win32 Parallel"
@@ -2294,7 +2331,7 @@ impl WindowState {
         }
         let mut ignored = self.ignore_list.borrow().clone();
         ignored.extend(paths.iter().map(|p| normalize_for_match(p)));
-        if let Err(e) = UserState::save_ignore_list(&self.state_dir, &ignored) {
+        if let Err(e) = UserState::save_ignore_lists(&self.ignore_dirs, &ignored) {
             self.log(&format!("Failed to save ignore list: {e}"));
             return;
         }

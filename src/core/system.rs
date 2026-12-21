@@ -22,6 +22,7 @@ use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 use crate::core::blocklist::normalize_str;
 use crate::core::context::UserContext;
 use crate::core::engine::CleanupReport;
+use crate::core::rules::EXTERNAL_RULES_FILE;
 
 /// Decodes `wsl.exe` command stdout which on Windows is often UTF-16LE (with or without BOM)
 /// containing interleaved null bytes. Falls back cleanly to UTF-8.
@@ -293,38 +294,96 @@ impl<C: ServiceController> Drop for ServiceGuard<'_, C> {
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct IgnoreFile {
     #[serde(default)]
     ignored_paths: Vec<String>,
 }
 
+const IGNORE_FILE: &str = "wgd-ignore.json";
+
+/// Replaces the file in one step, so that a crash cannot leave half of it.
+fn write_atomic(path: &Path, content: &str) -> Result<(), String> {
+    let temp = path.with_extension("json.tmp");
+    std::fs::write(&temp, content)
+        .and_then(|()| std::fs::rename(&temp, path))
+        .map_err(|e| format!("Failed to write {}: {e}", path.display()))
+}
+
 pub struct UserState;
 
 impl UserState {
-    pub fn resolve_state_dir(exe_dir: Option<&Path>, ctx: &UserContext) -> PathBuf {
-        if let Some(dir) = exe_dir {
-            let probe = dir.join(format!(".wgd-write-probe-{}", std::process::id()));
-            if std::fs::write(&probe, b"").is_ok() {
-                let _ = std::fs::remove_file(&probe);
-                return dir.to_path_buf();
-            }
-        }
+    fn profile_state_dir(ctx: &UserContext) -> PathBuf {
         ctx.local_app_data.join("wgd")
     }
 
-    pub fn load_ignore_list(dir: &Path) -> HashSet<String> {
-        let path = dir.join("wgd-ignore.json");
-        let Ok(content) = std::fs::read_to_string(&path) else {
-            return HashSet::new();
+    /// Chooses the folder for new state. A standard and an elevated session must agree on it, so
+    /// write access to the folder of `wgd.exe` alone cannot decide: elevation changes it.
+    pub fn resolve_state_dir(exe_dir: Option<&Path>, ctx: &UserContext) -> PathBuf {
+        let has_state = |dir: &Path| {
+            [IGNORE_FILE, EXTERNAL_RULES_FILE]
+                .iter()
+                .any(|name| dir.join(name).is_file())
         };
-        let Ok(parsed) = serde_json::from_str::<IgnoreFile>(&content) else {
-            return HashSet::new();
+        let profile_dir = Self::profile_state_dir(ctx);
+        let Some(dir) = exe_dir else {
+            return profile_dir;
         };
-        parsed
+        if has_state(&profile_dir) || (ctx.is_elevated && !has_state(dir)) {
+            return profile_dir;
+        }
+        let probe = dir.join(format!(".wgd-write-probe-{}", std::process::id()));
+        if std::fs::write(&probe, b"").is_ok() {
+            let _ = std::fs::remove_file(&probe);
+            return dir.to_path_buf();
+        }
+        profile_dir
+    }
+
+    /// Every folder that can hold an ignore list for this user, without duplicates.
+    pub fn ignore_dirs(
+        exe_dir: Option<&Path>,
+        state_dir: &Path,
+        ctx: &UserContext,
+    ) -> Vec<PathBuf> {
+        let mut dirs = vec![state_dir.to_path_buf()];
+        for dir in exe_dir
+            .map(Path::to_path_buf)
+            .into_iter()
+            .chain([Self::profile_state_dir(ctx)])
+        {
+            if !dirs.contains(&dir) {
+                dirs.push(dir);
+            }
+        }
+        dirs
+    }
+
+    /// Union of the ignore lists in `dirs`.
+    pub fn load_ignore_lists(dirs: &[PathBuf]) -> Result<HashSet<String>, String> {
+        let mut all = HashSet::new();
+        for dir in dirs {
+            all.extend(Self::load_ignore_list(dir)?);
+        }
+        Ok(all)
+    }
+
+    /// A missing file is an empty list. An unreadable file is an error, because an empty list would
+    /// expose the ignored folders to the next cleanup.
+    pub fn load_ignore_list(dir: &Path) -> Result<HashSet<String>, String> {
+        let path = dir.join(IGNORE_FILE);
+        let content = match std::fs::read_to_string(&path) {
+            Ok(content) => content,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(HashSet::new()),
+            Err(e) => return Err(format!("Failed to read {}: {e}", path.display())),
+        };
+        let parsed: IgnoreFile = serde_json::from_str(content.trim_start_matches('\u{feff}'))
+            .map_err(|e| format!("{} is not valid: {e}", path.display()))?;
+        Ok(parsed
             .ignored_paths
             .into_iter()
             .map(|p| normalize_str(&p))
-            .collect()
+            .collect())
     }
 
     pub fn save_ignore_list(dir: &Path, ignored: &HashSet<String>) -> Result<(), String> {
@@ -337,8 +396,24 @@ impl UserState {
         };
         let json = serde_json::to_string_pretty(&data)
             .map_err(|e| format!("Failed to serialize ignore list: {e}"))?;
-        let path = dir.join("wgd-ignore.json");
-        std::fs::write(&path, json).map_err(|e| format!("Failed to write {}: {e}", path.display()))
+        write_atomic(&dir.join(IGNORE_FILE), &json)
+    }
+
+    /// Saves the full list in the first folder and drops removed entries from the other ones, which
+    /// would bring them back at the next start.
+    pub fn save_ignore_lists(dirs: &[PathBuf], ignored: &HashSet<String>) -> Result<(), String> {
+        let Some((first, others)) = dirs.split_first() else {
+            return Ok(());
+        };
+        Self::save_ignore_list(first, ignored)?;
+        for dir in others {
+            let old = Self::load_ignore_list(dir)?;
+            let kept: HashSet<String> = old.intersection(ignored).cloned().collect();
+            if kept.len() != old.len() {
+                Self::save_ignore_list(dir, &kept)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn local_timestamp_compact() -> String {

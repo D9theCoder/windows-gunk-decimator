@@ -88,7 +88,7 @@ targets = ['%LOCALAPPDATA%\go-build']
 
 A rule with the `id` of an existing rule replaces the full rule. Set `enabled = false` to disable a rule.
 
-`wgd` stores `wgd-rules.toml`, `wgd-ignore.json`, and the `wgd-log-*` files next to `wgd.exe`. If that folder is not writable, it uses `%LOCALAPPDATA%\wgd`.
+`wgd` stores `wgd-rules.toml`, `wgd-ignore.json`, and the `wgd-log-*` files next to `wgd.exe`. It uses `%LOCALAPPDATA%\wgd` if that folder is not writable, if that folder already holds your state, or in an Administrator session without existing state. Ignore lists in both folders apply. If an ignore list is not valid, `wgd` does not scan.
 
 ## Safety
 

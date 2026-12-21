@@ -660,7 +660,7 @@ fn sorted_ignore_list(state: &WindowState) -> Vec<String> {
 
 unsafe fn save_ignore_list(dialog: &Dialog, list: HashSet<String>, removed: usize) {
     let state = dialog.state;
-    if let Err(e) = UserState::save_ignore_list(&state.state_dir, &list) {
+    if let Err(e) = UserState::save_ignore_lists(&state.ignore_dirs, &list) {
         return dialog.warn(&format!("Failed to save ignore list: {e}"));
     }
     state.ignore_list.replace(list);

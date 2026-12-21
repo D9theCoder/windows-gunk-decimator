@@ -198,7 +198,14 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let ignore_list = UserState::load_ignore_list(&state_dir);
+    let ignore_dirs = UserState::ignore_dirs(exe_dir.as_deref(), &state_dir, &ctx);
+    let ignore_list = match UserState::load_ignore_lists(&ignore_dirs) {
+        Ok(list) => list,
+        Err(e) => {
+            eprintln!("Failed to load the ignore list: {e}");
+            std::process::exit(1);
+        }
+    };
 
     let report = scan_all(&ctx, &rules, &ignore_list, |_, _, _| {});
 

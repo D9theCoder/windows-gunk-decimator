@@ -1,6 +1,7 @@
 //! Regression tests for data-loss and safety bugs. Every test works in its own temporary folder.
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -8,7 +9,7 @@ use windows_gunk_decimator::core::blocklist::HardBlocklist;
 use windows_gunk_decimator::core::context::UserContext;
 use windows_gunk_decimator::core::diagnostics::audit_rules_toml;
 use windows_gunk_decimator::core::fs_win32::{delete_path, delete_path_with, WalkLimits};
-use windows_gunk_decimator::core::system::{ServiceController, ServiceGuard};
+use windows_gunk_decimator::core::system::{ServiceController, ServiceGuard, UserState};
 
 struct Fixture(PathBuf);
 
@@ -65,6 +66,54 @@ impl ServiceController for Services {
 
 fn tool_rule(extra: &str) -> String {
     format!("[[rules]]\nid='x'\nname='x'\ntier=1\ntargets=['%LOCALAPPDATA%\\Tool']\n{extra}\n")
+}
+
+#[test]
+fn ignore_list_errors_are_reported_and_all_locations_are_read() {
+    let fx = Fixture::new("ignorelist");
+    let (exe, ctx) = (fx.0.join("exe"), fx.ctx());
+    let profile_dir = ctx.local_app_data.join("wgd");
+    std::fs::create_dir_all(&exe).unwrap();
+    assert_eq!(UserState::load_ignore_list(&exe), Ok(HashSet::new()));
+
+    std::fs::write(
+        exe.join("wgd-ignore.json"),
+        "{\"ignored_paths\":[\"C:\\\\a\",]}",
+    )
+    .unwrap();
+    assert!(UserState::load_ignore_list(&exe).is_err());
+    let with_bom = "\u{feff}{\"ignored_paths\":[\"C:\\\\a\"]}";
+    std::fs::write(exe.join("wgd-ignore.json"), with_bom).unwrap();
+    assert_eq!(UserState::load_ignore_list(&exe).unwrap().len(), 1);
+
+    // A standard session saved its list in the profile. An elevated session must use it too.
+    UserState::save_ignore_list(&profile_dir, &HashSet::from([r"c:\b".to_string()])).unwrap();
+    for is_elevated in [false, true] {
+        let ctx = UserContext {
+            is_elevated,
+            ..ctx.clone()
+        };
+        let state_dir = UserState::resolve_state_dir(Some(&exe), &ctx);
+        assert_eq!(state_dir, profile_dir);
+        let dirs = UserState::ignore_dirs(Some(&exe), &state_dir, &ctx);
+        assert_eq!(UserState::load_ignore_lists(&dirs).unwrap().len(), 2);
+    }
+
+    // A removed entry must not come back from the second file.
+    let dirs = UserState::ignore_dirs(Some(&exe), &profile_dir, &ctx);
+    UserState::save_ignore_lists(&dirs, &HashSet::new()).unwrap();
+    assert!(UserState::load_ignore_lists(&dirs).unwrap().is_empty());
+
+    // The first elevated run must not put the state where a standard session cannot write.
+    let fresh = Fixture::new("fresh");
+    let elevated = UserContext {
+        is_elevated: true,
+        ..fresh.ctx()
+    };
+    assert_eq!(
+        UserState::resolve_state_dir(Some(&fresh.0), &elevated),
+        elevated.local_app_data.join("wgd")
+    );
 }
 
 #[test]
