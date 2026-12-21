@@ -478,14 +478,13 @@ targets = [
     "%LOCALAPPDATA%\\DeepL_SE\\cache",
     "%APPDATA%\\Herd\\Cache",
     "%LOCALAPPDATA%\\Perplexity\\CometUpdater",
-    "D:\\tmp",
 ]
 exclude = []
 requires_admin = false
 process_check = []
 service_hook = []
 resolver = "glob_path"
-notes = "Safe caches for DeepL, Herd, Perplexity CometUpdater, and D:\\tmp."
+notes = "Safe caches for DeepL, Herd, and Perplexity CometUpdater."
 
 # --- Older Tool Versions (keep_newest) ---
 
@@ -823,42 +822,6 @@ service_hook = []
 resolver = "glob_path"
 notes = "HoYoPlay launcher web caches and logs."
 
-[[rules]]
-id = "d-drive-game-caches"
-name = "D: Game WebCaches & Logs"
-tier = 1
-category = "Gaming"
-targets = [
-    "D:\\Program Files\\Star Rail\\Games\\StarRail_Data\\webCaches",
-    "D:\\Program Files\\Genshin Impact\\Genshin Impact game\\GenshinImpact_Data\\webCaches",
-    "D:\\Program Files\\Wuthering Waves\\Wuthering Waves Game\\Client\\Saved\\Logs",
-    "D:\\Games\\Star Rail\\Games\\StarRail_Data\\webCaches",
-    "D:\\Games\\Genshin Impact\\GenshinImpact_Data\\webCaches",
-    "D:\\Games\\Wuthering Waves\\Wuthering Waves Game\\Client\\Saved\\Logs",
-]
-exclude = []
-requires_admin = true
-process_check = ["StarRail.exe", "GenshinImpact.exe", "Client-Win64-Shipping.exe"]
-service_hook = []
-resolver = "glob_path"
-notes = "Web caches and logs for Star Rail, Genshin Impact, and Wuthering Waves on D: (usually requires Admin under D:\\Program Files)."
-
-[[rules]]
-id = "star-rail-update-program"
-name = "Star Rail updateProgram Cache"
-tier = 1
-category = "Gaming"
-targets = [
-    "D:\\Program Files\\Star Rail\\updateProgram",
-    "D:\\Games\\Star Rail\\Games\\updateProgram",
-]
-exclude = []
-requires_admin = true
-process_check = ["StarRail.exe", "HYP.exe"]
-service_hook = []
-resolver = "glob_path"
-notes = "Leftover Star Rail updater binaries (requires Admin under D:\\Program Files)."
-
 # --- WSL Read-Only VHDX Report ---
 
 [[rules]]
@@ -871,7 +834,6 @@ targets = [
     "%LOCALAPPDATA%\\Docker\\wsl\\disk\\docker_data.vhdx",
     "%LOCALAPPDATA%\\Docker\\wsl\\data\\ext4.vhdx",
     "%LOCALAPPDATA%\\wsl\\*\\ext4.vhdx",
-    "D:\\DockerData\\DockerDesktopWSL\\disk\\docker_data.vhdx",
 ]
 exclude = []
 requires_admin = false
@@ -921,7 +883,7 @@ targets = [
     "%USERPROFILE%\\FlowframesData",
     "%LOCALAPPDATA%\\FlowframesData",
     "%APPDATA%\\FlowframesData",
-    "C:\\ProgramData\\NVIDIA\\NGX",
+    "%PROGRAMDATA%\\NVIDIA\\NGX",
     "%USERPROFILE%\\.t3\\userdata\\speech",
     "%USERPROFILE%\\.cache\\rheopulse_models",
     "%APPDATA%\\Claude\\vm_bundles",
@@ -1031,13 +993,10 @@ notes = "Blender render/shader caches (WSL ~/opt/blender-* can be reviewed manua
 
 [[rules]]
 id = "grabberx-gather-caches"
-name = "GrabberX Mirrors & Gather Extended Caches"
+name = "GrabberX & Gather Extended Caches"
 tier = 2
 category = "Apps"
 targets = [
-    "C:\\gx",
-    "D:\\gxb",
-    "D:\\Photos\\grabber_cache",
     "%USERPROFILE%\\.gather\\cache",
     "%USERPROFILE%\\.gather\\media-cache",
     "%USERPROFILE%\\.gather\\temp",
@@ -1048,7 +1007,7 @@ requires_admin = false
 process_check = ["GrabberX.exe", "Gather.exe"]
 service_hook = []
 resolver = "glob_path"
-notes = "GrabberX build mirrors and extended caches (verify gather\\offline.json enabled:false before clearing grabber_cache). Gather DB/config and D:\\Photos\\scrapper are hard-blocked."
+notes = "GrabberX and Gather extended caches. Gather DB and config files are hard-blocked."
 
 [[rules]]
 id = "project-build-artifacts"
@@ -1056,10 +1015,6 @@ name = "Project Build Artifacts (node_modules, .next, .venv, target)"
 tier = 2
 category = "Dev"
 targets = [
-    "D:\\Coding\\*\\node_modules",
-    "D:\\Coding\\*\\.next",
-    "D:\\Coding\\*\\.venv",
-    "D:\\Coding\\*\\target",
     "%USERPROFILE%\\Projects\\*\\node_modules",
     "%USERPROFILE%\\Projects\\*\\.next",
     "%USERPROFILE%\\Projects\\*\\.venv",
