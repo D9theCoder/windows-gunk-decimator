@@ -9,7 +9,7 @@ mod tree;
 mod win;
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
@@ -63,16 +63,15 @@ use crate::core::blocklist::{normalize_for_match, HardBlocklist};
 use crate::core::context::UserContext;
 use crate::core::diagnostics::{query_fixed_drives, DriveSpaceInfo};
 use crate::core::engine::{
-    clean_selected, format_bytes, scan_all, CleanupReport, ScanItem, ScanReport,
+    apply_ignore_list, clean_selected, format_bytes, running_hits, scan_all, CleanupReport,
+    ScanItem, ScanReport,
 };
-use crate::core::fs_win32::{
-    canonicalize_drive_root, measure_path, read_dir_nt, strip_extended_prefix,
-};
+use crate::core::fs_win32::{canonicalize_drive_root, read_dir_nt, strip_extended_prefix};
 use crate::core::resolvers::{
     scan_large_folder_radar_ex, RadarReport, WslDiskReport, DEFAULT_RADAR_THRESHOLD_BYTES,
 };
 use crate::core::rules::{load_rules_layered_all, ResolverKind};
-use crate::core::system::{UserState, Win32ServiceController};
+use crate::core::system::{list_running_processes, UserState, Win32ServiceController};
 use crate::core::wsl::{
     build_wsl_commands, execute_wsl_cleanup, RealWslExecutor, WslCleanupOptions, WslCleanupSummary,
 };
@@ -155,11 +154,7 @@ enum UiEvent {
         total: usize,
         activity: String,
     },
-    ScanComplete {
-        report: ScanReport,
-        /// Bytes per drive for the rules whose targets span more than one drive.
-        drive_splits: HashMap<String, Vec<(char, u64)>>,
-    },
+    ScanComplete(ScanReport),
     CleanComplete(CleanupReport),
     RadarComplete {
         root: PathBuf,
@@ -340,21 +335,13 @@ fn drive_letter(path: &Path) -> Option<char> {
     }
 }
 
-/// Drive attribution without a disk walk. `None` if the targets span several drives.
-fn single_drive_split(paths: &[PathBuf], bytes: u64) -> Option<Vec<(char, u64)>> {
-    let mut letters: Vec<char> = paths.iter().filter_map(|p| drive_letter(p)).collect();
-    letters.sort_unstable();
-    letters.dedup();
-    (letters.len() < 2).then(|| letters.into_iter().map(|l| (l, bytes)).collect())
-}
-
-fn measured_drive_split(item: &ScanItem, blocklist: &HardBlocklist) -> Vec<(char, u64)> {
+/// Bytes per drive. `path_bytes` holds the measured size of each path.
+fn drive_split(paths: &[PathBuf], path_bytes: &[u64]) -> Vec<(char, u64)> {
     let mut split: Vec<(char, u64)> = Vec::new();
-    for path in &item.paths {
+    for (path, &bytes) in paths.iter().zip(path_bytes) {
         let Some(letter) = drive_letter(path) else {
             continue;
         };
-        let bytes = measure_path(path, &item.excludes, blocklist, None).bytes;
         match split.iter_mut().find(|(l, _)| *l == letter) {
             Some((_, total)) => *total = total.saturating_add(bytes),
             None => split.push((letter, bytes)),
@@ -1705,11 +1692,8 @@ impl WindowState {
                 SendMessageW(self.controls().progress, PBM_SETPOS, percent, 0);
                 self.set_operation(activity);
             }
-            UiEvent::ScanComplete {
-                report,
-                drive_splits,
-            } => {
-                self.show_scan_report(report, drive_splits);
+            UiEvent::ScanComplete(report) => {
+                self.show_scan_report(report);
                 self.finish_operation(100);
                 self.refresh_drives();
             }
@@ -1782,25 +1766,14 @@ impl WindowState {
                     activity: format!("Scanning [{engine}]: {current}/{total} — {name}"),
                 });
             });
-            let blocklist = HardBlocklist::from_context(&ctx);
-            let drive_splits = report
-                .items
-                .iter()
-                .filter(|i| !i.read_only && single_drive_split(&i.paths, 0).is_none())
-                .map(|i| (i.rule_id.clone(), measured_drive_split(i, &blocklist)))
-                .collect();
-            queue.push(UiEvent::ScanComplete {
-                report,
-                drive_splits,
-            });
+            queue.push(UiEvent::ScanComplete(report));
         });
     }
 
-    unsafe fn show_scan_report(
-        &self,
-        report: ScanReport,
-        mut drive_splits: HashMap<String, Vec<(char, u64)>>,
-    ) {
+    unsafe fn show_scan_report(&self, report: ScanReport) {
+        for warning in &report.warnings {
+            self.log(&format!("WARNING: {warning}"));
+        }
         let mut rows = Vec::new();
         // (count, bytes) of the cleanable rows per tier.
         let (mut tier1, mut tier2) = ((0usize, 0u64), (0usize, 0u64));
@@ -1837,10 +1810,7 @@ impl WindowState {
                     format!("{} — {}", item.status, item.notes)
                 },
                 paths: item.paths.clone(),
-                drive_bytes: drive_splits
-                    .remove(&item.rule_id)
-                    .or_else(|| single_drive_split(&item.paths, item.bytes))
-                    .unwrap_or_default(),
+                drive_bytes: drive_split(&item.paths, &item.path_bytes),
                 requires_admin: item.requires_admin,
                 read_only: item.read_only,
                 is_radar: false,
@@ -2028,6 +1998,13 @@ impl WindowState {
             return;
         }
 
+        // The scan can be old, so apply the current processes and ignore list.
+        let running = list_running_processes();
+        for item in &mut items {
+            item.running_processes = running_hits(&item.process_check, &running);
+            apply_ignore_list(item, &self.ignore_list.borrow());
+        }
+
         let dry_run = self.is_dry_run();
         if !dry_run {
             if !self.confirm_admin_items(&mut items) {
@@ -2082,7 +2059,7 @@ impl WindowState {
                 Some(&state_dir),
                 |current, total, name| {
                     let services = items
-                        .get(current - 1)
+                        .get(current)
                         .filter(|i| !dry_run && !i.service_hook.is_empty())
                         .map(|i| format!(" (ServiceGuard: {})", i.service_hook.join(", ")))
                         .unwrap_or_default();
@@ -2094,7 +2071,10 @@ impl WindowState {
                     queue.push(UiEvent::Progress {
                         current,
                         total,
-                        activity: format!("{verb} [{path}]: {current}/{total} — {name}{services}"),
+                        activity: format!(
+                            "{verb} [{path}]: {}/{total} — {name}{services}",
+                            current + 1
+                        ),
                     });
                 },
             );

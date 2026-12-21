@@ -51,6 +51,9 @@ pub struct Rule {
     pub resolver: ResolverKind,
     #[serde(default)]
     pub notes: String,
+    /// Keep files and folders that were created or modified in the last hours.
+    #[serde(default)]
+    pub min_age_hours: u32,
     #[serde(default = "default_true")]
     pub enabled: bool,
 }

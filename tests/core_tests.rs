@@ -531,6 +531,8 @@ fn test_09_dry_run_clean_deletes_zero_files_and_reports_expected_counts() {
         notes: String::new(),
         skipped_blocked: 0,
         delete_root_dirs: false,
+        path_bytes: Vec::new(),
+        min_age_hours: 0,
     };
 
     let mut selected = HashSet::new();
@@ -593,12 +595,15 @@ fn test_10_large_folder_radar_threshold_exclusion_and_readonly() {
 
 #[test]
 fn test_embedded_rules_parse_and_scan_synthetic_profile() {
-    let rules = load_rules(None).expect("embedded default_rules.toml must parse cleanly");
+    let mut rules = load_rules(None).expect("embedded default_rules.toml must parse cleanly");
     assert!(
         rules.len() >= 25,
         "expected comprehensive rule bank, got {}",
         rules.len()
     );
+
+    // The new test file would be younger than the minimum age.
+    rules.iter_mut().for_each(|r| r.min_age_hours = 0);
 
     let fx = TempFixture::new("synthetic-profile");
     let ctx = UserContext::synthetic_for_test(fx.path());
@@ -1057,6 +1062,7 @@ fn test_18_drive_space_and_cleanup_history_loader() {
         log_json_path: None,
         log_txt_path: None,
         drive_deltas: deltas.clone(),
+        canceled: false,
     };
 
     // Logs written before `drive_deltas` existed must still load.
@@ -1484,6 +1490,7 @@ fn test_28_disabled_rule_and_parent_ignore_prevent_signature_rediscovery() {
             service_hook: Vec::new(),
             resolver: ResolverKind::GlobPath,
             notes: String::new(),
+            min_age_hours: 0,
             enabled: false,
         },
         Rule {
@@ -1498,6 +1505,7 @@ fn test_28_disabled_rule_and_parent_ignore_prevent_signature_rediscovery() {
             service_hook: Vec::new(),
             resolver: ResolverKind::SignatureDiscovery,
             notes: String::new(),
+            min_age_hours: 0,
             enabled: true,
         },
     ];

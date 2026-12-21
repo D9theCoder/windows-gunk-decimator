@@ -22,6 +22,7 @@
 #   resolver        "glob_path" (default) deletes the matched targets.
 #                   "keep_newest" keeps the newest version and deletes older versions.
 #   notes           Free text.
+#   min_age_hours   Keep files and folders newer than this many hours (default: 0).
 #   enabled         false removes the rule from the list (default: true).
 
 # =============================================================================

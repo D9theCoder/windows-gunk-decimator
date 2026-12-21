@@ -1,6 +1,11 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::thread;
 use std::time::Instant;
+
+use rayon::prelude::*;
 
 use serde::{Deserialize, Serialize};
 
@@ -8,13 +13,14 @@ use crate::core::blocklist::{normalize_for_match, HardBlocklist};
 use crate::core::context::UserContext;
 use crate::core::diagnostics::{compute_drive_deltas, query_fixed_drives, DriveSpaceDelta};
 use crate::core::fs_win32::{
-    delete_path, get_attributes, measure_path, DeleteStats, ScanStats, MAX_ERROR_SAMPLES,
+    blocked_reason, delete_path_with, get_attributes, measure_path_with, DeleteStats, ScanStats,
+    WalkLimits, MAX_ERROR_SAMPLES,
 };
 use crate::core::resolvers::{
     discover_signatures, inspect_wsl_vhdx, resolve_keep_newest, resolve_keep_newest_entries,
     WslDiskReport,
 };
-use crate::core::rules::{expand_env, expand_env_and_globs, ResolverKind, Rule};
+use crate::core::rules::{expand_env_and_globs, expand_exclude, ResolverKind, Rule};
 use crate::core::system::{list_running_processes, ServiceController, ServiceGuard, UserState};
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
 
@@ -40,6 +46,11 @@ pub struct ScanItem {
     pub notes: String,
     pub skipped_blocked: u64,
     pub delete_root_dirs: bool,
+    /// Measured bytes of each entry in `paths`.
+    #[serde(default)]
+    pub path_bytes: Vec<u64>,
+    #[serde(default)]
+    pub min_age_hours: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -50,6 +61,11 @@ pub struct ScanReport {
     pub elapsed_ms: u64,
     pub is_elevated: bool,
     pub profile_name: String,
+    /// Rules that were skipped because they are not safe to run.
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    #[serde(default)]
+    pub canceled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -80,6 +96,8 @@ pub struct CleanupReport {
     pub log_txt_path: Option<PathBuf>,
     #[serde(default)]
     pub drive_deltas: Vec<DriveSpaceDelta>,
+    #[serde(default)]
+    pub canceled: bool,
 }
 
 fn is_ignored(norm: &str, ignore_list: &HashSet<String>) -> bool {
@@ -94,278 +112,380 @@ fn is_ignored(norm: &str, ignore_list: &HashSet<String>) -> bool {
     false
 }
 
-pub fn scan_all(
-    ctx: &UserContext,
-    rules: &[Rule],
-    ignore_list: &HashSet<String>,
-    mut on_progress: impl FnMut(usize, usize, &str),
-) -> ScanReport {
-    let start = Instant::now();
-    let blocklist = HardBlocklist::from_context(ctx);
-    let running = list_running_processes();
+/// Ignored paths inside one of `paths`. They must be kept when the surrounding target is cleaned.
+pub fn ignored_inside(paths: &[PathBuf], ignore_list: &HashSet<String>) -> Vec<String> {
+    let targets: Vec<String> = paths.iter().map(|p| normalize_for_match(p)).collect();
+    ignore_list
+        .iter()
+        .filter(|ignored| {
+            targets.iter().any(|target| {
+                ignored
+                    .strip_prefix(target.as_str())
+                    .is_some_and(|rest| rest.starts_with('\\'))
+            })
+        })
+        .cloned()
+        .collect()
+}
 
-    let total = rules.len();
-    let mut items = Vec::new();
-    let mut wsl_reports = Vec::new();
-    let mut covered_paths: HashSet<String> = ignore_list.clone();
-    let mut discovery_rules: Vec<(usize, &Rule)> = Vec::new();
+/// Applies ignore entries that were added after the scan.
+pub fn apply_ignore_list(item: &mut ScanItem, ignore_list: &HashSet<String>) {
+    item.paths
+        .retain(|p| !is_ignored(&normalize_for_match(p), ignore_list));
+    item.excludes
+        .extend(ignored_inside(&item.paths, ignore_list));
+}
 
-    for (idx, rule) in rules.iter().enumerate() {
-        on_progress(idx + 1, total, &rule.name);
+/// Discovered folders of at least this size get their own row.
+const DISCOVERY_ROW_BYTES: u64 = 10 * 1024 * 1024;
 
+struct ScanEnv<'a> {
+    ctx: &'a UserContext,
+    ignore_list: &'a HashSet<String>,
+    blocklist: HardBlocklist,
+    running: HashSet<String>,
+    cancel: &'a AtomicBool,
+}
+
+#[derive(Default)]
+struct RuleOutcome {
+    items: Vec<ScanItem>,
+    wsl_reports: Vec<WslDiskReport>,
+    covered: Vec<String>,
+    warning: Option<String>,
+}
+
+impl ScanEnv<'_> {
+    fn excludes(&self, rule: &Rule) -> Result<Vec<String>, String> {
+        let mut excludes = Vec::new();
+        for pattern in &rule.exclude {
+            let expanded = expand_exclude(pattern, self.ctx)?;
+            if expanded.contains(['*', '?']) {
+                excludes.extend(
+                    expand_env_and_globs(pattern, self.ctx)
+                        .iter()
+                        .map(|p| normalize_for_match(p)),
+                );
+            } else {
+                excludes.push(normalize_for_match(Path::new(&expanded)));
+            }
+        }
+        Ok(excludes)
+    }
+
+    fn is_blocked(&self, path: &Path) -> bool {
+        let is_dir = get_attributes(path).is_some_and(|a| (a & FILE_ATTRIBUTE_DIRECTORY) != 0);
+        blocked_reason(&self.blocklist, path, is_dir).is_some()
+    }
+
+    fn evaluate(&self, rule: &Rule) -> RuleOutcome {
+        let mut outcome = RuleOutcome::default();
         if !rule.enabled {
             // Keep disabled rules' targets in `covered_paths` so Signature Discovery and
             // Large Folder Radar do not re-flag folders the user explicitly opted out of.
-            if rule.resolver != ResolverKind::SignatureDiscovery {
-                for pat in &rule.targets {
-                    for p in expand_env_and_globs(pat, ctx) {
-                        covered_paths.insert(normalize_for_match(&p));
-                    }
-                }
+            outcome.covered = rule
+                .targets
+                .iter()
+                .flat_map(|pat| expand_env_and_globs(pat, self.ctx))
+                .map(|p| normalize_for_match(&p))
+                .collect();
+            return outcome;
+        }
+        let excludes = match self.excludes(rule) {
+            Ok(excludes) => excludes,
+            Err(e) => {
+                outcome.warning = Some(format!("Rule '{}' was skipped: {e}", rule.id));
+                return outcome;
             }
-            continue;
+        };
+
+        if rule.resolver == ResolverKind::WslReport {
+            let candidates: Vec<PathBuf> = rule
+                .targets
+                .iter()
+                .flat_map(|pat| expand_env_and_globs(pat, self.ctx))
+                .collect();
+            let disks = inspect_wsl_vhdx(&candidates);
+            outcome.items.push(ScanItem {
+                paths: disks.iter().map(|d| d.path.clone()).collect(),
+                bytes: disks.iter().map(|d| d.bytes).sum(),
+                files: disks.len() as u64,
+                requires_admin: false,
+                read_only: true,
+                checked_default: false,
+                status: "Read-only".to_string(),
+                ..self.empty_item(rule, excludes)
+            });
+            outcome.wsl_reports = disks;
+            return outcome;
         }
 
-        if rule.resolver == ResolverKind::SignatureDiscovery {
-            discovery_rules.push((idx, rule));
-            continue;
-        }
-
-        let mut excludes: Vec<String> = Vec::new();
-        for ex in &rule.exclude {
-            if ex.contains('*') || ex.contains('?') {
-                for p in expand_env_and_globs(ex, ctx) {
-                    excludes.push(normalize_for_match(&p));
+        let mut resolved = Vec::new();
+        let mut seen = HashSet::new();
+        for pat in &rule.targets {
+            let expanded = expand_env_and_globs(pat, self.ctx);
+            let found = if rule.resolver != ResolverKind::KeepNewest {
+                expanded
+            } else if pat.contains(['*', '?']) {
+                // Glob pattern like `agy.*.old` — treat matches as sibling entries.
+                resolve_keep_newest_entries(&expanded, &self.blocklist)
+            } else {
+                expanded
+                    .iter()
+                    .flat_map(|parent| resolve_keep_newest(parent, &self.blocklist))
+                    .collect()
+            };
+            for path in found {
+                let norm = normalize_for_match(&path);
+                if is_ignored(&norm, self.ignore_list)
+                    || !seen.insert(norm.clone())
+                    || self.is_blocked(&path)
+                {
+                    continue;
                 }
-            } else if let Some(s) = expand_env(ex, ctx) {
-                excludes.push(normalize_for_match(Path::new(&s)));
+                outcome.covered.push(norm);
+                resolved.push(path);
             }
         }
-
-        let running_hits: Vec<String> = rule
-            .process_check
-            .iter()
-            .filter(|p| running.contains(&p.to_ascii_lowercase()))
-            .cloned()
-            .collect();
-
-        match rule.resolver {
-            ResolverKind::GlobPath => {
-                let mut resolved = Vec::new();
-                let mut seen = HashSet::new();
-                for pat in &rule.targets {
-                    for p in expand_env_and_globs(pat, ctx) {
-                        let norm = normalize_for_match(&p);
-                        if is_ignored(&norm, ignore_list) || !seen.insert(norm.clone()) {
-                            continue;
-                        }
-                        let is_dir =
-                            get_attributes(&p).is_some_and(|a| (a & FILE_ATTRIBUTE_DIRECTORY) != 0);
-                        let blocked = if is_dir {
-                            blocklist.is_blocked_for_recursive_delete(&p)
-                        } else {
-                            blocklist.is_blocked(&p)
-                        };
-                        if blocked.is_some() {
-                            continue;
-                        }
-                        covered_paths.insert(norm);
-                        resolved.push(p);
-                    }
-                }
-
-                let mut stats = ScanStats::default();
-                for p in &resolved {
-                    stats.merge(measure_path(p, &excludes, &blocklist, None));
-                }
-
-                let status = build_status(rule, ctx.is_elevated, &running_hits, false, stats.bytes);
-                items.push(ScanItem {
-                    rule_id: rule.id.clone(),
-                    name: rule.name.clone(),
-                    tier: rule.tier,
-                    category: rule.category.clone(),
-                    resolver: rule.resolver,
-                    paths: resolved,
-                    excludes,
-                    bytes: stats.bytes,
-                    files: stats.files,
-                    dirs: stats.dirs,
-                    requires_admin: rule.requires_admin,
-                    process_check: rule.process_check.clone(),
-                    service_hook: rule.service_hook.clone(),
-                    running_processes: running_hits,
-                    read_only: false,
-                    checked_default: rule.tier == 1
-                        && !rule.requires_admin
-                        && (stats.bytes > 0 || stats.files > 0),
-                    status,
-                    notes: rule.notes.clone(),
-                    skipped_blocked: stats.skipped_blocked,
-                    delete_root_dirs: false,
-                });
-            }
-            ResolverKind::KeepNewest => {
-                let mut resolved = Vec::new();
-                let mut seen = HashSet::new();
-                for pat in &rule.targets {
-                    let expanded = expand_env_and_globs(pat, ctx);
-                    if pat.contains('*') || pat.contains('?') {
-                        // Glob pattern like `agy.*.old` — treat matches as sibling entries.
-                        for p in resolve_keep_newest_entries(&expanded, &blocklist) {
-                            let norm = normalize_for_match(&p);
-                            if !is_ignored(&norm, ignore_list) && seen.insert(norm.clone()) {
-                                covered_paths.insert(norm);
-                                resolved.push(p);
-                            }
-                        }
-                    } else {
-                        for parent in expanded {
-                            for p in resolve_keep_newest(&parent, &blocklist) {
-                                let norm = normalize_for_match(&p);
-                                if !is_ignored(&norm, ignore_list) && seen.insert(norm.clone()) {
-                                    covered_paths.insert(norm);
-                                    resolved.push(p);
-                                }
-                            }
-                        }
-                    }
-                }
-
-                let mut stats = ScanStats::default();
-                for p in &resolved {
-                    stats.merge(measure_path(p, &excludes, &blocklist, None));
-                }
-
-                let status = build_status(rule, ctx.is_elevated, &running_hits, false, stats.bytes);
-                items.push(ScanItem {
-                    rule_id: rule.id.clone(),
-                    name: rule.name.clone(),
-                    tier: rule.tier,
-                    category: rule.category.clone(),
-                    resolver: rule.resolver,
-                    paths: resolved,
-                    excludes,
-                    bytes: stats.bytes,
-                    files: stats.files,
-                    dirs: stats.dirs,
-                    requires_admin: rule.requires_admin,
-                    process_check: rule.process_check.clone(),
-                    service_hook: rule.service_hook.clone(),
-                    running_processes: running_hits,
-                    read_only: false,
-                    checked_default: rule.tier == 1
-                        && !rule.requires_admin
-                        && (stats.bytes > 0 || stats.files > 0),
-                    status,
-                    notes: rule.notes.clone(),
-                    skipped_blocked: stats.skipped_blocked,
-                    delete_root_dirs: true,
-                });
-            }
-            ResolverKind::WslReport => {
-                let mut candidates = Vec::new();
-                for pat in &rule.targets {
-                    candidates.extend(expand_env_and_globs(pat, ctx));
-                }
-                let found_vhdx = inspect_wsl_vhdx(&candidates);
-                let total_bytes: u64 = found_vhdx.iter().map(|d| d.bytes).sum();
-                let count = found_vhdx.len() as u64;
-                let paths: Vec<PathBuf> = found_vhdx.iter().map(|d| d.path.clone()).collect();
-                wsl_reports.extend(found_vhdx);
-
-                items.push(ScanItem {
-                    rule_id: rule.id.clone(),
-                    name: rule.name.clone(),
-                    tier: rule.tier,
-                    category: rule.category.clone(),
-                    resolver: rule.resolver,
-                    paths,
-                    excludes,
-                    bytes: total_bytes,
-                    files: count,
-                    dirs: 0,
-                    requires_admin: false,
-                    process_check: Vec::new(),
-                    service_hook: Vec::new(),
-                    running_processes: Vec::new(),
-                    read_only: true,
-                    checked_default: false,
-                    status: "Read-only".to_string(),
-                    notes: rule.notes.clone(),
-                    skipped_blocked: 0,
-                    delete_root_dirs: false,
-                });
-            }
-            ResolverKind::SignatureDiscovery => unreachable!(),
-        }
+        outcome
+            .items
+            .push(self.measured_item(self.empty_item(rule, excludes), rule, resolved));
+        outcome
     }
 
-    // Run shallow signature discovery after explicit Rule Bank rules so it deduplicates cleanly.
-    for (_, rule) in discovery_rules {
-        let mut roots = Vec::new();
-        for pat in &rule.targets {
-            roots.extend(expand_env_and_globs(pat, ctx));
-        }
-
-        let discovered: Vec<PathBuf> = discover_signatures(&roots, &covered_paths, &blocklist)
-            .into_iter()
-            .filter(|p| !is_ignored(&normalize_for_match(p), ignore_list))
+    /// Discovery needs the paths covered by all other rules, so it runs after them.
+    fn discover(&self, rule: &Rule, covered_paths: &mut HashSet<String>) -> RuleOutcome {
+        let mut outcome = RuleOutcome::default();
+        let excludes = match self.excludes(rule) {
+            Ok(excludes) => excludes,
+            Err(e) => {
+                outcome.warning = Some(format!("Rule '{}' was skipped: {e}", rule.id));
+                return outcome;
+            }
+        };
+        let roots: Vec<PathBuf> = rule
+            .targets
+            .iter()
+            .flat_map(|pat| expand_env_and_globs(pat, self.ctx))
             .collect();
+        let found: Vec<PathBuf> = discover_signatures(&roots, covered_paths, &self.blocklist)
+            .into_iter()
+            .filter(|p| !is_ignored(&normalize_for_match(p), self.ignore_list))
+            .collect();
+        covered_paths.extend(found.iter().map(|p| normalize_for_match(p)));
 
-        let mut stats = ScanStats::default();
-        for p in &discovered {
-            covered_paths.insert(normalize_for_match(p));
-            stats.merge(measure_path(p, &[], &blocklist, None));
+        let measured: Vec<ScanItem> = found
+            .into_par_iter()
+            .map(|path| {
+                self.measured_item(self.empty_item(rule, excludes.clone()), rule, vec![path])
+            })
+            .collect();
+        let (large, small): (Vec<ScanItem>, Vec<ScanItem>) = measured
+            .into_iter()
+            .partition(|item| item.bytes >= DISCOVERY_ROW_BYTES);
+
+        let mut rest = self.empty_item(rule, excludes);
+        for item in small {
+            rest.bytes += item.bytes;
+            rest.files += item.files;
+            rest.dirs += item.dirs;
+            rest.skipped_blocked += item.skipped_blocked;
+            rest.path_bytes.extend(item.path_bytes);
+            rest.paths.extend(item.paths);
+            rest.excludes.extend(item.excludes);
         }
+        rest.excludes.sort();
+        rest.excludes.dedup();
+        if !large.is_empty() {
+            rest.name = format!("{} (small folders)", rule.name);
+        }
+        self.finish_item(&mut rest, rule);
+        outcome.items.push(rest);
+        outcome.items.extend(large.into_iter().map(|mut item| {
+            let path = &item.paths[0];
+            let relative = [&self.ctx.local_app_data, &self.ctx.app_data]
+                .iter()
+                .find_map(|root| path.strip_prefix(root).ok())
+                .unwrap_or(path);
+            item.name = relative.display().to_string();
+            item.rule_id = format!("{}:{}", rule.id, normalize_for_match(path));
+            item
+        }));
+        outcome
+    }
 
-        let status = build_status(rule, ctx.is_elevated, &[], false, stats.bytes);
-        items.push(ScanItem {
+    fn empty_item(&self, rule: &Rule, excludes: Vec<String>) -> ScanItem {
+        ScanItem {
             rule_id: rule.id.clone(),
             name: rule.name.clone(),
             tier: rule.tier,
             category: rule.category.clone(),
             resolver: rule.resolver,
-            paths: discovered,
-            excludes: Vec::new(),
-            bytes: stats.bytes,
-            files: stats.files,
-            dirs: stats.dirs,
+            paths: Vec::new(),
+            excludes,
+            bytes: 0,
+            files: 0,
+            dirs: 0,
             requires_admin: rule.requires_admin,
             process_check: rule.process_check.clone(),
             service_hook: rule.service_hook.clone(),
-            running_processes: Vec::new(),
+            running_processes: running_hits(&rule.process_check, &self.running),
             read_only: false,
-            checked_default: rule.tier == 1
-                && !rule.requires_admin
-                && (stats.bytes > 0 || stats.files > 0),
-            status,
+            checked_default: false,
+            status: String::new(),
             notes: rule.notes.clone(),
-            skipped_blocked: stats.skipped_blocked,
-            delete_root_dirs: true,
-        });
+            skipped_blocked: 0,
+            delete_root_dirs: rule.resolver != ResolverKind::GlobPath,
+            path_bytes: Vec::new(),
+            min_age_hours: rule.min_age_hours,
+        }
     }
 
-    ScanReport {
-        items,
-        wsl_reports,
-        covered_paths,
-        elapsed_ms: start.elapsed().as_millis() as u64,
-        is_elevated: ctx.is_elevated,
-        profile_name: ctx.profile_display_name(),
+    fn measured_item(&self, mut item: ScanItem, rule: &Rule, paths: Vec<PathBuf>) -> ScanItem {
+        item.excludes
+            .extend(ignored_inside(&paths, self.ignore_list));
+        let limits = WalkLimits {
+            cancel: Some(self.cancel),
+            newer_than: WalkLimits::min_age_cutoff(item.min_age_hours),
+            ..Default::default()
+        };
+        let stats: Vec<ScanStats> = paths
+            .par_iter()
+            .map(|p| measure_path_with(p, &item.excludes, &self.blocklist, &limits))
+            .collect();
+        item.path_bytes = stats.iter().map(|s| s.bytes).collect();
+        let mut total = ScanStats::default();
+        stats.into_iter().for_each(|s| total.merge(s));
+        item.paths = paths;
+        item.bytes = total.bytes;
+        item.files = total.files;
+        item.dirs = total.dirs;
+        item.skipped_blocked = total.skipped_blocked;
+        self.finish_item(&mut item, rule);
+        item
+    }
+
+    fn finish_item(&self, item: &mut ScanItem, rule: &Rule) {
+        item.status = build_status(
+            rule,
+            self.ctx.is_elevated,
+            &item.running_processes,
+            item.bytes,
+        );
+        item.checked_default = rule.tier == 1
+            && !rule.requires_admin
+            && item.running_processes.is_empty()
+            && (item.bytes > 0 || item.files > 0);
     }
 }
 
-fn build_status(
-    rule: &Rule,
-    is_elevated: bool,
-    running_hits: &[String],
-    read_only: bool,
-    bytes: u64,
-) -> String {
-    if read_only {
-        return "Read-only".to_string();
+/// The names in `process_check` that are in the set of running processes.
+pub fn running_hits(process_check: &[String], running: &HashSet<String>) -> Vec<String> {
+    process_check
+        .iter()
+        .filter(|p| running.contains(&p.to_ascii_lowercase()))
+        .cloned()
+        .collect()
+}
+
+pub fn scan_all(
+    ctx: &UserContext,
+    rules: &[Rule],
+    ignore_list: &HashSet<String>,
+    on_progress: impl FnMut(usize, usize, &str),
+) -> ScanReport {
+    scan_all_with(
+        ctx,
+        rules,
+        ignore_list,
+        &AtomicBool::new(false),
+        on_progress,
+    )
+}
+
+/// Scans the rules in parallel. `on_progress` gets the number of finished rules.
+pub fn scan_all_with(
+    ctx: &UserContext,
+    rules: &[Rule],
+    ignore_list: &HashSet<String>,
+    cancel: &AtomicBool,
+    mut on_progress: impl FnMut(usize, usize, &str),
+) -> ScanReport {
+    let start = Instant::now();
+    let env = ScanEnv {
+        ctx,
+        ignore_list,
+        blocklist: HardBlocklist::from_context(ctx),
+        running: list_running_processes(),
+        cancel,
+    };
+    let (discovery_rules, path_rules): (Vec<&Rule>, Vec<&Rule>) = rules
+        .iter()
+        .filter(|r| r.enabled || r.resolver != ResolverKind::SignatureDiscovery)
+        .partition(|r| r.resolver == ResolverKind::SignatureDiscovery);
+    let total = discovery_rules.len() + path_rules.len();
+    let mut done = 0;
+
+    let (sender, finished) = mpsc::channel::<String>();
+    let mut outcomes = thread::scope(|scope| {
+        let env = &env;
+        let worker = scope.spawn(move || {
+            path_rules
+                .par_iter()
+                .map_with(sender, |sender, rule| {
+                    let outcome = if cancel.load(Ordering::Relaxed) {
+                        RuleOutcome::default()
+                    } else {
+                        env.evaluate(rule)
+                    };
+                    let _ = sender.send(rule.name.clone());
+                    outcome
+                })
+                .collect::<Vec<_>>()
+        });
+        for name in finished {
+            done += 1;
+            on_progress(done, total, &name);
+        }
+        worker
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    });
+
+    let mut covered_paths: HashSet<String> = ignore_list.clone();
+    for outcome in &mut outcomes {
+        covered_paths.extend(outcome.covered.drain(..));
     }
+    for rule in discovery_rules {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        on_progress(done, total, &rule.name);
+        outcomes.push(env.discover(rule, &mut covered_paths));
+        done += 1;
+        on_progress(done, total, &rule.name);
+    }
+
+    let mut report = ScanReport {
+        items: Vec::new(),
+        wsl_reports: Vec::new(),
+        covered_paths,
+        elapsed_ms: 0,
+        is_elevated: ctx.is_elevated,
+        profile_name: ctx.profile_display_name(),
+        warnings: Vec::new(),
+        canceled: cancel.load(Ordering::Relaxed),
+    };
+    for outcome in outcomes {
+        report.items.extend(outcome.items);
+        report.wsl_reports.extend(outcome.wsl_reports);
+        report.warnings.extend(outcome.warning);
+    }
+    report.elapsed_ms = start.elapsed().as_millis() as u64;
+    report
+}
+
+fn build_status(rule: &Rule, is_elevated: bool, running_hits: &[String], bytes: u64) -> String {
     if rule.requires_admin && !is_elevated {
         return "Admin req".to_string();
     }
@@ -391,6 +511,33 @@ pub fn clean_selected<C: ServiceController>(
     allow_wsl_opt_in: bool,
     service_ctrl: &C,
     log_dir: Option<&Path>,
+    on_progress: impl FnMut(usize, usize, &str),
+) -> CleanupReport {
+    clean_selected_with(
+        ctx,
+        items,
+        selected_ids,
+        dry_run,
+        allow_wsl_opt_in,
+        service_ctrl,
+        log_dir,
+        &AtomicBool::new(false),
+        on_progress,
+    )
+}
+
+/// Like [`clean_selected`], but stops soon after `cancel` is set. Paused services are restarted and
+/// the log is written in that case too.
+#[allow(clippy::too_many_arguments)]
+pub fn clean_selected_with<C: ServiceController>(
+    ctx: &UserContext,
+    items: &[ScanItem],
+    selected_ids: &HashSet<String>,
+    dry_run: bool,
+    allow_wsl_opt_in: bool,
+    service_ctrl: &C,
+    log_dir: Option<&Path>,
+    cancel: &AtomicBool,
     mut on_progress: impl FnMut(usize, usize, &str),
 ) -> CleanupReport {
     let blocklist = HardBlocklist::from_context(ctx);
@@ -414,7 +561,10 @@ pub fn clean_selected<C: ServiceController>(
     let mut total_skipped_blocked = 0u64;
 
     for (idx, item) in selected.iter().enumerate() {
-        on_progress(idx + 1, total, &item.name);
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        on_progress(idx, total, &item.name);
 
         if item.read_only {
             continue;
@@ -432,21 +582,31 @@ pub fn clean_selected<C: ServiceController>(
             None
         };
 
-        for p in &item.paths {
-            let s = delete_path(
-                p,
-                item.delete_root_dirs,
-                &item.excludes,
-                &blocklist,
-                dry_run,
-            );
-            agg.merge(s);
+        let limits = WalkLimits {
+            cancel: Some(cancel),
+            newer_than: WalkLimits::min_age_cutoff(item.min_age_hours),
+            ..Default::default()
+        };
+        // A service that still runs would write to the folder during the deletion.
+        if guard.as_ref().is_none_or(|g| g.errors.is_empty()) {
+            for p in &item.paths {
+                agg.merge(delete_path_with(
+                    p,
+                    item.delete_root_dirs,
+                    &item.excludes,
+                    &blocklist,
+                    dry_run,
+                    &limits,
+                ));
+            }
+        } else {
+            agg.push_error("Skipped: a service could not be paused".to_string());
         }
 
         // Explicitly restore services on both success and error paths (`panic = "abort"` safe).
         if let Some(ref mut g) = guard {
-            let restore_errs = g.restore();
-            for e in g.errors.iter().chain(restore_errs.iter()) {
+            g.restore();
+            for e in &g.errors {
                 if agg.errors.len() < MAX_ERROR_SAMPLES {
                     agg.push_error(format!("Service hook: {e}"));
                 }
@@ -492,6 +652,7 @@ pub fn clean_selected<C: ServiceController>(
         log_json_path: None,
         log_txt_path: None,
         drive_deltas,
+        canceled: cancel.load(Ordering::Relaxed),
     };
 
     if let Some(dir) = log_dir {

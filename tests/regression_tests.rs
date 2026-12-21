@@ -4,11 +4,16 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use windows_gunk_decimator::core::blocklist::HardBlocklist;
+use windows_gunk_decimator::core::blocklist::{normalize_for_match, HardBlocklist};
 use windows_gunk_decimator::core::context::UserContext;
 use windows_gunk_decimator::core::diagnostics::audit_rules_toml;
+use windows_gunk_decimator::core::engine::{
+    clean_selected, clean_selected_with, scan_all, scan_all_with, CleanupReport, ScanReport,
+};
 use windows_gunk_decimator::core::fs_win32::{delete_path, delete_path_with, WalkLimits};
+use windows_gunk_decimator::core::rules::{parse_rules_toml, Rule};
 use windows_gunk_decimator::core::system::{ServiceController, ServiceGuard, UserState};
 
 struct Fixture(PathBuf);
@@ -66,6 +71,50 @@ impl ServiceController for Services {
 
 fn tool_rule(extra: &str) -> String {
     format!("[[rules]]\nid='x'\nname='x'\ntier=1\ntargets=['%LOCALAPPDATA%\\Tool']\n{extra}\n")
+}
+
+fn clean(
+    ctx: &UserContext,
+    rules: &[Rule],
+    ignored: &HashSet<String>,
+) -> (ScanReport, CleanupReport) {
+    let scan = scan_all(ctx, rules, ignored, |_, _, _| {});
+    let ids = scan.items.iter().map(|i| i.rule_id.clone()).collect();
+    let services = Services::default();
+    let report = clean_selected(
+        ctx,
+        &scan.items,
+        &ids,
+        false,
+        false,
+        &services,
+        None,
+        |_, _, _| {},
+    );
+    (scan, report)
+}
+
+#[test]
+fn ignored_or_excluded_child_survives_without_false_lock_reports() {
+    for ignore in [true, false] {
+        let fx = Fixture::new(if ignore { "ignore" } else { "exclude" });
+        let keep = fx.file("profile/AppData/Local/Tool/a/b/keep/f");
+        let other = fx.file("profile/AppData/Local/Tool/a/b/x");
+        let (ignored, extra) = if ignore {
+            let dir = normalize_for_match(keep.parent().unwrap());
+            (HashSet::from([dir]), "")
+        } else {
+            (
+                HashSet::new(),
+                "exclude=['%LOCALAPPDATA%\\Tool\\a\\b\\keep']",
+            )
+        };
+        let rules = parse_rules_toml(&tool_rule(extra)).unwrap();
+        let (_, report) = clean(&fx.ctx(), &rules, &ignored);
+        assert!(keep.exists() && !other.exists());
+        assert_eq!(report.total_skipped_locked, 0);
+        assert!(report.results[0].errors.is_empty());
+    }
 }
 
 #[test]
@@ -181,7 +230,7 @@ fn blocklist_covers_more_user_and_system_data() {
 }
 
 #[test]
-fn service_is_restarted_after_a_stop_timeout() {
+fn service_is_restarted_after_a_stop_timeout_and_the_cleanup_is_skipped() {
     let services = Services {
         stop_fails: true,
         ..Default::default()
@@ -191,6 +240,50 @@ fn service_is_restarted_after_a_stop_timeout() {
         *services.events.borrow(),
         ["stop wuauserv", "start wuauserv"]
     );
+
+    let fx = Fixture::new("service");
+    let file = fx.file("profile/AppData/Local/Tool/f");
+    let rules = parse_rules_toml(&tool_rule("service_hook=['wuauserv']")).unwrap();
+    let scan = scan_all(&fx.ctx(), &rules, &HashSet::new(), |_, _, _| {});
+    let ids = HashSet::from(["x".to_string()]);
+    clean_selected(
+        &fx.ctx(),
+        &scan.items,
+        &ids,
+        false,
+        false,
+        &services,
+        None,
+        |_, _, _| {},
+    );
+    assert!(file.exists());
+}
+
+#[test]
+fn canceled_cleanup_restarts_services_and_keeps_the_rest() {
+    let fx = Fixture::new("cancel");
+    let file = fx.file("profile/AppData/Local/Tool/f");
+    let rules = parse_rules_toml(&tool_rule("service_hook=['wuauserv']")).unwrap();
+    let scan = scan_all(&fx.ctx(), &rules, &HashSet::new(), |_, _, _| {});
+    let (services, cancel) = (Services::default(), AtomicBool::new(false));
+    let ids = HashSet::from(["x".to_string()]);
+    let report = clean_selected_with(
+        &fx.ctx(),
+        &scan.items,
+        &ids,
+        false,
+        false,
+        &services,
+        None,
+        &cancel,
+        |_, _, _| cancel.store(true, Ordering::Relaxed),
+    );
+    assert!(report.canceled && file.exists());
+    assert_eq!(
+        *services.events.borrow(),
+        ["stop wuauserv", "start wuauserv"]
+    );
+    assert!(scan_all_with(&fx.ctx(), &rules, &HashSet::new(), &cancel, |_, _, _| {}).canceled);
 }
 
 #[test]
@@ -201,6 +294,9 @@ fn rule_typos_and_useless_excludes_are_refused() {
         let pack = tool_rule(&format!("exclude=['{exclude}']"));
         let audit = audit_rules_toml(&pack, &ctx).unwrap();
         assert_eq!(audit.blocked_targets.len(), 1, "{exclude}");
+        let rules = parse_rules_toml(&pack).unwrap();
+        let scan = scan_all(&ctx, &rules, &HashSet::new(), |_, _, _| {});
+        assert!(scan.items.is_empty() && scan.warnings.len() == 1);
     }
 }
 

@@ -88,6 +88,8 @@ targets = ['%LOCALAPPDATA%\go-build']
 
 A rule with the `id` of an existing rule replaces the full rule. Set `enabled = false` to disable a rule.
 
+`min_age_hours = 24` keeps files that are newer than 24 hours. An unknown field or an `exclude` that is not an absolute path is an error, because the rule would run without that protection.
+
 `wgd` stores `wgd-rules.toml`, `wgd-ignore.json`, and the `wgd-log-*` files next to `wgd.exe`. It uses `%LOCALAPPDATA%\wgd` if that folder is not writable, if that folder already holds your state, or in an Administrator session without existing state. Ignore lists in both folders apply. If an ignore list is not valid, `wgd` does not scan.
 
 ## Safety

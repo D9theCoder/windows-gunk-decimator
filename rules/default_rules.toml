@@ -23,7 +23,8 @@ requires_admin = false
 process_check = []
 service_hook = []
 resolver = "glob_path"
-notes = "Temporary files created by installers and applications. Locked in-use files are skipped automatically."
+min_age_hours = 24
+notes = "Temporary files older than 24 hours, so that running installers keep theirs. Locked in-use files are skipped automatically."
 
 [[rules]]
 id = "explorer-thumbcache"

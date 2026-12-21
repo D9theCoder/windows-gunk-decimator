@@ -208,6 +208,9 @@ fn main() {
     };
 
     let report = scan_all(&ctx, &rules, &ignore_list, |_, _, _| {});
+    for warning in &report.warnings {
+        eprintln!("WARNING: {warning}");
+    }
 
     if let Some(root) = radar_root {
         let root = canonicalize_drive_root(&root);

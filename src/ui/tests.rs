@@ -136,9 +136,9 @@ fn projected_gain_goes_to_the_drive_of_each_target() {
     assert_eq!(rows[0].drive_bytes, [('C', 50), ('D', 100)]);
 
     let paths = [PathBuf::from(r"\\?\d:\a"), PathBuf::from(r"D:\b")];
-    assert_eq!(single_drive_split(&paths, 7), Some(vec![('D', 7)]));
+    assert_eq!(drive_split(&paths, &[3, 4]), [('D', 7)]);
     let mixed = [PathBuf::from(r"C:\a"), PathBuf::from(r"D:\b")];
-    assert_eq!(single_drive_split(&mixed, 7), None);
+    assert_eq!(drive_split(&mixed, &[3, 4]), [('C', 3), ('D', 4)]);
 }
 
 /// Test executables have no manifest, so common controls version 6 must be activated here to test
