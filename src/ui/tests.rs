@@ -469,6 +469,49 @@ unsafe fn answer_questions(state: &WindowState) {
     }
 }
 
+/// Visits every stop. The card must be inside of the window and must not cover a small target.
+unsafe fn take_the_tour(state: &WindowState, prefix: &'static str) {
+    let view = state.view.get();
+    let tour = || state.on_command(IDC_BTN_TUTORIAL);
+    with_dialog(state, "WgdTourCard", tour, move |main, card| {
+        let mut titles = Vec::new();
+        while IsWindow(card) != 0 && titles.len() < 40 {
+            let title = window_text(card);
+            stays_inside(card, main, &title);
+            snapshot(main, &format!("{prefix}-{:02}", titles.len() + 1));
+            titles.push(title);
+            SendMessageW(card, WM_COMMAND, tour::IDD_NEXT, 0);
+        }
+        assert_eq!(titles.len(), tour::stop_count(), "{titles:?}");
+    });
+    assert_eq!(state.view.get(), view);
+    assert_eq!(state.marked_menu.get(), None);
+
+    with_dialog(state, "WgdTourCard", tour, |_, card| {
+        SendMessageW(card, modal::WM_OUTSIDE_CLICK, 3, 0);
+        assert_eq!(window_text(card), "Tutorial: Tools menu");
+        for (id, title) in [
+            (IDC_BTN_SCAN, "Step 1: Scan"),
+            (IDC_LISTVIEW, "Step 2: Look at the list"),
+            (IDC_VIEW_MAP, "Two pages"),
+        ] {
+            let main = windows_sys::Win32::UI::WindowsAndMessaging::GetParent(card);
+            let mut rc: RECT = std::mem::zeroed();
+            GetWindowRect(GetDlgItem(main, id as i32), &mut rc);
+            let mut at = POINT {
+                x: rc.left + 8,
+                y: rc.top + 8,
+            };
+            windows_sys::Win32::Graphics::Gdi::ScreenToClient(main, &mut at);
+            let at = (at.y as u16 as LPARAM) << 16 | at.x as u16 as LPARAM;
+            SendMessageW(card, modal::WM_OUTSIDE_CLICK, 0, at);
+            assert_eq!(window_text(card), format!("Tutorial: {title}"));
+        }
+    });
+    assert!(!state.busy.get(), "a click in the tour started a scan");
+    assert_eq!(state.view.get(), view);
+}
+
 /// Measures the fixture profile, opens a folder, and goes back, all with the keyboard.
 unsafe fn explore_the_map(state: &WindowState, fixture: &Fixture) {
     let c = state.controls();
@@ -650,6 +693,7 @@ fn main_window_filters_sorts_inspects_and_opens_dialogs() {
         }
 
         answer_questions(&state);
+        take_the_tour(&state, "tour");
 
         // Smallest window, then a move to a 150% monitor.
         state.show_tree(true);
@@ -672,6 +716,7 @@ fn main_window_filters_sorts_inspects_and_opens_dialogs() {
         exercise_dialog(&state, "dialog-wsl-small", None, || {
             state.on_command(IDM_WSL_ASSISTANT)
         });
+        take_the_tour(&state, "tour-small");
         let bounds = RECT {
             left: -20_000,
             top: -20_000,

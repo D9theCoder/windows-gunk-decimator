@@ -28,7 +28,7 @@ cargo build --release   # creates target\release\wgd.exe
 
 ## GUI
 
-Start `wgd.exe` without options.
+Start `wgd.exe` without options. If `wgd` is new for you, click **Tutorial** at the top. It shows what each button and menu does, in the real window.
 
 1. Click **Scan**. Tier 1 items (safe, rebuilt automatically) are checked. Tier 2 items (review first) are not checked.
 2. Click **Preview cleanup** with **Dry run** on, and read the result at the top and in the log.
@@ -40,6 +40,7 @@ The top of the window shows all drives at the same scale. The part of a drive th
 | :--- | :--- |
 | **Clean up** view | The results list with size bars, tier colors, and column sorting. Filter by text, by type (Tier 1, Tier 2, Administrator required, read-only), or by category. A filter never changes which items are checked. |
 | **Disk map** view | Choose a drive or folder and click **Measure**. Each box is a folder or file, and its area shows its size. Click a box to go one level deeper. Green and brass parts can be cleaned by rules, and hatching with a lock marks protected folders. The map only reads. Right-click a box to open it in Explorer or to create a personal rule. |
+| **Tutorial** (also `F1`) | A tour of the window. The explained part stays bright, and a card next to it says what it does. Use **Next** and **Back**, or click any part or menu name to jump to it. During the tour, clicks never start an action. |
 | Large folders (Radar) | After a measurement, the results list also shows the folders larger than 500 MB that no rule covers. These rows are read-only. Double-click one to open it in Explorer. |
 | Folder panel | Read-only folder sizes inside the selected row. |
 | **Select** | Checks all Tier 1 items, checks nothing, or adds the current row to the ignore list. |
@@ -58,6 +59,7 @@ The top of the window shows all drives at the same scale. The part of a drive th
 
 | Keys | Action |
 | :--- | :--- |
+| `F1` | Tutorial |
 | `F5` | Scan |
 | `Esc` | Stop the current operation |
 | `Ctrl+F` | Go to the filter |

@@ -12,6 +12,7 @@ mod summary;
 #[cfg(test)]
 mod tests;
 mod theme;
+mod tour;
 mod tree;
 mod treemap;
 mod updater;
@@ -46,7 +47,8 @@ use windows_sys::Win32::UI::Controls::{
     TVN_ITEMEXPANDINGW,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, GetFocus, GetKeyState, IsWindowEnabled, SetFocus, VK_CONTROL, VK_ESCAPE, VK_F5,
+    EnableWindow, GetFocus, GetKeyState, IsWindowEnabled, SetFocus, VK_CONTROL, VK_ESCAPE, VK_F1,
+    VK_F5,
 };
 use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SHELLEXECUTEINFOW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -136,6 +138,7 @@ const IDC_BTN_MAP_UP: usize = 1028;
 const IDC_MAP: usize = 1029;
 const IDC_BTN_LOG: usize = 1030;
 const IDC_BTN_UPDATE: usize = 1031;
+const IDC_BTN_TUTORIAL: usize = 1032;
 const IDC_ESCAPE: usize = IDCANCEL as usize;
 
 const IDM_CTX_OPEN_EXPLORER: usize = 2001;
@@ -163,6 +166,7 @@ const IDM_THEME_LIGHT: usize = 2114;
 const IDM_THEME_DARK: usize = 2115;
 const IDM_CHECK_UPDATES: usize = 2116;
 const IDM_AUTO_UPDATES: usize = 2117;
+const IDM_TUTORIAL: usize = 2118;
 
 const TIMER_ANIMATION: usize = 1;
 const ANIMATION_INTERVAL_MS: u32 = 10;
@@ -491,6 +495,7 @@ fn drive_split(paths: &[PathBuf], path_bytes: &[u64]) -> Vec<(char, u64)> {
 struct WindowControls {
     view_clean: HWND,
     view_map: HWND,
+    btn_tutorial: HWND,
     chk_dry_run: HWND,
     btn_scan: HWND,
     btn_cancel: HWND,
@@ -881,6 +886,8 @@ const MENUS: [(&str, &[(usize, &str)]); 5] = [
     (
         "&Help",
         &[
+            (IDM_TUTORIAL, "&Tutorial\tF1"),
+            (0, ""),
             (IDM_CHECK_UPDATES, "&Check for Updates..."),
             (IDM_AUTO_UPDATES, "Check &Automatically Each Day"),
             (0, ""),
@@ -1180,7 +1187,9 @@ impl WindowState {
             return false;
         }
         let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
-        if msg.wParam == VK_F5 as WPARAM {
+        if msg.wParam == VK_F1 as WPARAM {
+            tour::show(self);
+        } else if msg.wParam == VK_F5 as WPARAM {
             self.start_scan();
         } else if ctrl && msg.wParam == b'1' as WPARAM {
             self.show_view(View::Clean);
@@ -1291,6 +1300,12 @@ impl WindowState {
 
         let view_clean = tab("Clean up", IDC_VIEW_CLEAN, WS_GROUP | WS_TABSTOP);
         let view_map = tab("Disk map", IDC_VIEW_MAP, 0);
+        let btn_tutorial = make(
+            "BUTTON",
+            "Tutorial",
+            WS_GROUP | WS_TABSTOP,
+            IDC_BTN_TUTORIAL,
+        );
         let chk_dry_run = make(
             "BUTTON",
             "Dry run",
@@ -1353,6 +1368,7 @@ impl WindowState {
         WindowControls {
             view_clean,
             view_map,
+            btn_tutorial,
             chk_dry_run,
             btn_scan,
             btn_cancel,
@@ -1577,7 +1593,7 @@ impl WindowState {
         let top = px(4);
         let bar_h = px(32);
         let mut x = margin - px(8);
-        for (control, w) in [(c.view_clean, 86), (c.view_map, 82)] {
+        for (control, w) in [(c.view_clean, 86), (c.view_map, 82), (c.btn_tutorial, 86)] {
             place(control, x, top, px(w), bar_h);
             x += px(w);
         }
@@ -1820,6 +1836,7 @@ impl WindowState {
         };
         Some(match id {
             IDC_VIEW_CLEAN | IDC_VIEW_MAP => (look(ButtonKind::Tab, None), true),
+            IDC_BTN_TUTORIAL => (look(ButtonKind::Quiet, Some(icon::HELP)), true),
             IDC_CHK_DRY_RUN => (look(ButtonKind::Switch, None), true),
             IDC_BTN_SCAN => {
                 let kind = primary(clean_view && !scanned);
@@ -2308,6 +2325,7 @@ impl WindowState {
                 self.map.go_up(self);
                 SetFocus(self.controls().map);
             }
+            IDC_BTN_TUTORIAL | IDM_TUTORIAL => tour::show(self),
             IDC_BTN_LOG => self.toggle_log(!self.show_log.get()),
             IDC_BTN_UPDATE => updater::show_update(self),
             IDM_CHECK_UPDATES => updater::start_check(self, true),

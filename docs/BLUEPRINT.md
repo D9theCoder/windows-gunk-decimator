@@ -130,6 +130,7 @@ Both `windows-sys` and `windows` are official crates from `microsoft/windows-rs`
 | `src/ui/access.rs` | UI Automation elements for the boxes of the Disk map |
 | `src/ui/updater.rs` | Update notice, dialog, and installation |
 | `src/ui/modal.rs` | Dialogs inside the main window: dim layer, round card, and all questions and messages |
+| `src/ui/tour.rs` | Tutorial: a tour that marks each control and explains it. A test fails if a menu item has no explanation |
 | `src/ui/{scroll,dropdown}.rs` | Thin scroll bars over the native ones, and the look of combo boxes and list boxes |
 | `src/ui/{custom_draw,dialogs,tree,win}.rs` | Drawing of buttons and list rows, dialogs with one large body, folder panel, Win32 helpers |
 | `src/ui/tests.rs`, `tests/core_tests.rs` | UI tests and core tests on temporary fixtures |
