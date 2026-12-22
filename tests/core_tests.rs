@@ -23,8 +23,8 @@ use windows_gunk_decimator::core::engine::{
     clean_selected, plan_recycling, scan_all, CleanupReport, ScanItem,
 };
 use windows_gunk_decimator::core::fs_win32::{
-    delete_path, delete_single_entry_win32, get_attributes, measure_path, read_dir_find_first,
-    read_dir_nt, recycle_path_with, to_extended_wide, WalkLimits,
+    canonical_path, delete_path, delete_single_entry_win32, get_attributes, measure_path,
+    read_dir_find_first, read_dir_nt, recycle_path_with, to_extended_wide, WalkLimits,
 };
 use windows_gunk_decimator::core::recycle::{Refusal, Trash};
 use windows_gunk_decimator::core::resolvers::{
@@ -1819,7 +1819,9 @@ fn recycling_moves_complete_entries_and_keeps_what_a_cleanup_would_keep() {
     let fx = TempFixture::new("recycle");
     let ctx = UserContext::synthetic_for_test(&fx.root);
     let blocklist = HardBlocklist::from_context(&ctx);
-    let folder = ctx.user_profile.join("Review");
+    // The temporary folder can have a short name, for example `RUNNER~1`.
+    std::fs::create_dir_all(&ctx.user_profile).unwrap();
+    let folder = canonical_path(&ctx.user_profile).join("Review");
     for (path, size) in [
         (r"whole\a.bin", 10),
         (r"whole\sub\b.bin", 20),
