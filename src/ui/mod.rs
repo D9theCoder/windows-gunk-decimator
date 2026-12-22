@@ -76,7 +76,7 @@ use crate::core::opt_in::OptInKind;
 use crate::core::resolvers::{
     scan_large_folder_radar_ex, RadarReport, WslDiskReport, DEFAULT_RADAR_THRESHOLD_BYTES,
 };
-use crate::core::rules::{load_rules_layered_all, ResolverKind};
+use crate::core::rules::{add_project_folders, load_rules_layered_all, ResolverKind};
 use crate::core::system::{list_running_processes, UiSettings, UserState, Win32ServiceController};
 use crate::core::wsl::{
     build_wsl_commands, execute_wsl_cleanup, RealWslExecutor, WslCleanupOptions, WslCleanupSummary,
@@ -134,6 +134,7 @@ const IDM_REFRESH_DRIVES: usize = 2107;
 const IDM_AUDIT_EMBEDDED: usize = 2108;
 const IDM_ABOUT: usize = 2109;
 const IDM_TOGGLE_EMPTY: usize = 2110;
+const IDM_PROJECT_FOLDERS: usize = 2111;
 
 const MIN_WINDOW_WIDTH: i32 = 900;
 const MIN_WINDOW_HEIGHT: i32 = 600;
@@ -471,6 +472,7 @@ struct WindowState {
     state_dir: PathBuf,
     ignore_dirs: Vec<PathBuf>,
     settings: UiSettings,
+    project_folders: RefCell<Vec<PathBuf>>,
     /// Set after the user picks a theme; otherwise the system theme is used at every start.
     theme_choice: Cell<Option<bool>>,
     enumeration_engine: &'static str,
@@ -640,6 +642,7 @@ unsafe fn create_main_window(
             show_empty: settings.show_empty,
             ..Default::default()
         }),
+        project_folders: RefCell::new(settings.project_folders.clone()),
         settings,
         enumeration_engine,
         theme: Theme::new(dark),
@@ -750,6 +753,7 @@ unsafe fn create_menu_bar() -> HMENU {
         "&Tools",
         &[
             (IDM_IGNORE_LIST, "&Ignore List && Overrides..."),
+            (IDM_PROJECT_FOLDERS, "&Project Folders..."),
             (IDM_HISTORY, "Cleanup &History..."),
             (
                 IDM_WSL_ASSISTANT,
@@ -956,6 +960,7 @@ impl WindowState {
             sort_column: sort.map(|s| s.column),
             sort_ascending: sort.is_some_and(|s| s.ascending),
             show_empty: self.filter.borrow().show_empty,
+            project_folders: self.project_folders.borrow().clone(),
         };
         if settings != self.settings {
             // The window is closing, so there is no place left to show an error.
@@ -1578,6 +1583,7 @@ impl WindowState {
             IDC_BTN_WSL,
             IDM_IMPORT_RULES,
             IDM_IGNORE_LIST,
+            IDM_PROJECT_FOLDERS,
         ] {
             let flag = if busy { MF_GRAYED } else { MF_ENABLED };
             EnableMenuItem(menu, id as u32, flag);
@@ -1755,6 +1761,7 @@ impl WindowState {
                 PostMessageW(self.hwnd.get(), WM_CLOSE, 0, 0);
             }
             IDM_IGNORE_LIST => dialogs::manage_ignore_list(self),
+            IDM_PROJECT_FOLDERS => dialogs::manage_project_folders(self),
             IDM_HISTORY => dialogs::show_history(self),
             IDM_WSL_ASSISTANT => dialogs::show_wsl_assistant(self),
             IDM_TOGGLE_TREE => self.show_tree(!self.tree.is_visible()),
@@ -2037,13 +2044,15 @@ impl WindowState {
         let exe_dir = self.exe_dir.clone();
         let state_dir = self.state_dir.clone();
         let ignore_list = self.ignore_list.borrow().clone();
+        let project_folders = self.project_folders.borrow().clone();
         let cancel = Arc::clone(&self.cancel.borrow());
         let queue = self.queue();
         thread::spawn(move || {
-            let rules = match load_rules_layered_all(exe_dir.as_deref(), &state_dir) {
+            let mut rules = match load_rules_layered_all(exe_dir.as_deref(), &state_dir) {
                 Ok(rules) => rules,
                 Err(e) => return queue.push(UiEvent::Error(format!("Failed to load rules: {e}"))),
             };
+            add_project_folders(&mut rules, &project_folders);
             let report = scan_all_with(
                 &ctx,
                 &rules,

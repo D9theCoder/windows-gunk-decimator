@@ -24,6 +24,7 @@ use crate::core::fs_win32::{
     file_size_exact, get_attributes, is_reparse_point, measure_path, read_dir_win32,
     strip_extended_prefix, to_extended_wide, DirEntryInfo,
 };
+use crate::core::projects::project_root_problem;
 use crate::core::rules::{expand_env, expand_exclude, parse_rules_toml, ResolverKind};
 use crate::core::system::is_allowed_service_hook;
 
@@ -599,6 +600,13 @@ fn audit_target(
             );
         }
         return match blocklist.is_blocked(&sample.join(AUDIT_PROBE)) {
+            Some(reason) => AuditVerdict::Blocked(reason.to_string()),
+            None => AuditVerdict::Accepted,
+        };
+    }
+
+    if resolver == ResolverKind::ProjectBuilds {
+        return match project_root_problem(&sample, ctx) {
             Some(reason) => AuditVerdict::Blocked(reason.to_string()),
             None => AuditVerdict::Accepted,
         };

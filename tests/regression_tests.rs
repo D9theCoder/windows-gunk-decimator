@@ -14,7 +14,10 @@ use windows_gunk_decimator::core::engine::{
     CleanupReport, ScanItem, ScanReport,
 };
 use windows_gunk_decimator::core::fs_win32::{delete_path, delete_path_with, WalkLimits};
-use windows_gunk_decimator::core::rules::{parse_rules_toml, Rule, EMBEDDED_RULES_TOML};
+use windows_gunk_decimator::core::projects::project_root_problem;
+use windows_gunk_decimator::core::rules::{
+    add_project_folders, parse_rules_toml, Rule, EMBEDDED_RULES_TOML,
+};
 use windows_gunk_decimator::core::system::{
     ServiceController, ServiceGuard, UiSettings, UserState,
 };
@@ -540,4 +543,80 @@ fn opt_in_respects_the_ignore_list_and_rule_packs_cannot_use_it() {
     assert!(audit_rules_toml(&format!("{pack}opt_in='web_view_profile'\n"), &ctx).is_err());
     clean(&ctx, &parse_rules_toml(pack).unwrap(), &HashSet::new());
     assert!(key.exists() && cookies.exists());
+}
+
+#[test]
+fn project_finder_needs_a_manifest_and_makes_one_row_per_project() {
+    let fx = Fixture::new("projects");
+    let ctx = fx.ctx();
+    let big = |rel: &str| {
+        let path = fx.file(rel);
+        std::fs::write(&path, vec![1u8; 11 * 1024 * 1024]).unwrap();
+        path
+    };
+    let modules = big("work/web/shop/node_modules/a/index.js");
+    fx.file("work/web/shop/package.json");
+    let env = fx.file("work/web/shop/backend/.venv/pyvenv.cfg");
+    fx.file("work/web/shop/backend/requirements.txt");
+    let small = fx.file("work/tool/target/debug/x");
+    fx.file("work/tool/Cargo.toml");
+    let kept = [
+        fx.file("work/web/shop/src/index.js"),
+        fx.file("work/plain/node_modules/a/index.js"),
+        fx.file("work/plain/target/result.txt"),
+        fx.file("work/lab/.venv/pyvenv.cfg"),
+        fx.file("work/editor/resources/app/node_modules/a/index.js"),
+        fx.file("work/editor/resources/app/package.json"),
+    ];
+
+    let mut rules = embedded(&["project-build-artifacts"]);
+    let folder = fx.0.join("work");
+    // The same project through two overlapping folders must not be in two rows.
+    add_project_folders(&mut rules, &[folder.clone(), folder.join("web")]);
+    let mut pack = rules[0].clone();
+    pack.id = "my-projects".to_string();
+    pack.tier = 1;
+    pack.targets = vec![folder.display().to_string()];
+    rules.push(pack);
+
+    let (scan, _) = clean(&ctx, &rules, &HashSet::new());
+    assert!(scan.items.iter().all(|i| i.tier == 2 && !i.checked_default));
+    assert_eq!(scan.items.len(), 2, "one project and the small projects");
+    let shop = &scan.items[1];
+    assert_eq!(shop.name, r"Build Folders: web\shop");
+    assert_eq!(shop.paths.len(), 2);
+    assert_eq!(shop.status, "IN USE, changed 0d ago");
+    assert!(!modules.exists() && !env.exists() && !small.exists());
+    for path in kept {
+        assert!(path.exists(), "deleted {}", path.display());
+    }
+}
+
+#[test]
+fn project_finder_refuses_folders_with_installed_programs() {
+    let fx = Fixture::new("projectroots");
+    let ctx = fx.ctx();
+    let module = fx.file("profile/AppData/Local/Programs/App/node_modules/a.js");
+    fx.file("profile/AppData/Local/Programs/App/package.json");
+    let folder = |path: &Path| project_root_problem(path, &ctx).is_some();
+    assert!(folder(Path::new(r"D:\")) && folder(Path::new(r"C:\Program Files\x")));
+    assert!(folder(&ctx.user_profile) && folder(&fx.0));
+    assert!(folder(&ctx.user_profile.join("Documents")));
+    assert!(!folder(&ctx.user_profile.join("Projects")));
+
+    let mut rules = embedded(&["project-build-artifacts"]);
+    add_project_folders(&mut rules, &[ctx.local_app_data.join("Programs")]);
+    let (scan, _) = clean(&ctx, &rules, &HashSet::new());
+    assert_eq!(scan.warnings.len(), 1);
+    assert!(module.exists());
+
+    let pack = |root: &str| {
+        let pack =
+            format!("[[rules]]\nid='x'\nname='x'\nresolver='project_builds'\ntargets=['{root}']\n");
+        audit_rules_toml(&pack, &ctx).unwrap().blocked_targets.len()
+    };
+    assert_eq!(
+        (pack(r"D:\"), pack("%USERPROFILE%"), pack(r"D:\Work")),
+        (1, 1, 0)
+    );
 }

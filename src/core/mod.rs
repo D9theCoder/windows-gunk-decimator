@@ -4,6 +4,7 @@ pub mod diagnostics;
 pub mod engine;
 pub mod fs_win32;
 pub mod opt_in;
+pub mod projects;
 pub mod resolvers;
 pub mod rules;
 pub mod system;

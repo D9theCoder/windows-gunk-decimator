@@ -1009,20 +1009,26 @@ service_hook = []
 resolver = "glob_path"
 notes = "GrabberX and Gather extended caches. Gather DB and config files are hard-blocked."
 
+# Tools > Project Folders adds more search folders to this rule.
 [[rules]]
 id = "project-build-artifacts"
-name = "Project Build Artifacts (node_modules, .next, .venv, target)"
+name = "Project Build Folders (node_modules, .venv, target, ...)"
 tier = 2
 category = "Dev"
 targets = [
-    "%USERPROFILE%\\Projects\\*\\node_modules",
-    "%USERPROFILE%\\Projects\\*\\.next",
-    "%USERPROFILE%\\Projects\\*\\.venv",
-    "%USERPROFILE%\\Projects\\*\\target",
+    "%USERPROFILE%\\Projects",
+    "%USERPROFILE%\\source\\repos",
+    "%USERPROFILE%\\repos",
+    "%USERPROFILE%\\dev",
+    "%USERPROFILE%\\code",
+    "%USERPROFILE%\\src",
+    "%USERPROFILE%\\git",
+    "%USERPROFILE%\\GitHub",
+    "%USERPROFILE%\\workspace",
 ]
 exclude = []
 requires_admin = false
 process_check = []
 service_hook = []
-resolver = "glob_path"
-notes = "Recreateable project dependency/build folders. Unchecked by default — review before deleting active projects."
+resolver = "project_builds"
+notes = "Folders that the project file next to them can rebuild. Reinstalling needs time and internet. Choose your own search folders in Tools > Project Folders."

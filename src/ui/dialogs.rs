@@ -3,10 +3,13 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::ptr::null_mut;
+use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{UpdateWindow, HDC};
+use windows_sys::Win32::System::Com::{
+    CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED,
+};
 use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
 use windows_sys::Win32::System::SystemServices::SS_NOPREFIX;
 use windows_sys::Win32::UI::Controls::Dialogs::{
@@ -15,6 +18,10 @@ use windows_sys::Win32::UI::Controls::Dialogs::{
 };
 use windows_sys::Win32::UI::Controls::EM_SETLIMITTEXT;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
+use windows_sys::Win32::UI::Shell::{
+    SHBrowseForFolderW, SHGetPathFromIDListW, BIF_NEWDIALOGSTYLE, BIF_NONEWFOLDERBUTTON,
+    BIF_RETURNONLYFSDIRS, BROWSEINFOW,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     GetClientRect, GetDlgItem, GetMessageW, GetWindowLongPtrW, GetWindowRect, IsDialogMessageW,
@@ -42,11 +49,12 @@ use crate::core::diagnostics::{
 };
 use crate::core::engine::format_bytes;
 use crate::core::fs_win32::file_size_exact;
+use crate::core::projects::project_root_problem;
 use crate::core::resolvers::WslDiskReport;
 use crate::core::rules::{
     install_rule_pack, parse_rules_toml, EMBEDDED_RULES_TOML, EXTERNAL_RULES_FILE,
 };
-use crate::core::system::UserState;
+use crate::core::system::{UiSettings, UserState};
 
 const DIALOG_CLASS: &str = "WgdDialogClass";
 const IDD_HEADER: usize = 3001;
@@ -58,6 +66,7 @@ const IDD_CLEAR: usize = 3012;
 const IDD_OPEN_FOLDER: usize = 3013;
 const IDD_COPY: usize = 3014;
 const IDD_PICK_VHDX: usize = 3015;
+const IDD_ADD_FOLDER: usize = 3016;
 const IDD_CLOSE: usize = IDCANCEL as usize;
 
 const MIN_DIALOG_WIDTH: i32 = 560;
@@ -682,6 +691,108 @@ unsafe fn refresh_ignore_dialog(dialog: &Dialog) {
     dialog.set_list(&paths);
     dialog.enable(IDD_REMOVE, !paths.is_empty());
     dialog.enable(IDD_CLEAR, !paths.is_empty());
+}
+
+pub unsafe fn manage_project_folders(state: &WindowState) {
+    let dialog = Dialog {
+        state,
+        title: "Project Folders".to_string(),
+        size: (680, 380),
+        header_lines: 3,
+        has_combo: false,
+        body: Body::List,
+        buttons: vec![
+            button(IDD_ADD_FOLDER, "Add Folder...", 110),
+            button(IDD_REMOVE, "Remove Selected", 120),
+        ],
+        on_init: Box::new(|d| refresh_project_dialog(d)),
+        on_command: Box::new(|d, id| {
+            let mut folders = d.state.project_folders.borrow().clone();
+            if id == IDD_ADD_FOLDER {
+                let Some(folder) = pick_folder(d.hwnd.get(), "Choose a folder with projects")
+                else {
+                    return;
+                };
+                if let Some(reason) = project_root_problem(&folder, &d.state.ctx) {
+                    return d.warn(&format!("{} cannot be used: {reason}.", folder.display()));
+                }
+                if folders.contains(&folder) {
+                    return;
+                }
+                folders.push(folder);
+            } else {
+                let removed = d.selected_indices();
+                if removed.is_empty() {
+                    return;
+                }
+                let mut index = 0;
+                folders.retain(|_| {
+                    index += 1;
+                    !removed.contains(&(index - 1))
+                });
+            }
+            save_project_folders(d, folders);
+        }),
+        hwnd: Cell::new(null_mut()),
+    };
+    dialog.run();
+}
+
+unsafe fn save_project_folders(dialog: &Dialog, folders: Vec<PathBuf>) {
+    let state = dialog.state;
+    let settings = UiSettings {
+        project_folders: folders.clone(),
+        ..UserState::load_settings(&state.state_dir)
+    };
+    if let Err(e) = UserState::save_settings(&state.state_dir, &settings) {
+        return dialog.warn(&e);
+    }
+    state.log(&format!(
+        "Project folders: {}. Run Scan to use the new list.",
+        folders.len()
+    ));
+    state.project_folders.replace(folders);
+    refresh_project_dialog(dialog);
+}
+
+unsafe fn refresh_project_dialog(dialog: &Dialog) {
+    let folders: Vec<String> = dialog
+        .state
+        .project_folders
+        .borrow()
+        .iter()
+        .map(|f| f.display().to_string())
+        .collect();
+    dialog.set_header(
+        "Scan searches these folders and all folders inside them for projects.\n\
+         It lists node_modules, .venv, target, and similar folders as Tier 2, never checked by default.\n\
+         Your source code is never a target.",
+    );
+    dialog.set_list(&folders);
+    dialog.enable(IDD_REMOVE, !folders.is_empty());
+}
+
+unsafe fn pick_folder(owner: HWND, title: &str) -> Option<PathBuf> {
+    let com = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+    let title = to_wide(title);
+    let mut info: BROWSEINFOW = std::mem::zeroed();
+    info.hwndOwner = owner;
+    info.lpszTitle = title.as_ptr();
+    info.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE | BIF_NONEWFOLDERBUTTON;
+    let item = SHBrowseForFolderW(&info);
+    let mut folder = None;
+    if !item.is_null() {
+        let mut buffer = [0u16; 260];
+        if SHGetPathFromIDListW(item, buffer.as_mut_ptr()) != 0 {
+            let len = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+            folder = Some(PathBuf::from(String::from_utf16_lossy(&buffer[..len])));
+        }
+        CoTaskMemFree(item as *const _);
+    }
+    if com >= 0 {
+        CoUninitialize();
+    }
+    folder
 }
 
 fn external_rules_status(exe_dir: Option<&Path>, state_dir: &Path) -> String {

@@ -108,6 +108,7 @@ Both `windows-sys` and `windows` are official crates from `microsoft/windows-rs`
 | `src/core/fs_win32.rs` | Directory enumeration, measurement, deletion |
 | `src/core/system.rs` | Process list, `ServiceGuard`, ignore list, cleanup logs |
 | `src/core/wsl.rs` | Opt-in WSL cache cleanup behind the `WslExecutor` trait |
+| `src/core/projects.rs` | Project finder: build folders with a manifest, and the idle time of each project |
 | `src/core/opt_in.rs` | Opt-in deletion of WebView2 profiles and orphaned VS Code workspaces; the only code that may relax the browser-data rules, for one verified folder |
 | `src/core/diagnostics.rs` | Tree inspector, Restart Manager lock owners, drive space, history, rule audit, WSL repack guide |
 | `src/ui/mod.rs` | Main window, worker thread events, commands |
@@ -139,7 +140,7 @@ exclude = []
 requires_admin = true
 process_check = []
 service_hook = ["wuauserv", "bits"]
-resolver = "glob_path"        # "glob_path" | "keep_newest" | "signature_discovery" | "wsl_report"
+resolver = "glob_path"        # "glob_path" | "keep_newest" | "signature_discovery" | "wsl_report" | "project_builds"
 notes = "Stops Windows Update & BITS briefly, clears downloaded update cache, restarts services."
 ```
 
@@ -152,6 +153,7 @@ notes = "Stops Windows Update & BITS briefly, clears downloaded update cache, re
   - `CachedExtensionVSIXs`, `CachedData`, `Crashpad`
   - Chromium/Electron cache subdirs: `Cache`, `Code Cache`, `GPUCache`, `Service Worker\CacheStorage` (never `Cookies`, `Database`, `IndexedDB`, `Local Storage`, `Sessions`, or logins).
   - Deduplicated against already-covered Rule Bank targets.
+- `project_builds`: Searches `targets` (depth 8) for projects and lists build folders whose manifest is next to them, one Tier 2 row per project with its idle time. Drive roots, the user profile, and program folders are refused as targets.
 - `wsl_report`: Read-only inspection of `ext4.vhdx` / `docker_data.vhdx` disk file sizes (and optional opt-in WSL cache commands via `wsl.exe` / `wsl -u root --`: npm/npx, `uv`, T3 logs, `journalctl --vacuum-size=50M`, `apt clean`). Never deletes or auto-compacts `.vhdx`.
 
 ### 4.2 User State (Minimal)

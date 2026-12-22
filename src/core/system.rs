@@ -314,6 +314,8 @@ pub struct UiSettings {
     pub sort_column: Option<usize>,
     pub sort_ascending: bool,
     pub show_empty: bool,
+    /// Search folders for project build folders.
+    pub project_folders: Vec<PathBuf>,
 }
 
 /// Replaces the file in one step, so that a crash cannot leave half of it.

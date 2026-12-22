@@ -6,6 +6,7 @@ use crate::core::blocklist::has_parent_traversal;
 use crate::core::context::UserContext;
 use crate::core::diagnostics::audit_rules_toml;
 use crate::core::fs_win32::{get_attributes, is_reparse_point, read_dir_win32};
+use crate::core::projects::PROJECT_RULE_ID;
 
 /// External rule override file, next to `wgd.exe` or in the state directory.
 pub const EXTERNAL_RULES_FILE: &str = "wgd-rules.toml";
@@ -24,6 +25,19 @@ pub enum ResolverKind {
     KeepNewest,
     SignatureDiscovery,
     WslReport,
+    /// `targets` are folders to search for projects with rebuildable build folders.
+    ProjectBuilds,
+}
+
+/// Adds the search folders that the user chose in the app to the embedded project rule.
+pub fn add_project_folders(rules: &mut [Rule], folders: &[PathBuf]) {
+    if let Some(rule) = rules
+        .iter_mut()
+        .find(|r| r.id == PROJECT_RULE_ID && r.resolver == ResolverKind::ProjectBuilds)
+    {
+        rule.targets
+            .extend(folders.iter().map(|f| f.display().to_string()));
+    }
 }
 
 /// Unknown fields are an error: a typo such as `excludes` would otherwise silently remove a

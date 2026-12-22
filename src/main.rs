@@ -11,7 +11,9 @@ use windows_gunk_decimator::core::fs_win32::canonicalize_drive_root;
 use windows_gunk_decimator::core::resolvers::{
     scan_large_folder_radar_ex, DEFAULT_RADAR_THRESHOLD_BYTES,
 };
-use windows_gunk_decimator::core::rules::{load_rules_layered_all, EMBEDDED_RULES_TOML};
+use windows_gunk_decimator::core::rules::{
+    add_project_folders, load_rules_layered_all, EMBEDDED_RULES_TOML,
+};
 use windows_gunk_decimator::core::system::UserState;
 use windows_gunk_decimator::ui;
 
@@ -191,13 +193,15 @@ fn main() {
     }
 
     let state_dir = UserState::resolve_state_dir(exe_dir.as_deref(), &ctx);
-    let rules = match load_rules_layered_all(exe_dir.as_deref(), &state_dir) {
+    let mut rules = match load_rules_layered_all(exe_dir.as_deref(), &state_dir) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("Failed to load rules: {e}");
             std::process::exit(1);
         }
     };
+    let settings = UserState::load_settings(&state_dir);
+    add_project_folders(&mut rules, &settings.project_folders);
     let ignore_dirs = UserState::ignore_dirs(exe_dir.as_deref(), &state_dir, &ctx);
     let ignore_list = match UserState::load_ignore_lists(&ignore_dirs) {
         Ok(list) => list,

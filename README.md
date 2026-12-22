@@ -40,6 +40,7 @@ Start `wgd.exe` without options.
 | Restart as Admin | Starts again with Administrator rights for system items, and keeps your user profile as the target. |
 | **File > Import & Audit Rule Pack** | Checks a rule pack against the Hard Blocklist, then merges it into `wgd-rules.toml`. |
 | **Tools > Ignore List & Overrides** | Shows and removes ignored paths, and shows which external rule files are active. |
+| **Tools > Project Folders** | Chooses the folders to search for projects. Scan lists their build folders (`node_modules`, `.venv`, `target`, and more) with one row per project, its size, and its idle time. They are Tier 2. A build folder counts only if the file that can rebuild it (for example `package.json`) is next to it. |
 | **Tools > Cleanup History** | Lists previous runs and the change in free space. |
 | **Tools > WSL VHDX Repack Assistant** | Shows the manual commands to shrink a WSL or Docker disk. It never runs them. |
 | **Tools > Opt-In WSL Cache Cleanup** | Cleans caches inside WSL after two confirmations. It supports Dry Run and never deletes a `.vhdx` file. |

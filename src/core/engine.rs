@@ -17,6 +17,7 @@ use crate::core::fs_win32::{
     WalkLimits, MAX_ERROR_SAMPLES,
 };
 use crate::core::opt_in::{delete_opt_in, find_opt_in_targets, OptInKind, OptInTarget};
+use crate::core::projects::{find_project_builds, project_root_problem, ProjectBuild};
 use crate::core::resolvers::{
     chromium_cache_dirs, discover_signatures, inspect_wsl_vhdx, is_chromium_profile_root,
     resolve_keep_newest, resolve_keep_newest_entries, WslDiskReport,
@@ -176,6 +177,32 @@ pub fn apply_ignore_list(item: &mut ScanItem, ignore_list: &HashSet<String>) {
 /// Discovered folders of at least this size get their own row.
 const DISCOVERY_ROW_BYTES: u64 = 10 * 1024 * 1024;
 
+/// A project with a change in this time is marked, because its build folders are still needed.
+const ACTIVE_PROJECT_DAYS: u64 = 30;
+
+/// Search folders of several rules can overlap, so one rule must search them all. Otherwise the
+/// same build folder would be in two rows.
+fn merge_project_rules(rules: &[Rule]) -> Option<Rule> {
+    let mut project_rules = rules
+        .iter()
+        .filter(|r| r.enabled && r.resolver == ResolverKind::ProjectBuilds);
+    let mut merged = project_rules.next()?.clone();
+    for rule in project_rules {
+        merged.targets.extend(rule.targets.iter().cloned());
+        merged.exclude.extend(rule.exclude.iter().cloned());
+        merged.min_age_hours = merged.min_age_hours.max(rule.min_age_hours);
+        merged.requires_admin |= rule.requires_admin;
+        for process in &rule.process_check {
+            if !merged.process_check.contains(process) {
+                merged.process_check.push(process.clone());
+            }
+        }
+    }
+    // Build folders are never selected by default, whatever a rule pack says.
+    merged.tier = 2;
+    Some(merged)
+}
+
 struct ScanEnv<'a> {
     ctx: &'a UserContext,
     ignore_list: &'a HashSet<String>,
@@ -220,6 +247,9 @@ impl ScanEnv<'_> {
         if !rule.enabled {
             // Keep disabled rules' targets in `covered_paths` so Signature Discovery and
             // Large Folder Radar do not re-flag folders the user explicitly opted out of.
+            if rule.resolver == ResolverKind::ProjectBuilds {
+                return outcome;
+            }
             outcome.covered = rule
                 .targets
                 .iter()
@@ -235,6 +265,10 @@ impl ScanEnv<'_> {
                 return outcome;
             }
         };
+
+        if rule.resolver == ResolverKind::ProjectBuilds {
+            return self.project_builds(rule, excludes);
+        }
 
         if rule.resolver == ResolverKind::WslReport {
             let candidates: Vec<PathBuf> = rule
@@ -333,22 +367,10 @@ impl ScanEnv<'_> {
             .into_iter()
             .partition(|item| item.bytes >= DISCOVERY_ROW_BYTES);
 
-        let mut rest = self.empty_item(rule, excludes);
-        for item in small {
-            rest.bytes += item.bytes;
-            rest.files += item.files;
-            rest.dirs += item.dirs;
-            rest.skipped_blocked += item.skipped_blocked;
-            rest.path_bytes.extend(item.path_bytes);
-            rest.paths.extend(item.paths);
-            rest.excludes.extend(item.excludes);
-        }
-        rest.excludes.sort();
-        rest.excludes.dedup();
+        let mut rest = self.merged_item(rule, excludes, small);
         if !large.is_empty() {
             rest.name = format!("{} (small folders)", rule.name);
         }
-        self.finish_item(&mut rest, rule);
         outcome.items.push(rest);
         outcome.items.extend(large.into_iter().map(|mut item| {
             let path = &item.paths[0];
@@ -361,6 +383,95 @@ impl ScanEnv<'_> {
             item
         }));
         outcome
+    }
+
+    /// One row for `small`, whose items are not worth a row each.
+    fn merged_item(&self, rule: &Rule, excludes: Vec<String>, small: Vec<ScanItem>) -> ScanItem {
+        let mut merged = self.empty_item(rule, excludes);
+        for item in small {
+            merged.bytes += item.bytes;
+            merged.files += item.files;
+            merged.dirs += item.dirs;
+            merged.skipped_blocked += item.skipped_blocked;
+            merged.path_bytes.extend(item.path_bytes);
+            merged.paths.extend(item.paths);
+            merged.excludes.extend(item.excludes);
+        }
+        merged.excludes.sort();
+        merged.excludes.dedup();
+        self.finish_item(&mut merged, rule);
+        merged
+    }
+
+    fn project_builds(&self, rule: &Rule, excludes: Vec<String>) -> RuleOutcome {
+        let mut outcome = RuleOutcome::default();
+        let mut roots = Vec::new();
+        for root in rule
+            .targets
+            .iter()
+            .flat_map(|pat| expand_env_and_globs(pat, self.ctx))
+        {
+            match project_root_problem(&root, self.ctx) {
+                None => roots.push(root),
+                Some(reason) => {
+                    outcome.warning = Some(format!(
+                        "Project folder {} was skipped: {reason}",
+                        root.display()
+                    ));
+                }
+            }
+        }
+
+        let (large, small): (Vec<ScanItem>, Vec<ScanItem>) =
+            find_project_builds(&roots, &self.blocklist, self.cancel)
+                .into_par_iter()
+                .filter_map(|found| self.project_item(rule, &excludes, &roots, found))
+                .partition(|item| item.bytes >= DISCOVERY_ROW_BYTES);
+        outcome.covered = large
+            .iter()
+            .chain(&small)
+            .flat_map(|item| &item.paths)
+            .map(|p| normalize_for_match(p))
+            .collect();
+        let mut rest = self.merged_item(rule, excludes, small);
+        if !large.is_empty() {
+            rest.name = format!("{} (small projects)", rule.name);
+        }
+        outcome.items.push(rest);
+        outcome.items.extend(large);
+        outcome
+    }
+
+    fn project_item(
+        &self,
+        rule: &Rule,
+        excludes: &[String],
+        roots: &[PathBuf],
+        found: ProjectBuild,
+    ) -> Option<ScanItem> {
+        let paths: Vec<PathBuf> = found
+            .build_dirs
+            .into_iter()
+            .filter(|p| !is_ignored(&normalize_for_match(p), self.ignore_list))
+            .filter(|p| !self.is_blocked(p))
+            .collect();
+        if paths.is_empty() {
+            return None;
+        }
+        let mut item = self.measured_item(self.empty_item(rule, excludes.to_vec()), rule, paths);
+        let relative = roots
+            .iter()
+            .find_map(|root| found.project.strip_prefix(root).ok())
+            .filter(|relative| !relative.as_os_str().is_empty())
+            .unwrap_or(&found.project);
+        item.name = format!("Build Folders: {}", relative.display());
+        item.rule_id = format!("{}:{}", rule.id, normalize_for_match(&found.project));
+        item.status = match found.idle_days {
+            Some(days) if days < ACTIVE_PROJECT_DAYS => format!("IN USE, changed {days}d ago"),
+            Some(days) => format!("Idle {days} days"),
+            None => item.status,
+        };
+        Some(item)
     }
 
     /// Personal data: always Tier 2, never checked by default.
@@ -541,8 +652,11 @@ pub fn scan_all_with(
         running: list_running_processes(),
         cancel,
     };
+    let project_rule = merge_project_rules(rules);
     let (discovery_rules, path_rules): (Vec<&Rule>, Vec<&Rule>) = rules
         .iter()
+        .filter(|r| r.resolver != ResolverKind::ProjectBuilds)
+        .chain(&project_rule)
         .filter(|r| r.enabled || r.resolver != ResolverKind::SignatureDiscovery)
         .partition(|r| r.resolver == ResolverKind::SignatureDiscovery);
     const PERSONAL_DATA_STEP: &str = "Personal app data (opt-in)";
