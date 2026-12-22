@@ -6,7 +6,7 @@ A native Windows disk cleaner in one small `.exe` (limit: 5 MB, current build: a
 - **Hard Blocklist:** protected paths are set in code. No rule, rule pack, or discovery result can delete them. Two Tier 2 options can delete personal app data, but only after their own warning.
 - **Read-only CLI:** the command line can scan and audit, but it cannot delete.
 
-See [BLUEPRINT.md](BLUEPRINT.md) for the architecture, the research, and the full Hard Blocklist.
+See [docs/BLUEPRINT.md](docs/BLUEPRINT.md) for the architecture, the research, and the full Hard Blocklist.
 
 ## Install
 
