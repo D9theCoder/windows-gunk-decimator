@@ -760,6 +760,10 @@ impl Painter<'_> {
     }
 
     pub fn text_width(&self, text: &str, font: Font) -> f32 {
+        // DrawTextW reads the first character also if the length is zero.
+        if text.is_empty() {
+            return 0.0;
+        }
         let wide: Vec<u16> = text.encode_utf16().collect();
         unsafe {
             match &self.kind {
@@ -816,4 +820,32 @@ impl Painter<'_> {
 
 fn vector((x, y): (f32, f32)) -> Vector2 {
     Vector2 { x, y }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_empty_text_has_no_width_with_and_without_direct2d() {
+        let gfx = Graphics::new();
+        let area = RECT {
+            left: 0,
+            top: 0,
+            right: 20,
+            bottom: 20,
+        };
+        for _ in 0..2 {
+            unsafe {
+                let dc = CreateCompatibleDC(null_mut());
+                gfx.paint(dc, &area, Some(0), 0, &|p| {
+                    let font = Scale(1.0).body();
+                    assert_eq!(p.text_width("", font), 0.0);
+                    assert!(p.text_width("x", font) > 0.0);
+                });
+                DeleteDC(dc);
+            }
+            gfx.drop_direct2d();
+        }
+    }
 }
