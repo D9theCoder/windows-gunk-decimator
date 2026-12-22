@@ -9,7 +9,9 @@ use rayon::prelude::*;
 
 use crate::core::blocklist::{normalize_for_match, HardBlocklist};
 use crate::core::context::UserContext;
-use crate::core::fs_win32::{canonical_path, file_mtime_exact, read_dir_win32, WalkLimits};
+use crate::core::fs_win32::{
+    canonical_path, file_mtime_exact, read_dir_win32, resolve_reparse_target, WalkLimits,
+};
 
 /// The rule that also searches the folders the user chose in the app.
 pub const PROJECT_RULE_ID: &str = "project-build-artifacts";
@@ -27,18 +29,25 @@ pub struct ProjectBuild {
 /// Why `root` is not safe to search. Installed programs also have `node_modules` next to a
 /// `package.json`, and they stop working without it.
 pub fn project_root_problem(root: &Path, ctx: &UserContext) -> Option<&'static str> {
-    let norm = normalize_for_match(&canonical_path(root));
-    let norm = norm.trim_end_matches('\\');
-    let inside = |child: &str, parent: &str| {
-        child
-            .strip_prefix(parent)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with('\\'))
+    // Short names and junctions give one folder several paths, so compare the real locations too.
+    let locations = |path: &Path| {
+        [path.to_path_buf(), real_location(path)]
+            .map(|p| normalize_for_match(&p).trim_end_matches('\\').to_string())
     };
-    if norm.len() < 3 {
+    let inside = |child: &[String; 2], parent: &[String; 2]| {
+        child.iter().any(|child| {
+            parent.iter().any(|parent| {
+                child
+                    .strip_prefix(parent.as_str())
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('\\'))
+            })
+        })
+    };
+    let chosen = locations(root);
+    if chosen.iter().any(|path| path.len() < 3) {
         return Some("a full drive also holds installed programs; choose the projects folder");
     }
-    let profile = normalize_for_match(&ctx.user_profile);
-    if inside(&profile, norm) {
+    if inside(&locations(&ctx.user_profile), &chosen) {
         return Some("the user profile also holds installed programs; choose the projects folder");
     }
     let programs = [
@@ -52,11 +61,25 @@ pub fn project_root_problem(root: &Path, ctx: &UserContext) -> Option<&'static s
     ];
     if programs
         .into_iter()
-        .any(|dir| inside(norm, &normalize_for_match(dir)))
+        .any(|dir| inside(&chosen, &locations(dir)))
     {
         return Some("this folder holds installed programs");
     }
-    HardBlocklist::from_context(ctx).is_blocked(&PathBuf::from(norm).join("project"))
+
+    let real_ctx = UserContext {
+        user_profile: real_location(&ctx.user_profile),
+        ..ctx.clone()
+    };
+    let blocklists = [ctx, &real_ctx].map(HardBlocklist::from_context);
+    chosen.iter().find_map(|path| {
+        let project = Path::new(path).join("project");
+        blocklists.iter().find_map(|b| b.is_blocked(&project))
+    })
+}
+
+/// Unlike `canonical_path`, this also follows `path` itself if it is a link.
+fn real_location(path: &Path) -> PathBuf {
+    resolve_reparse_target(path).unwrap_or_else(|| canonical_path(path))
 }
 
 pub fn find_project_builds(

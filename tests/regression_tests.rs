@@ -731,3 +731,42 @@ fn tool_cache_rules_keep_logins_links_and_installed_files() {
         assert!(file.exists(), "deleted {}", file.display());
     }
 }
+
+#[test]
+fn project_folder_check_sees_through_an_aliased_profile() {
+    let fx = Fixture::new("aliasroots");
+    fx.file("real/profile/AppData/Local/x");
+    fx.file("real/profile/Documents/x");
+    fx.file("real/profile/Projects/x");
+    let (real, link) = (fx.0.join("real"), fx.0.join("link"));
+    let made = Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .args([&link, &real])
+        .output()
+        .unwrap();
+    assert!(made.status.success());
+    let results = [(&link, &real), (&real, &link)].map(|(profile_root, chosen_root)| {
+        let ctx = UserContext::synthetic_for_test(profile_root);
+        [
+            "profile",
+            r"profile\AppData\Local",
+            r"profile\Documents",
+            r"profile\Projects",
+        ]
+        .map(|dir| project_root_problem(&chosen_root.join(dir), &ctx).is_some())
+    });
+    // The chosen folder can also be a link itself.
+    let direct = fx.0.join("direct");
+    let made = Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .args([&direct, &real.join("profile")])
+        .output()
+        .unwrap();
+    assert!(made.status.success());
+    let ctx = UserContext::synthetic_for_test(&real);
+    let direct_refused = project_root_problem(&direct, &ctx).is_some();
+    let _ = std::fs::remove_dir(&direct);
+    let _ = std::fs::remove_dir(&link);
+    assert!(direct_refused);
+    assert_eq!(results, [[true, true, true, false]; 2]);
+}
