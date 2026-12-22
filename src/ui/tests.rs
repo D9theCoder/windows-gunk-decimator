@@ -611,6 +611,30 @@ unsafe fn explore_the_map(state: &WindowState, fixture: &Fixture) {
     press(VK_BACK);
     assert!(window_text(c.map).ends_with(r"profile, 391.6 KB"));
     assert_eq!(state.rows.borrow().len(), sample_rows().len());
+
+    // The new map has another order than the saved one, but the user stays in the same folder.
+    let folder = fixture.0.join("profile");
+    let measure = || {
+        let live = LiveMap::default();
+        measure_disk_map(&folder, false, &AtomicBool::new(false), &live, None, |_| {})
+    };
+    let saved_at = Some("2026-01-02T03:04:05".to_string());
+    let saved = DiskMap {
+        saved_at,
+        ..measure()
+    };
+    state.map.show_saved(state, saved);
+    snapshot(state.hwnd.get(), "map-saved");
+    press(VK_RETURN);
+    std::fs::create_dir(folder.join("Larger")).unwrap();
+    std::fs::write(folder.join(r"Larger\x.bin"), vec![0u8; 900_000]).unwrap();
+    state.map.finish(state, Some(measure()));
+    assert!(window_text(c.map).starts_with("Disk Map of Cache,"));
+    assert!(state.map.saved_at().is_none());
+    std::fs::remove_dir_all(folder.join("Larger")).unwrap();
+    press(VK_BACK);
+    state.map.finish(state, Some(measure()));
+    assert!(window_text(c.map).ends_with(r"profile, 391.6 KB"));
     state.show_view(View::Clean);
 }
 
@@ -656,6 +680,70 @@ unsafe fn accept_prompt(card: HWND) {
     while IsWindow(card) != 0 {
         thread::sleep(Duration::from_millis(5));
     }
+}
+
+/// A saved scan is only for display, and the new one keeps what the user selected.
+unsafe fn refresh_old_results(state: &WindowState) {
+    let before = state.rows.replace(Vec::new());
+    let report = |bytes: u64| {
+        let item = |id: &str, tier: u8| ScanItem {
+            rule_id: id.into(),
+            name: format!("Item {id}"),
+            category: "Apps".into(),
+            files: 1,
+            checked_default: tier == 1,
+            ..scan_item(tier, &[(&format!(r"C:\synthetic\old\{id}"), bytes)])
+        };
+        ScanReport {
+            items: vec![item("safe", 1), item("other", 1), item("review", 2)],
+            wsl_reports: Vec::new(),
+            covered_paths: HashSet::new(),
+            elapsed_ms: 1,
+            is_elevated: false,
+            profile_name: "test".into(),
+            warnings: Vec::new(),
+            canceled: false,
+        }
+    };
+    let time = "2026-01-02T03:04:05".to_string();
+    state.show_scan_report(report(5000), Some(time));
+    state.finish_operation();
+    let activity = window_text(state.controls().activity);
+    assert_eq!(
+        activity,
+        "Results from 2 Jan 2026, 03:04. Click Scan to refresh them."
+    );
+    with_dialog(
+        state,
+        "WgdPromptCard",
+        || state.start_clean(),
+        |main, card| {
+            assert_eq!(window_text(card), "These results are old");
+            snapshot(main, "old-results");
+        },
+    );
+    assert!(!state.busy.get());
+
+    let checks = || -> Vec<bool> { state.rows.borrow().iter().map(|r| r.checked).collect() };
+    assert_eq!(checks(), [true, true, false]);
+    {
+        let mut rows = state.rows.borrow_mut();
+        rows[1].checked = false;
+        rows[2].checked = true;
+    }
+    let uid = state.rows.borrow()[1].uid;
+    state.show_scan_report(report(7000), None);
+    assert_eq!(checks(), [true, false, true]);
+    assert_eq!(state.rows.borrow()[1].uid, uid);
+    assert_eq!(state.rows.borrow()[1].bytes, 7000);
+    assert!(state.old_scan_note().is_none());
+    // A normal scan starts with the defaults again.
+    state.show_scan_report(report(7000), None);
+    assert_eq!(checks(), [true, true, false]);
+
+    state.rows.replace(before);
+    state.fill_filter_list();
+    state.rebuild_list(None);
 }
 
 /// The complete way with real files of the fixture: preview, cleanup, Recycle Bin, and undo.
@@ -916,6 +1004,7 @@ fn exercise_window(direct2d: bool) {
         }
 
         answer_questions(&state);
+        refresh_old_results(&state);
         take_the_tour(&state, "tour");
 
         // Smallest window, then a move to a 150% monitor.
@@ -933,6 +1022,17 @@ fn exercise_window(direct2d: bool) {
         controls_do_not_overlap(&state, "smallest window");
         state.show_view(View::Map);
         controls_do_not_overlap(&state, "smallest window with the map");
+        // The icon and the margins need about 48 pixels.
+        let button = state.controls().btn_admin;
+        let mut rc: RECT = std::mem::zeroed();
+        GetWindowRect(button, &mut rc);
+        let (text_w, _) = win::measure_text(state.font.get(), &window_text(button), 0);
+        let (needed, width) = (text_w + scale(48, state.dpi.get()), rc.right - rc.left);
+        assert!(
+            needed <= width,
+            "{} needs {needed} of {width}",
+            window_text(button)
+        );
         state.show_view(View::Clean);
         state.toggle_log(true);
         controls_do_not_overlap(&state, "smallest window with the log");

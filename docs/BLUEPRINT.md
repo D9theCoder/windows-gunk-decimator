@@ -113,6 +113,8 @@ Both `windows-sys` and `windows` are official crates from `microsoft/windows-rs`
 | `src/core/disk_map.rs` | Size tree of one folder for the Disk map, and the Radar results from it (Win32 and `$MFT`) |
 | `src/core/engine.rs` | Scan and cleanup orchestration |
 | `src/core/fs_win32.rs` | Directory enumeration, measurement, deletion |
+| `src/core/folder_index.rs` | Saves all folders of a Disk map and reads only the changed ones the next time. It gets the changes from the NTFS change journal with `FSCTL_READ_UNPRIVILEGED_USN_JOURNAL`, which needs no administrator rights |
+| `src/core/last_scan.rs` | Saves the last scan for the next start. Only for display: a cleanup needs a new scan |
 | `src/core/recycle.rs` | Moves tier 2 items to the Recycle Bin and back; the only code that uses `IFileOperation`. It checks the free space of the bin first |
 | `src/core/system.rs` | Process list, `ServiceGuard`, ignore list, cleanup logs |
 | `src/core/wsl.rs` | Opt-in WSL cache cleanup behind the `WslExecutor` trait |
@@ -188,8 +190,10 @@ Stored next to the executable (or in `%LOCALAPPDATA%\wgd` if exe directory is no
 2. `wgd-log-YYYYMMDD-HHMMSS.json` & `.txt`: Cleanup execution report containing timestamp, admin status, dry-run flag, per-rule deleted paths, bytes freed, files deleted, locked/skipped counts, and error samples.
 
 3. `wgd-settings.json`: Theme, window size, sort order, project folders, and the update setting with the time of the last check.
+4. `wgd-last-scan.json`: The last complete scan. The window shows it at the start and scans again. All cleanups are locked until the new scan is complete.
+5. `wgd-map-<key>.cache`: The folders of a measured root with their NTFS ids, and the position in the change journal from before the measurement. `wgd` measures everything again if the journal does not go back so far, if the root or the volume is another one, or if the checksum is wrong. An elevated session does not use these files, because it can read more folders. Folders with files of 64 MB or more, and folders that could not be read, are always read again.
 
-No discovered-path cache is persisted across runs.
+The last two files are only for display and speed. No cleanup uses a path from them: every cleanup needs a new scan in the same session.
 
 ---
 
@@ -232,6 +236,7 @@ Enforced in `src/core/blocklist.rs` at **both** resolution time and right before
    - Deleter never descends into junctions/symlinks; if a reparse point is a child inside a targeted directory, only the link entry itself is unlinked (`RemoveDirectoryW` for dir reparse points / `DeleteFileW` for file reparse points), leaving the link target untouched.
 3. **Locked Files & Access Denied:**
    - `ERROR_SHARING_VIOLATION` (32), `ERROR_LOCK_VIOLATION` (33), `ERROR_ACCESS_DENIED` (5), etc. never abort a batch. Failures are counted (`skipped_locked`, `errors`) and bounded samples are logged.
+   - **Shared files:** package managers link the files of their cache into projects. For rules with `shared_files = true` and for project build folders, the scan counts a file with several hard links once, and only if all links are inside the item. It opens each file of at least 256 KB, and the largest file of each folder. It opens the other files of a folder only if one of these has several links.
    - **Recycle Bin (tier 2):** the walk with excludes, minimum age, and Hard Blocklist runs first. A folder moves as one entry if all of it may go; otherwise its content moves entry by entry. If a file inside is open, Windows refuses the move and the entry stays complete. Windows permanently deletes an entry that is larger than the bin, without a question, so `recycle.rs` compares the size with the free space of the bin before each move. The cleanup log keeps the old and new place of each entry for the undo.
 4. **Elevation (`asInvoker` + UAC Relaunch + Profile Safety):**
    - Manifest sets `asInvoker` + Common Controls v6 + PerMonitorV2 DPI awareness.
@@ -290,6 +295,7 @@ Enforced in `src/core/blocklist.rs` at **both** resolution time and right before
 - **Disk map:** each top folder has its own hue (blue, violet, rose), and each level inside has a stronger tone. A strip at the bottom shows how much of a folder the rules can clean. While a measurement runs, the map grows, but it shows no cleanable parts, because they need the final sizes.
 - **Shared files:** if two rules cover the same files, the totals count them once, for the rule with the lower tier.
 - **Type:** Bahnschrift for measurements and map names, the Windows UI font for words, and Segoe Fluent Icons (Segoe MDL2 Assets on Windows 10).
+- **Speed:** scans and measurements mostly wait for the disk, so they use three threads for each processor (8 to 64) with a lower priority than the window. While `wgd` works, it asks Windows for full speed. Otherwise Windows moves a program behind other windows to the slow processor cores, and a scan of 1 second needs 10 seconds or more.
 - **Accessibility:** contrast themes use only system colors. A test checks that all text has a contrast of at least 4.5:1, and another test that each control has a name for screen readers. The Windows setting "Animation effects" turns all motion off.
 
 - **CLI Flags (Headless Support):**

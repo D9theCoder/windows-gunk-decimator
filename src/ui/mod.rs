@@ -20,7 +20,7 @@ mod updater;
 mod win;
 
 use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
@@ -87,7 +87,9 @@ use crate::core::engine::{
     plan_recycling, running_hits, scan_all_with, split_by_drive, CleanupReport, RuleCleanResult,
     ScanItem, ScanReport,
 };
+use crate::core::folder_index::Store;
 use crate::core::fs_win32::{canonicalize_drive_root, read_dir_nt};
+use crate::core::last_scan::{plain_time, LastScan};
 use crate::core::opt_in::OptInKind;
 use crate::core::recycle::{last_undoable, restore, room_on_drive};
 use crate::core::resolvers::{WslDiskReport, DEFAULT_RADAR_THRESHOLD_BYTES};
@@ -121,6 +123,9 @@ const IDC_BTN_CLEAN: usize = 1002;
 const IDC_BTN_RADAR: usize = 1003;
 const IDC_CHK_DRY_RUN: usize = 1004;
 const IDC_BTN_ADMIN: usize = 1005;
+const RESTART_AS_ADMIN: &str = "Restart as Admin";
+/// An administrator can read the file table of the drive, which is faster than all folders.
+const MEASURE_AS_ADMIN: &str = "Measure faster as Admin";
 const IDC_BTN_SEL_T1: usize = 1006;
 const IDC_BTN_SEL_NONE: usize = 1007;
 const IDC_BTN_IGNORE: usize = 1008;
@@ -227,6 +232,8 @@ enum UiEvent {
     },
     ScanComplete(ScanReport),
     CleanComplete(CleanupReport),
+    /// The map of the last measurement, while the new one runs.
+    SavedMap(DiskMap),
     MapComplete(DiskMap),
     UpdateChecked {
         manual: bool,
@@ -554,6 +561,10 @@ struct WindowState {
     /// Groups in the filter list, after the fixed entries.
     filter_groups: RefCell<Vec<Group>>,
     has_scan: Cell<bool>,
+    /// Time of the old scan that the list shows until a new one is complete.
+    old_scan: RefCell<Option<String>>,
+    /// Checks of the old scan before the user changed them.
+    old_checks: RefCell<HashMap<String, bool>>,
     progress: Cell<Progress>,
     /// Visible end of the progress line. It follows `progress` smoothly.
     progress_shown: Cell<f32>,
@@ -621,8 +632,17 @@ impl Drop for WindowState {
     }
 }
 
-/// `updated_by` is the process id of the old version after an update.
-pub fn run_gui(ctx: UserContext, exe_dir: Option<PathBuf>, updated_by: Option<u32>) -> i32 {
+/// Opens the Disk map page and measures the folder that follows.
+pub const MAP_OPTION: &str = "--map";
+
+/// `updated_by` is the process id of the old version after an update. The window measures `map_root`
+/// at the start.
+pub fn run_gui(
+    ctx: UserContext,
+    exe_dir: Option<PathBuf>,
+    updated_by: Option<u32>,
+    map_root: Option<PathBuf>,
+) -> i32 {
     unsafe {
         // UI Automation and the shell dialogs need COM on this thread.
         CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
@@ -651,6 +671,12 @@ pub fn run_gui(ctx: UserContext, exe_dir: Option<PathBuf>, updated_by: Option<u3
             state.log(&format!("Updated to wgd {}.", env!("CARGO_PKG_VERSION")));
         }
         updater::start_daily_check(&state);
+        if let Some(root) = map_root {
+            set_text(state.controls().cmb_radar, &root.to_string_lossy());
+            state.start_map();
+        } else {
+            state.show_last_scan();
+        }
         PostMessageW(hwnd, WM_APP_OFFER_TUTORIAL, 0, 0);
 
         let mut msg: MSG = std::mem::zeroed();
@@ -758,6 +784,8 @@ unsafe fn create_main_window(
         blocklist: OnceCell::new(),
         filter_groups: RefCell::default(),
         has_scan: Cell::new(false),
+        old_scan: RefCell::default(),
+        old_checks: RefCell::default(),
         progress: Cell::new(Progress::Idle),
         progress_shown: Cell::new(0.0),
         drives_before: RefCell::default(),
@@ -1163,7 +1191,9 @@ impl WindowState {
             PostMessageW(hwnd, WM_CLOSE, 0, 0);
             return;
         }
-        if self.busy.get() {
+        // The user did not start this scan, and it only reads.
+        let is_refresh = self.old_scan.borrow().is_some() && !self.deleting.get();
+        if self.busy.get() && !is_refresh {
             let (text, accept) = if self.deleting.get() {
                 (
                     "A cleanup, disk shrink, or update is running. If you stop it, wgd closes after the current step has ended and paused services run again.",
@@ -1329,7 +1359,7 @@ impl WindowState {
         let admin_label = if self.ctx.is_elevated {
             "Administrator"
         } else {
-            "Restart as Admin"
+            RESTART_AS_ADMIN
         };
         let tab = |text: &str, id: usize, style: u32| {
             make("BUTTON", text, BS_AUTORADIOBUTTON as u32 | style, id)
@@ -1758,7 +1788,11 @@ impl WindowState {
         let shield_w = if inner_w >= px(860) { px(150) } else { 0 };
         right -= shield_w;
         place(c.blocklist, right, y, shield_w, h);
-        let admin_w = px(150);
+        let admin_w = px(if self.view.get() == View::Map {
+            200
+        } else {
+            150
+        });
         right -= admin_w + if shield_w > 0 { gap } else { 0 };
         place(c.btn_admin, right, y, admin_w, h);
         if self.update_notice_visible() {
@@ -1801,8 +1835,19 @@ impl WindowState {
             let check = |on: bool| if on { BST_CHECKED as WPARAM } else { 0 };
             SendMessageW(c.view_clean, BM_SETCHECK, check(view == View::Clean), 0);
             SendMessageW(c.view_map, BM_SETCHECK, check(view == View::Map), 0);
+            if !self.ctx.is_elevated {
+                set_text(
+                    c.btn_admin,
+                    if view == View::Map {
+                        MEASURE_AS_ADMIN
+                    } else {
+                        RESTART_AS_ADMIN
+                    },
+                );
+            }
             self.layout();
             self.sync_menu_checks();
+            custom_draw::redraw(c.btn_admin);
             custom_draw::redraw(c.btn_scan);
             custom_draw::redraw(c.btn_clean);
             custom_draw::redraw(c.btn_radar);
@@ -2070,6 +2115,7 @@ impl WindowState {
             .borrow()
             .clone()
             .or_else(|| self.tree_activity.borrow().clone())
+            .or_else(|| Some(self.old_scan_note()? + " Click Scan to refresh them."))
             .or_else(|| self.selected_details())
             .unwrap_or_else(|| {
                 let (shown, total) = (
@@ -2131,6 +2177,7 @@ impl WindowState {
 
     unsafe fn set_busy(&self, busy: bool) {
         self.busy.set(busy);
+        win::keep_full_speed(busy);
         let c = self.controls();
         let enabled = i32::from(!busy);
         self.enable_cancel(busy);
@@ -2806,13 +2853,18 @@ impl WindowState {
                 self.set_operation(activity);
             }
             UiEvent::ScanComplete(report) => {
-                self.show_scan_report(report);
+                if report.canceled {
+                    self.log("Scan stopped. The previous results are unchanged.");
+                } else {
+                    self.show_scan_report(report, None);
+                }
                 self.finish_operation();
                 self.refresh_drives();
             }
             UiEvent::CleanComplete(report) => {
                 let live = !report.dry_run;
                 if live {
+                    LastScan::subtract(&self.state_dir, &self.ctx, &report);
                     self.drives_before.replace(self.summary.drives());
                 }
                 let recycled = report.total_bytes_recycled;
@@ -2828,6 +2880,7 @@ impl WindowState {
                     self.show_recycled(recycled);
                 }
             }
+            UiEvent::SavedMap(map) => self.map.show_saved(self, map),
             UiEvent::MapComplete(map) => {
                 self.show_map_report(map);
                 self.finish_operation();
@@ -2896,6 +2949,7 @@ impl WindowState {
         let project_folders = self.project_folders.borrow().clone();
         let cancel = Arc::clone(&self.cancel.borrow());
         let queue = self.queue();
+        let note = self.old_scan_note().map_or(String::new(), |n| n + " ");
         thread::spawn(move || {
             let mut rules = match load_rules_layered_all(exe_dir.as_deref(), &state_dir) {
                 Ok(rules) => rules,
@@ -2911,19 +2965,42 @@ impl WindowState {
                     queue.push(UiEvent::Progress {
                         current,
                         total,
-                        activity: format!("Scanning {current} of {total}: {name}"),
+                        activity: format!("{note}Scanning {current} of {total}: {name}"),
                     });
                 },
             );
+            if !report.canceled {
+                LastScan::save(&state_dir, &ctx, &report);
+            }
             queue.push(UiEvent::ScanComplete(report));
         });
     }
 
-    unsafe fn show_scan_report(&self, report: ScanReport) {
-        if report.canceled {
-            self.log("Scan stopped. The previous results are unchanged.");
+    /// Shows the last result at once and replaces it with a new scan.
+    unsafe fn show_last_scan(&self) {
+        let Some(mut last) = LastScan::load(&self.state_dir, &self.ctx) else {
             return;
+        };
+        for item in &mut last.report.items {
+            let had_paths = !item.paths.is_empty();
+            apply_ignore_list(item, &self.ignore_list.borrow());
+            if had_paths && item.paths.is_empty() {
+                (item.bytes, item.files) = (0, 0);
+            }
         }
+        self.show_scan_report(last.report, Some(last.time));
+        self.start_scan();
+    }
+
+    /// Text for results that are not new. A cleanup must wait for a new scan.
+    fn old_scan_note(&self) -> Option<String> {
+        let time = self.old_scan.borrow();
+        let when = plain_time(time.as_ref()?, &UserState::local_timestamp_iso());
+        Some(format!("Results from {when}."))
+    }
+
+    /// `old` is the time of a saved report.
+    unsafe fn show_scan_report(&self, report: ScanReport, old: Option<String>) {
         for warning in &report.warnings {
             self.log(&format!("WARNING: {warning}"));
         }
@@ -2993,9 +3070,12 @@ impl WindowState {
             let total = if tier == 1 { &mut tier1 } else { &mut tier2 };
             total.1 = total.1.saturating_sub(bytes);
         }
+        let source = match &old {
+            Some(time) => format!("Results from {}", time.replace('T', " ")),
+            None => format!("Scan complete in {:.2}s", report.elapsed_ms as f64 / 1000.0),
+        };
         self.log(&format!(
-            "Scan complete in {:.2}s: {} safe item(s) ({}), {} item(s) to review ({}).",
-            report.elapsed_ms as f64 / 1000.0,
+            "{source}: {} safe item(s) ({}), {} item(s) to review ({}).",
             tier1.0,
             format_bytes(tier1.1),
             tier2.0,
@@ -3015,20 +3095,58 @@ impl WindowState {
                 "{empty} empty item(s) are hidden. Use View > Show Empty Items to see them."
             ));
         }
+        let selected = self.keep_choices(&mut rows);
+        let is_refresh = self.old_scan.borrow().is_some();
+        if old.is_some() {
+            let checks = rows.iter().map(|r| (r.rule_id.clone(), r.checked));
+            self.old_checks.replace(checks.collect());
+        }
+        self.old_scan.replace(old);
         self.rows.replace(rows);
         self.covered_paths.replace(report.covered_paths);
         self.wsl_reports.replace(report.wsl_reports);
         self.has_scan.set(true);
         self.summary.set_outcome(None);
         self.fill_filter_list();
-        self.rebuild_list(None);
-        self.summary.open_loupe();
-        self.start_animation();
+        self.rebuild_list(selected);
+        if is_refresh {
+            // The user already looks at the list, so nothing else moves.
+            self.map.rebuild(self);
+            if self.selected_position().is_some() {
+                return;
+            }
+        } else {
+            self.summary.open_loupe();
+            self.start_animation();
+        }
         self.map.rebuild(self);
         self.reset_tree("select an item to see its folders");
         // An empty panel would waste the space, and the keyboard needs a start row.
         let flags = LVIS_SELECTED | LVIS_FOCUSED;
         set_item_state(self.controls().listview, 0, flags, flags);
+    }
+
+    /// Copies what the user selected in the old results to the new `rows`. Returns the current row.
+    unsafe fn keep_choices(&self, rows: &mut [UiRow]) -> Option<u64> {
+        self.old_scan.borrow().as_ref()?;
+        let before = self.old_checks.take();
+        let old_rows = self.rows.borrow();
+        let old: HashMap<&str, &UiRow> = old_rows
+            .iter()
+            .filter(|r| r.scan_item.is_some())
+            .map(|r| (r.rule_id.as_str(), r))
+            .collect();
+        for row in rows.iter_mut().filter(|r| r.scan_item.is_some()) {
+            let Some(old) = old.get(row.rule_id.as_str()) else {
+                continue;
+            };
+            row.uid = old.uid;
+            let changed = before.get(&row.rule_id).is_some_and(|b| *b != old.checked);
+            if changed && !row.read_only {
+                row.checked = old.checked;
+            }
+        }
+        self.selected_uid()
     }
 
     fn read_only_row(
@@ -3120,16 +3238,31 @@ impl WindowState {
         self.sync_map_buttons();
         SetFocus(self.controls().map);
         let allow_mft = self.ctx.is_elevated;
+        let store = Store::new(&self.state_dir);
         let cancel = Arc::clone(&self.cancel.borrow());
         let queue = self.queue();
         thread::spawn(move || {
-            let map = measure_disk_map(&root, allow_mft, &cancel, &live);
+            // An elevated session reads more folders, so its map would not fit to the saved one.
+            let store = (!allow_mft).then_some(&store);
+            let map = measure_disk_map(&root, allow_mft, &cancel, &live, store, |saved| {
+                queue.push(UiEvent::SavedMap(saved));
+            });
             queue.push(UiEvent::MapComplete(map));
         });
     }
 
     /// Shows the map, and lists its large unknown folders as Radar rows.
     unsafe fn show_map_report(&self, map: DiskMap) {
+        if map.canceled {
+            if let Some(time) = self.map.saved_at() {
+                self.log(&format!(
+                    "Disk Map stopped. It still shows the sizes from {}.",
+                    time.replace('T', " ")
+                ));
+                self.map.finish(self, None);
+                return;
+            }
+        }
         let mut covered = self.covered_paths.borrow().clone();
         covered.extend(self.ignore_list.borrow().iter().cloned());
         let entries = radar_entries(
@@ -3149,6 +3282,12 @@ impl WindowState {
             entries.len(),
             format_bytes(DEFAULT_RADAR_THRESHOLD_BYTES)
         ));
+        if let Some(read) = map.read_again {
+            self.log(&format!(
+                "Only {} changed folder(s) were read. All others are the same as in the last measurement.",
+                tree::group_digits(read)
+            ));
+        }
         if map.root.at_least && !map.canceled {
             self.log("Some folders cannot be read with the current rights, so these sizes are a minimum.");
         }
@@ -3230,6 +3369,11 @@ impl WindowState {
 
     unsafe fn start_clean(&self) {
         if self.busy.get() {
+            return;
+        }
+        if let Some(note) = self.old_scan_note() {
+            let text = format!("{note} Your files can be different now, so click Scan first.");
+            self.tell("These results are old", &text, Tone::Info);
             return;
         }
         // Checked rows hidden by the search are included; the confirmation says so.
@@ -3956,10 +4100,15 @@ impl WindowState {
         let file = to_wide(&exe.to_string_lossy());
         // A trailing backslash would escape the closing quote.
         let profile = self.ctx.user_profile.to_string_lossy();
-        let parameters = to_wide(&format!(
-            "--user-profile \"{}\"",
-            profile.trim_end_matches('\\')
-        ));
+        let mut parameters = format!("--user-profile \"{}\"", profile.trim_end_matches('\\'));
+        if self.view.get() == View::Map {
+            let root = window_text(self.controls().cmb_radar).replace('"', "");
+            let root = root.trim().trim_end_matches('\\');
+            if !root.is_empty() {
+                parameters.push_str(&format!(" {MAP_OPTION} \"{root}\""));
+            }
+        }
+        let parameters = to_wide(&parameters);
 
         let mut info: SHELLEXECUTEINFOW = std::mem::zeroed();
         info.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;

@@ -35,6 +35,8 @@ use super::{get_state, UiRow, WindowState};
 use crate::core::blocklist::{normalize_for_match, HardBlocklist};
 use crate::core::disk_map::{DiskMap, LiveMap, MapNode};
 use crate::core::engine::format_bytes;
+use crate::core::last_scan::plain_time;
+use crate::core::system::UserState;
 
 pub const MAP_CLASS: &str = "WgdDiskMap";
 const TIMER_MOTION: usize = 1;
@@ -549,10 +551,53 @@ impl DiskMapView {
         SetTimer(self.hwnd.get(), TIMER_LIVE, LIVE_INTERVAL_MS, None);
     }
 
+    /// Shows the last map until the new measurement ends.
+    pub unsafe fn show_saved(&self, state: &WindowState, map: DiskMap) {
+        KillTimer(self.hwnd.get(), TIMER_LIVE);
+        self.live.replace(None);
+        self.map.replace(Some(Rc::new(map)));
+        self.rebuild(state);
+        state.sync_map_buttons();
+    }
+
+    /// Time of the map if it is not from this measurement.
+    pub fn saved_at(&self) -> Option<String> {
+        self.map.borrow().as_ref()?.saved_at.clone()
+    }
+
+    /// The user can already be some levels down in the saved map. The new one has another order.
+    fn keep_level(&self, new: &MapNode) {
+        let old = self.map.borrow();
+        let mut steps = self.steps.borrow_mut();
+        let (mut from, mut to) = match old.as_ref() {
+            Some(old) => (&old.root, new),
+            None => return steps.clear(),
+        };
+        let mut kept = Vec::new();
+        for step in steps.iter() {
+            let Step::Child(index) = *step else {
+                break;
+            };
+            let Some(child) = from.children.get(index) else {
+                break;
+            };
+            let Some(place) = to.children.iter().position(|c| c.name == child.name) else {
+                break;
+            };
+            if to.children[place].children.is_empty() {
+                break;
+            }
+            kept.push(Step::Child(place));
+            (from, to) = (child, &to.children[place]);
+        }
+        *steps = kept;
+    }
+
     pub unsafe fn finish(&self, state: &WindowState, map: Option<DiskMap>) {
         KillTimer(self.hwnd.get(), TIMER_LIVE);
         self.live.replace(None);
         if let Some(map) = map {
+            self.keep_level(&map.root);
             self.map.replace(Some(Rc::new(map)));
         }
         self.rebuild_with_motion(state);
@@ -979,6 +1024,13 @@ impl DiskMapView {
             } else {
                 size
             }
+        };
+        let total = match self.saved_at() {
+            Some(time) => {
+                let when = plain_time(&time, &UserState::local_timestamp_iso());
+                format!("{total}  ({when})")
+            }
+            None => total,
         };
         let figures = v.scale.figures(15.0, 400);
         let total_w = v.p.text_width(&total, figures);

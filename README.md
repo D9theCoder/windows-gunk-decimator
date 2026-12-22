@@ -1,6 +1,6 @@
 # windows-gunk-decimator (`wgd`)
 
-A native Windows disk cleaner in one small `.exe` (limit: 5 MB, current build: about 1.3 MB). It is written in **Rust** with the raw Win32 API and Direct2D. It has no Electron, Tauri, or WebView.
+A native Windows disk cleaner in one small `.exe` (limit: 5 MB, current build: about 1.4 MB). It is written in **Rust** with the raw Win32 API and Direct2D. It has no Electron, Tauri, or WebView.
 
 - **Preview first:** **Preview only** is on by default. A real cleanup always needs your confirmation.
 - **Undo:** items that need your review go to the Recycle Bin, and one click puts them back.
@@ -31,7 +31,7 @@ cargo build --release   # creates target\release\wgd.exe
 
 Start `wgd.exe` without options. At the first start, `wgd` offers a tour. You can also click **Tutorial** at the top at any time. It shows what each button and menu does, in the real window.
 
-1. Click **Scan**. The result is a short list of groups, for example **Browsers** or **Games**. Click a group to see its items. **Safe** items (made again automatically) are selected. **Review** items are not selected.
+1. Click **Scan**. The result is a short list of groups, for example **Browsers** or **Games**. Click a group to see its items. **Safe** items (made again automatically) are selected. **Review** items are not selected. The next time, `wgd` shows the last result at once and scans again by itself. You can clean when the new scan is complete.
 2. Click **Preview cleanup** with **Preview only** on, and read the result at the top.
 3. Turn **Preview only** off and click **Clean selected**. Safe items are deleted directly. Review items go to the Recycle Bin, so their space is free when you empty the bin. **Tools > Undo Last Cleanup** puts them back.
 
@@ -40,7 +40,7 @@ The top of the window shows all drives at the same scale. The part of a drive th
 | Feature | Description |
 | :--- | :--- |
 | **Clean up** view | The groups with their items, a size bar, and one plain sentence for each item. The tooltip has the technical details. The box of a group selects only its safe items. Search by text, by type (safe, review first, needs administrator, only for information), or by group. A search never changes which items are selected. |
-| **Disk map** view | Choose a drive or folder and click **Measure**. Each box is a folder or file, and its area shows its size. Click a box to go one level deeper. Green and brass parts can be cleaned by rules, and hatching with a lock marks protected folders. The map only reads. Right-click a box to open it in Explorer or to add it as your own folder. |
+| **Disk map** view | Choose a drive or folder and click **Measure**. Each box is a folder or file, and its area shows its size. Click a box to go one level deeper. Green and brass parts can be cleaned by rules, and hatching with a lock marks protected folders. The map only reads. The next measurement of the same folder takes about a second, because `wgd` reads only the folders that changed. Right-click a box to open it in Explorer or to add it as your own folder. |
 | **Tutorial** (also `F1`) | A tour of the window. The explained part stays bright, and a card next to it says what it does. Use **Next** and **Back**, or click any part or menu name to jump to it. During the tour, clicks never start an action. |
 | **Large folders** group | After a measurement, the list also shows the folders larger than 500 MB that no rule covers. These items are only for information. Double-click one to open it in Explorer. |
 | **View > Folder Panel** | Read-only folder sizes inside the selected item. |
@@ -48,7 +48,7 @@ The top of the window shows all drives at the same scale. The part of a drive th
 | **Stop** | Stops a scan, a measurement, a cleanup, or a download (also `Esc`). A stopped cleanup restarts the services that it paused. |
 | Your own folders | Right-click a large folder or a box in the Disk map and choose **Add as My Own Folder...**, or use **File > Add My Own Folder...** for any folder. `wgd` checks the folder against the Hard Blocklist, warns about programs, media, documents, databases, virtual disks, game saves, and Git projects inside, and saves a rule with tier 2 (review) in `wgd-rules.toml`. |
 | Right-click menu | Open in Explorer, show the folders, copy paths, show the paths in the log, or hide the item. |
-| **Restart as Admin** | Starts again with Administrator rights for system items, and keeps your user profile as the target. With these rights, `wgd` can also read the folders of Windows and measure a full NTFS drive faster. |
+| **Restart as Admin** | Starts again with Administrator rights for system items, and keeps your user profile as the target. With these rights, `wgd` can also read the folders of Windows and measure a full NTFS drive faster. On the **Disk map** page, the button is **Measure faster as Admin**. |
 | **File > Import Rules** | Checks a rule pack against the Hard Blocklist, then merges it into `wgd-rules.toml`. |
 | **Tools > Undo Last Cleanup** | Moves the items of the last cleanup from the Recycle Bin back to their old places. It never replaces something new. |
 | **Tools > Hidden Items** | Shows the paths that you hid, makes them visible again, and shows which external rule files are active. |
@@ -130,9 +130,9 @@ You can also let an AI agent write the rules. The skill [`create-personal-rules`
 
 A rule with the `id` of an existing rule replaces the full rule. Set `enabled = false` to disable a rule.
 
-`min_age_hours = 24` keeps files that are newer than 24 hours. An unknown field or an `exclude` that is not an absolute path is an error, because the rule would run without that protection.
+`shared_files = true` is for package caches whose files are hard links in your projects: the scan then counts only the space that a cleanup returns. `min_age_hours = 24` keeps files that are newer than 24 hours. An unknown field or an `exclude` that is not an absolute path is an error, because the rule would run without that protection.
 
-`wgd` stores `wgd-rules.toml`, `wgd-ignore.json`, `wgd-settings.json`, and the `wgd-log-*` files next to `wgd.exe`. It uses `%LOCALAPPDATA%\wgd` if that folder is not writable, if that folder already holds your state, or in an Administrator session without existing state. Ignore lists in both folders apply. If an ignore list is not valid, `wgd` does not scan.
+`wgd` stores `wgd-rules.toml`, `wgd-ignore.json`, `wgd-settings.json`, `wgd-last-scan.json`, up to four `wgd-map-*.cache` files, and the `wgd-log-*` files next to `wgd.exe`. The last scan and the map files contain the names of your folders. They never leave your PC, and you can delete them at any time. It uses `%LOCALAPPDATA%\wgd` if that folder is not writable, if that folder already holds your state, or in an Administrator session without existing state. Ignore lists in both folders apply. If an ignore list is not valid, `wgd` does not scan.
 
 ## Safety
 

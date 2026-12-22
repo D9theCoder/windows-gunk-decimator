@@ -17,6 +17,7 @@ use windows_gunk_decimator::core::rules::{
 use windows_gunk_decimator::core::system::UserState;
 use windows_gunk_decimator::core::update::UPDATED_BY_OPTION;
 use windows_gunk_decimator::ui;
+use windows_gunk_decimator::ui::MAP_OPTION;
 
 use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
 use windows_sys::Win32::System::Console::{
@@ -108,6 +109,7 @@ fn main() {
     let mut audit_path: Option<PathBuf> = None;
     let mut user_profile_override: Option<PathBuf> = None;
     let mut updated_by: Option<u32> = None;
+    let mut map_root: Option<PathBuf> = None;
     let mut parse_error: Option<String> = None;
     let mut i = 0;
 
@@ -155,6 +157,11 @@ fn main() {
                 }
                 user_profile_override = Some(PathBuf::from(&args[i]));
             }
+            // Internal: "Measure as Admin" starts the elevated window with the folder.
+            MAP_OPTION => {
+                i += 1;
+                map_root = args.get(i).map(PathBuf::from);
+            }
             // Internal: the old version starts the new one with its process id.
             UPDATED_BY_OPTION => {
                 i += 1;
@@ -175,7 +182,7 @@ fn main() {
         .and_then(|p| p.parent().map(PathBuf::from));
 
     if !cli_mode {
-        let code = ui::run_gui(ctx, exe_dir, updated_by);
+        let code = ui::run_gui(ctx, exe_dir, updated_by, map_root);
         std::process::exit(code);
     }
 

@@ -10,14 +10,19 @@ use std::time::Instant;
 use rayon::prelude::*;
 
 use crate::core::blocklist::{normalize_for_match, HardBlocklist};
-use crate::core::fs_win32::{canonicalize_drive_root, read_dir_win32, DirEntryInfo};
+use crate::core::folder_index::{Folder, Journal, Reader, Store};
+use crate::core::fs_win32::{canonicalize_drive_root, with_disk_threads};
 use crate::core::resolvers::{is_covered, read_mft_files, RadarEntry};
 
 /// Entries of at least this size are always kept, so a level opens without a new disk walk.
-const KEEP_BYTES: u64 = 1024 * 1024;
+pub(crate) const KEEP_BYTES: u64 = 1024 * 1024;
 /// The largest entries of the upper levels are kept at any size, so small folders are not empty.
-const KEEP_LARGEST: usize = 10;
+pub(crate) const KEEP_LARGEST: usize = 10;
 const KEEP_LARGEST_LEVELS: usize = 4;
+
+pub(crate) fn keeps_largest(level: usize) -> bool {
+    level < KEEP_LARGEST_LEVELS
+}
 
 /// Entries that are too small to keep, as one sum.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -51,7 +56,7 @@ impl MapNode {
             self.add(child);
         }
         children.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.name.cmp(&b.name)));
-        let largest = if level < KEEP_LARGEST_LEVELS {
+        let largest = if keeps_largest(level) {
             KEEP_LARGEST
         } else {
             0
@@ -75,6 +80,10 @@ pub struct DiskMap {
     pub canceled: bool,
     pub elapsed_ms: u64,
     pub used_mft: bool,
+    /// Local time of a saved measurement in ISO 8601 format. `None` if this one is new.
+    pub saved_at: Option<String>,
+    /// Number of folders that were read again, if the others came from the saved measurement.
+    pub read_again: Option<u64>,
 }
 
 /// Direct children of the measured folder with the sizes so far, for a map that grows during the
@@ -124,110 +133,128 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Measures `root` with all folders below it. Never follows junctions or symbolic links.
+/// Measures `root` with all folders below it. Never follows junctions or symbolic links. With a
+/// `store`, it saves the result and uses the saved one for all folders without a change. `on_saved`
+/// gets the saved map before the measurement starts.
 pub fn measure_disk_map(
     root: &Path,
     allow_mft: bool,
     cancel: &AtomicBool,
     live: &LiveMap,
+    store: Option<&Store>,
+    on_saved: impl FnOnce(DiskMap),
 ) -> DiskMap {
     let start = Instant::now();
     let path = canonicalize_drive_root(root);
-    let from_mft = allow_mft
+    let finished = |mut node: MapNode| {
+        node.name = path.to_string_lossy().into_owned();
+        let canceled = cancel.load(Ordering::Relaxed);
+        node.at_least |= canceled;
+        DiskMap {
+            path: path.clone(),
+            root: node,
+            canceled,
+            elapsed_ms: start.elapsed().as_millis() as u64,
+            used_mft: false,
+            saved_at: None,
+            read_again: None,
+        }
+    };
+    if let Some(node) = allow_mft
         .then(|| measure_with_mft(&path, cancel, live))
-        .flatten();
-    let used_mft = from_mft.is_some();
-    let mut node = from_mft.unwrap_or_else(|| measure_with_walk(&path, cancel, live));
-    node.name = path.to_string_lossy().into_owned();
-    let canceled = cancel.load(Ordering::Relaxed);
-    node.at_least |= canceled;
-    DiskMap {
-        path,
-        root: node,
-        canceled,
-        elapsed_ms: start.elapsed().as_millis() as u64,
-        used_mft,
+        .flatten()
+    {
+        return DiskMap {
+            used_mft: true,
+            ..finished(node)
+        };
     }
-}
 
-struct Walk<'a> {
-    cancel: &'a AtomicBool,
-    files: &'a AtomicU64,
-}
-
-fn measure_with_walk(path: &Path, cancel: &AtomicBool, live: &LiveMap) -> MapNode {
-    let mut root = MapNode {
-        is_dir: true,
-        ..Default::default()
-    };
-    let Ok(mut entries) = read_dir_win32(path) else {
-        root.at_least = true;
-        return root;
-    };
-    entries.retain(|e| !e.is_reparse);
-    let counters = live.start(entries.iter().map(|e| (e.name.clone(), e.is_dir)).collect());
-    let walk = Walk {
+    let journal = store.and_then(|_| Journal::open(&path));
+    let saved = store.and_then(|store| store.load(&path));
+    let mut tree = None;
+    if let Some(saved) = saved {
+        on_saved(DiskMap {
+            saved_at: Some(saved.time.clone()),
+            ..finished(map_of(&saved.tree, 0))
+        });
+        let changed = journal.as_ref().and_then(|j| saved.changes(j));
+        tree = changed.map(|changed| (saved.tree, changed));
+    }
+    let known = tree.is_some();
+    let (mut tree, changed) = tree.unwrap_or_else(|| {
+        let id = journal.as_ref().map_or(0, Journal::folder_id);
+        (Folder::unread(id, ""), HashSet::new())
+    });
+    let reader = Reader {
+        changed: &changed,
         cancel,
         files: &live.files,
+        read: AtomicU64::new(0),
     };
-    let children: Vec<MapNode> = entries
-        .into_par_iter()
-        .zip(counters)
-        .map(|(entry, counter)| walk.node(entry, 1, &counter))
-        .collect();
-    root.set_children(children, 0);
-    root
+    with_disk_threads(|| measure_folder(&reader, &mut tree, &path, live));
+    if let (Some(store), Some(journal), false) = (store, &journal, cancel.load(Ordering::Relaxed)) {
+        // Without the file, the next measurement is only slower.
+        let _ = store.save(&path, &tree, journal);
+    }
+    DiskMap {
+        read_again: known.then(|| reader.read.load(Ordering::Relaxed)),
+        ..finished(map_of(&tree, 0))
+    }
 }
 
-impl Walk<'_> {
-    fn node(&self, entry: DirEntryInfo, level: usize, counter: &AtomicU64) -> MapNode {
-        let mut node = MapNode {
-            name: entry.name,
-            is_dir: entry.is_dir,
-            ..Default::default()
-        };
-        if !entry.is_dir {
-            node.bytes = entry.size;
-            node.files = 1;
-            counter.fetch_add(entry.size, Ordering::Relaxed);
-            self.files.fetch_add(1, Ordering::Relaxed);
-            return node;
-        }
-        if self.cancel.load(Ordering::Relaxed) {
-            node.at_least = true;
-            return node;
-        }
-        let Ok(entries) = read_dir_win32(&entry.path) else {
-            node.at_least = true;
-            return node;
-        };
-        let (folders, files): (Vec<_>, Vec<_>) = entries
-            .into_iter()
-            .filter(|e| !e.is_reparse)
-            .partition(|e| e.is_dir);
-        // One update for each folder, because the counters are shared by all threads.
-        counter.fetch_add(files.iter().map(|f| f.size).sum(), Ordering::Relaxed);
-        self.files.fetch_add(files.len() as u64, Ordering::Relaxed);
-        let mut children: Vec<MapNode> = if folders.len() >= 2 {
-            folders
-                .into_par_iter()
-                .map(|f| self.node(f, level + 1, counter))
-                .collect()
-        } else {
-            folders
-                .into_iter()
-                .map(|f| self.node(f, level + 1, counter))
-                .collect()
-        };
-        children.extend(files.into_iter().map(|f| MapNode {
-            name: f.name,
-            bytes: f.size,
-            files: 1,
-            ..Default::default()
-        }));
-        node.set_children(children, level);
-        node
+fn measure_folder(reader: &Reader, root: &mut Folder, path: &Path, live: &LiveMap) {
+    if reader.needs_reading(root) {
+        reader.list(root, path, 0);
     }
+    let folders = root.folders.iter().map(|f| (f.name.to_string(), true));
+    let files = root.files.iter().map(|f| (f.0.to_string(), false));
+    let counters = live.start(folders.chain(files).collect());
+    for (file, counter) in root.files.iter().zip(&counters[root.folders.len()..]) {
+        counter.store(file.1, Ordering::Relaxed);
+    }
+    let files = root.files.len() as u64 + root.rest.count;
+    live.files.fetch_add(files, Ordering::Relaxed);
+    root.folders
+        .par_iter_mut()
+        .zip(&counters)
+        .for_each(|(child, counter)| {
+            let path = path.join(&*child.name);
+            reader.update(child, &path, 1, counter);
+        });
+}
+
+fn map_of(folder: &Folder, level: usize) -> MapNode {
+    let mut node = MapNode {
+        name: folder.name.to_string(),
+        is_dir: true,
+        bytes: folder.rest.bytes,
+        files: folder.rest.count,
+        at_least: folder.incomplete,
+        rest: folder.rest,
+        ..Default::default()
+    };
+    let mut children: Vec<MapNode> = if folder.folders.len() >= 2 {
+        folder
+            .folders
+            .par_iter()
+            .map(|f| map_of(f, level + 1))
+            .collect()
+    } else {
+        folder
+            .folders
+            .iter()
+            .map(|f| map_of(f, level + 1))
+            .collect()
+    };
+    children.extend(folder.files.iter().map(|(name, bytes)| MapNode {
+        name: name.to_string(),
+        bytes: *bytes,
+        files: 1,
+        ..Default::default()
+    }));
+    node.set_children(children, level);
+    node
 }
 
 /// Builds the folder tree from a flat list of files, as the `$MFT` gives it.
@@ -358,5 +385,104 @@ mod tests {
         assert_eq!(root.children[0].children[0].name, "two.bin");
         assert!(root.children[0].children[1].is_dir);
         assert!(!root.children[1].is_dir);
+    }
+
+    fn measure(root: &Path, store: Option<&Store>) -> (DiskMap, Option<DiskMap>) {
+        let mut saved = None;
+        let live = LiveMap::default();
+        let cancel = AtomicBool::new(false);
+        let map = measure_disk_map(root, false, &cancel, &live, store, |map| saved = Some(map));
+        assert_eq!(live.files.load(Ordering::Relaxed), map.root.files);
+        assert_eq!(live.snapshot().bytes, map.root.bytes - map.root.rest.bytes);
+        (map, saved)
+    }
+
+    /// The order of equal sizes does not matter for the user, but it is always the same.
+    fn same(a: &MapNode, b: &MapNode) -> bool {
+        (&a.name, a.bytes, a.files, a.at_least, a.rest)
+            == (&b.name, b.bytes, b.files, b.at_least, b.rest)
+            && a.children.len() == b.children.len()
+            && a.children.iter().zip(&b.children).all(|(a, b)| same(a, b))
+    }
+
+    #[test]
+    fn a_saved_map_with_the_changes_is_the_same_as_a_new_one() {
+        use std::fs;
+        let base = std::env::temp_dir().join(format!("wgd-index-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let (root, state) = (base.join("root"), base.join("state"));
+        fs::create_dir_all(&state).unwrap();
+        for a in 0..6 {
+            for b in 0..5 {
+                let dir = root
+                    .join(format!("a{a}"))
+                    .join(format!("b{b}"))
+                    .join("deep");
+                fs::create_dir_all(&dir).unwrap();
+                for (n, folder) in dir.ancestors().take(3).enumerate() {
+                    let file = folder.join(format!("f{b}.bin"));
+                    fs::write(file, vec![1u8; 100 * (a + 1) * (b + 1) + n]).unwrap();
+                }
+            }
+        }
+        fs::write(root.join("large.bin"), vec![0u8; KEEP_BYTES as usize + 5]).unwrap();
+        let store = Store::new(&state);
+        let (first, saved) = measure(&root, Some(&store));
+        assert!(saved.is_none() && first.read_again.is_none());
+        assert!(same(&first.root, &measure(&root, None).0.root));
+        if Journal::open(&root).is_none() {
+            eprintln!("skipped: this drive has no change journal");
+            return;
+        }
+
+        let (second, saved) = measure(&root, Some(&store));
+        assert!(same(&first.root, &saved.unwrap().root));
+        assert!(same(&first.root, &second.root));
+        let quiet = second.read_again.unwrap();
+        assert!(quiet <= 1, "{quiet} folders were read without a change");
+
+        // Every kind of change, and also a folder that replaces one with the same name.
+        fs::write(root.join(r"a0\b0\deep\new.bin"), vec![0u8; 777]).unwrap();
+        fs::write(root.join(r"a0\b1\f1.bin"), vec![0u8; 9]).unwrap();
+        fs::remove_file(root.join(r"a1\b1\deep\f1.bin")).unwrap();
+        fs::remove_dir_all(root.join(r"a1\b2")).unwrap();
+        fs::rename(root.join(r"a2\b0"), root.join(r"a2\renamed")).unwrap();
+        fs::rename(root.join(r"a2\b1"), root.join(r"a3\moved")).unwrap();
+        fs::rename(root.join("a4"), root.join(r"a5\a4")).unwrap();
+        fs::remove_dir_all(root.join(r"a3\b3")).unwrap();
+        fs::create_dir_all(root.join(r"a3\b3\other")).unwrap();
+        fs::write(root.join(r"a3\b3\other\x"), b"four").unwrap();
+        fs::write(root.join(r"a3\moved\deep\after"), b"later").unwrap();
+        let (third, _) = measure(&root, Some(&store));
+        assert!(same(&third.root, &measure(&root, None).0.root));
+        let read = third.read_again.unwrap();
+        assert!((5..25).contains(&read), "{read} folders were read");
+
+        // A damaged file is the same as no file.
+        let file = fs::read_dir(&state)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let good = fs::read(&file).unwrap();
+        for at in [3, good.len() / 2, good.len() - 1] {
+            let mut bad = good.clone();
+            bad[at] ^= 0x10;
+            fs::write(&file, bad).unwrap();
+            assert!(store.load(&root).is_none(), "byte {at}");
+        }
+        fs::write(&file, &good[..good.len() / 3]).unwrap();
+        let (again, saved) = measure(&root, Some(&store));
+        assert!(saved.is_none() && again.read_again.is_none());
+        assert!(same(&again.root, &third.root));
+
+        // Another folder at the same place has other content.
+        fs::rename(&root, base.join("old")).unwrap();
+        fs::create_dir_all(root.join("only")).unwrap();
+        let (other, saved) = measure(&root, Some(&store));
+        assert!(saved.is_some() && other.read_again.is_none());
+        assert_eq!(other.root.bytes, 0);
+        fs::remove_dir_all(&base).unwrap();
     }
 }

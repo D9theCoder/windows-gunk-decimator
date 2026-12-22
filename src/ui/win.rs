@@ -20,6 +20,11 @@ use windows_sys::Win32::System::LibraryLoader::{
     GetModuleHandleW, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
 };
 use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, ProcessPowerThrottling, SetProcessInformation,
+    PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+    PROCESS_POWER_THROTTLING_STATE,
+};
 use windows_sys::Win32::UI::Controls::ShowScrollBar;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
@@ -78,6 +83,27 @@ pub unsafe fn work_area(hwnd: HWND) -> Option<RECT> {
     info.cbSize = size_of::<MONITORINFO>() as u32;
     let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL);
     (!monitor.is_null() && GetMonitorInfoW(monitor, &mut info) != 0).then_some(info.rcWork)
+}
+
+/// Windows moves a program behind other windows to the slow processor cores. A user who does
+/// something else during a scan would wait several times longer.
+pub unsafe fn keep_full_speed(on: bool) {
+    let state = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: if on {
+            PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+        } else {
+            0
+        },
+        StateMask: 0,
+    };
+    // Windows 10 before version 1709 has no such setting.
+    SetProcessInformation(
+        GetCurrentProcess(),
+        ProcessPowerThrottling,
+        (&raw const state).cast(),
+        size_of_val(&state) as u32,
+    );
 }
 
 /// Shrinks and moves a rectangle so that it fits into `area`.

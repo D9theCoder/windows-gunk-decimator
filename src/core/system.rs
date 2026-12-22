@@ -347,7 +347,7 @@ impl Default for UiSettings {
 }
 
 /// Replaces the file in one step, so that a crash cannot leave half of it.
-fn write_atomic(path: &Path, content: &str) -> Result<(), String> {
+pub(crate) fn write_atomic(path: &Path, content: &str) -> Result<(), String> {
     let temp = path.with_extension("json.tmp");
     std::fs::write(&temp, content)
         .and_then(|()| std::fs::rename(&temp, path))

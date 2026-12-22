@@ -289,11 +289,32 @@ fn exercise(name: &str, without_direct2d: bool) {
     check_names(&show(TUTORIAL, "Next"), &["Back", "Next"]);
     app.close(main);
 
-    // The question comes only once.
+    // The question comes only once. The last results are there at once, and a new scan starts.
     let app = App::start(&exe, &profile, without_direct2d);
     let main = app.window();
-    std::thread::sleep(Duration::from_millis(700));
+    let old = app.wait_for("the last results", || {
+        let found = elements(&automation, main);
+        let listed = found.iter().any(|e| e.name.starts_with("Developer tools,"));
+        listed.then_some(found)
+    });
+    assert!(old.iter().any(|e| e.name == "Items to clean"));
+    app.wait_for("the end of the new scan", || {
+        let found = elements(&automation, main);
+        (!found.iter().any(|e| e.name == "Stop")).then_some(())
+    });
     assert!(app.is_running() && question(main).is_none());
+    // An administrator can measure faster. The button must not start anything in this test.
+    unsafe {
+        PostMessageW(main, WM_COMMAND, DISK_MAP, 0);
+    }
+    app.wait_for("the page with the map", || {
+        let found = elements(&automation, main);
+        let names = ["Measure faster as Admin", "Administrator"];
+        found
+            .iter()
+            .any(|e| names.contains(&e.name.as_str()))
+            .then_some(())
+    });
     app.close(main);
 }
 

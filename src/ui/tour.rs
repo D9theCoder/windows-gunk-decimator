@@ -111,6 +111,7 @@ const STOPS: [Stop; 21] = [
         view: View::Clean,
         parts: &[
             Text("Start here. wgd looks for files that can go. It only looks, and it changes nothing. This usually takes less than a minute."),
+            Text("The next time you open wgd, it shows the last result at once and scans again by itself."),
             Text("While wgd works, this button changes to Stop. You can click Stop at any time."),
         ],
     },
@@ -203,6 +204,7 @@ const STOPS: [Stop; 21] = [
         parts: &[
             Text("A few files belong to Windows, and only an administrator can delete them. The list tells you which items need this."),
             Text("Click this button to open wgd again with these rights. Windows asks you to allow it. For a normal cleanup you do not need it."),
+            Text("On the Disk map page, the same button measures faster."),
         ],
     },
     Stop {
@@ -221,7 +223,7 @@ const STOPS: [Stop; 21] = [
         view: View::Map,
         parts: &[
             Step("Choose a drive or a folder. To check your full PC, choose C:\\."),
-            Step("Click Measure. A full drive can take a few minutes."),
+            Step("Click Measure. The first time, a full drive can take a few minutes. The next time takes only seconds, because wgd reads only what changed."),
             Step("Later, click Up to go back to the larger folder."),
         ],
     },
