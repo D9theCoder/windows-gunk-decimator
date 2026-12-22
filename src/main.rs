@@ -310,8 +310,14 @@ fn main() {
         );
     }
 
-    let twice: u64 = counted_twice(report.items.iter()).iter().map(|t| t.1).sum();
-    tier2_bytes = tier2_bytes.saturating_sub(twice);
+    for (_, bytes, item) in counted_twice(report.items.iter()) {
+        let total = if item.tier == 1 {
+            &mut tier1_bytes
+        } else {
+            &mut tier2_bytes
+        };
+        *total = total.saturating_sub(bytes);
+    }
 
     if !report.wsl_reports.is_empty() {
         println!("\nWSL Virtual Disks (read-only, never deletable):");

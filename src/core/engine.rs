@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -109,15 +109,13 @@ pub struct CleanupReport {
 }
 
 fn is_ignored(norm: &str, ignore_list: &HashSet<String>) -> bool {
-    if ignore_list.contains(norm) {
-        return true;
-    }
-    for ign in ignore_list {
-        if norm.len() > ign.len() && norm.starts_with(ign) && norm.as_bytes()[ign.len()] == b'\\' {
-            return true;
-        }
-    }
-    false
+    ignore_list.contains(norm) || ignore_list.iter().any(|ign| is_same_or_inside(norm, ign))
+}
+
+/// Both paths must be normalized.
+fn is_same_or_inside(norm: &str, folder: &str) -> bool {
+    norm.strip_prefix(folder)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('\\'))
 }
 
 /// Ignored paths inside one of `paths`. They must be kept when the surrounding target is cleaned.
@@ -136,25 +134,42 @@ pub fn ignored_inside(paths: &[PathBuf], ignore_list: &HashSet<String>) -> Vec<S
         .collect()
 }
 
-/// Cache folders that are also part of an opt-in item in `items`, with their size. Totals must
-/// subtract them, or the same files count twice.
+/// Targets that are also inside a target of another item in `items`, with their size. Totals must
+/// subtract them from the returned item, or the same files count twice. It is the item with the
+/// higher tier, so that the shared files count for the rule that is safer.
 pub fn counted_twice<'a>(
     items: impl Iterator<Item = &'a ScanItem> + Clone,
-) -> Vec<(&'a Path, u64)> {
-    let roots: HashSet<String> = items
-        .clone()
-        .filter(|i| i.opt_in.is_some())
-        .flat_map(|i| &i.paths)
-        .map(|p| normalize_for_match(p))
+) -> Vec<(&'a Path, u64, &'a ScanItem)> {
+    let targets: Vec<(String, &Path, u64, &ScanItem)> = items
+        .filter(|i| !i.read_only)
+        .flat_map(|item| {
+            let sizes = item.paths.iter().zip(&item.path_bytes);
+            sizes.map(move |(p, &bytes)| (normalize_for_match(p), p.as_path(), bytes, item))
+        })
         .collect();
-    if roots.is_empty() {
-        return Vec::new();
+    let mut owners: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (index, target) in targets.iter().enumerate() {
+        owners.entry(&target.0).or_default().push(index);
     }
-    items
-        .filter(|i| i.opt_in.is_none() && !i.read_only)
-        .flat_map(|i| i.paths.iter().zip(&i.path_bytes))
-        .filter(|(p, _)| is_ignored(&normalize_for_match(p), &roots))
-        .map(|(p, &bytes)| (p.as_path(), bytes))
+    let counts = |index: usize, norm: &str| {
+        let excludes = &targets[index].3.excludes;
+        !excludes.iter().any(|ex| is_same_or_inside(norm, ex))
+    };
+    targets
+        .iter()
+        .enumerate()
+        .filter_map(|(index, (norm, path, bytes, item))| {
+            let same_target = owners[norm.as_str()].iter().copied().find(|&i| i < index);
+            let inside_other = || {
+                norm.match_indices('\\').find_map(|(end, _)| {
+                    let parents = owners.get(&norm[..end])?;
+                    parents.iter().copied().find(|&i| counts(i, norm))
+                })
+            };
+            let other = targets[same_target.or_else(inside_other)?].3;
+            let owner = if other.tier > item.tier { other } else { *item };
+            Some((*path, *bytes, owner))
+        })
         .collect()
 }
 

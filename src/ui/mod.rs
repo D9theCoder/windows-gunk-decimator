@@ -433,7 +433,7 @@ fn drive_gauges(drives: &[DriveSpaceInfo], rows: &[UiRow]) -> Vec<DriveGauge> {
                 .fold(0u64, |acc, (_, bytes)| acc.saturating_add(*bytes));
             let twice_here: u64 = twice
                 .iter()
-                .filter(|(path, _)| drive_letter(path) == letter)
+                .filter(|(path, ..)| drive_letter(path) == letter)
                 .map(|t| t.1)
                 .sum();
             DriveGauge {
