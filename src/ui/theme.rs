@@ -32,6 +32,8 @@ use super::gfx::{faded, Align, Graphics, Rect, Scale};
 use super::win::{class_name, load_system_dll, rgb, to_wide, window_dpi, RawProc};
 
 const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+const CORNERS_ROUND: i32 = 2;
 const DWMWA_SYSTEMBACKDROP_TYPE: u32 = 38;
 const BACKDROP_NONE: i32 = 1;
 const BACKDROP_MICA: i32 = 2;
@@ -293,13 +295,6 @@ impl Theme {
         (!self.mica.get()).then_some(self.palette().window)
     }
 
-    /// Background of a dialog.
-    pub unsafe fn erase_window(&self, hwnd: HWND, hdc: HDC) {
-        let mut rc: RECT = std::mem::zeroed();
-        GetClientRect(hwnd, &mut rc);
-        FillRect(hdc, &rc, self.window_brush.get());
-    }
-
     /// Background of the main window: the header, a thin line, and the content below.
     pub unsafe fn erase_main(&self, hwnd: HWND, hdc: HDC, header_height: i32) {
         let mut rc: RECT = std::mem::zeroed();
@@ -392,7 +387,7 @@ impl Theme {
             });
             flush();
         }
-        EnumChildWindows(hwnd, Some(style_child), self as *const Theme as LPARAM);
+        self.style_children(hwnd);
         refresh_frame(hwnd);
         RedrawWindow(
             hwnd,
@@ -400,6 +395,10 @@ impl Theme {
             null_mut(),
             RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN,
         );
+    }
+
+    pub unsafe fn style_children(&self, hwnd: HWND) {
+        EnumChildWindows(hwnd, Some(style_child), self as *const Theme as LPARAM);
     }
 
     unsafe fn style_control(&self, hwnd: HWND) {
@@ -452,6 +451,18 @@ impl Drop for Theme {
             DeleteObject(self.window_brush.get());
             DeleteObject(self.surface_brush.get());
         }
+    }
+}
+
+/// Round corners for the open list of a combo box. Windows 10 ignores this.
+pub unsafe fn round_popup(hwnd: HWND) {
+    if let Some(set_attribute) = apis().dwm_set_window_attribute {
+        set_attribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &CORNERS_ROUND as *const i32 as *const c_void,
+            size_of::<i32>() as u32,
+        );
     }
 }
 
@@ -602,11 +613,14 @@ struct UahDrawMenuItem {
     position: i32,
 }
 
-/// Paints the menu bar in the style of the header. Returns `false` if the default painting must run.
+/// Paints the menu bar in the style of the header. While a dialog is open, only the menu
+/// `marked` looks active. Returns `false` if the default painting must run.
 pub unsafe fn paint_menu_bar(
     theme: &Theme,
     gfx: &Graphics,
     hwnd: HWND,
+    has_dialog: bool,
+    marked: Option<i32>,
     msg: u32,
     lparam: LPARAM,
 ) -> bool {
@@ -650,10 +664,13 @@ pub unsafe fn paint_menu_bar(
     let show_key = state & ODS_NOACCEL == 0 && !after.is_empty();
     let scale = Scale::of(window_dpi(hwnd));
     let palette = theme.palette();
-    let color = if disabled {
-        palette.muted
+    let marked = marked == Some(item.position);
+    let color = if has_dialog && !marked {
+        faded(palette.muted, 0.6)
+    } else if disabled {
+        faded(palette.muted, 1.0)
     } else {
-        palette.text
+        faded(palette.text, 1.0)
     };
     gfx.paint(
         item.menu.hdc,
@@ -666,6 +683,9 @@ pub unsafe fn paint_menu_bar(
             if hot {
                 let highlight = bounds.inset(scale.px(1.0), scale.px(2.0));
                 p.fill_round(highlight, scale.px(4.0), faded(palette.steel, 0.25));
+            }
+            if marked {
+                p.stroke_round(bounds, scale.px(4.0), scale.px(2.0), palette.safe);
             }
             let font = scale.body();
             p.text(&text, bounds, font, Align::Center, color);

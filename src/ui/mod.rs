@@ -3,8 +3,11 @@
 mod access;
 mod custom_draw;
 mod dialogs;
+mod dropdown;
 mod gfx;
 mod map;
+mod modal;
+mod scroll;
 mod summary;
 #[cfg(test)]
 mod tests;
@@ -50,23 +53,25 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CheckMenuItem, CreateMenu, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, EnableMenuItem, EnumChildWindows,
     GetClientRect, GetCursorPos, GetMenu, GetMessageW, GetWindowLongPtrW, GetWindowPlacement,
-    GetWindowRect, IsDialogMessageW, IsWindowVisible, KillTimer, LoadCursorW, LoadImageW,
-    PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, BM_GETCHECK,
-    BM_SETCHECK, BS_AUTOCHECKBOX, BS_AUTORADIOBUTTON, CBN_SELCHANGE, CBS_AUTOHSCROLL, CBS_DROPDOWN,
-    CBS_DROPDOWNLIST, CB_ADDSTRING, CB_FINDSTRINGEXACT, CB_GETCURSEL, CB_RESETCONTENT,
-    CB_SETCURSEL, CB_SETEDITSEL, CREATESTRUCTW, CW_USEDEFAULT, EN_CHANGE, ES_AUTOHSCROLL,
-    ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, GWLP_USERDATA, GWL_STYLE, HICON, HMENU, ICON_BIG,
-    ICON_SMALL, IDCANCEL, IDC_ARROW, IDC_HAND, IDYES, IMAGE_ICON, LR_DEFAULTCOLOR, MB_DEFBUTTON2,
-    MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_YESNO, MF_CHECKED, MF_ENABLED,
-    MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MINMAXINFO, MSG, SWP_NOACTIVATE,
-    SWP_NOZORDER, SW_HIDE, SW_SHOWMAXIMIZED, SW_SHOWNA, SW_SHOWNORMAL, TPM_RETURNCMD,
-    TPM_RIGHTALIGN, TPM_RIGHTBUTTON, WINDOWPLACEMENT, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE,
-    WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY,
-    WM_DPICHANGED, WM_DRAWITEM, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_NCACTIVATE,
-    WM_NCDESTROY, WM_NCPAINT, WM_NOTIFY, WM_SETCURSOR, WM_SETFONT, WM_SETICON, WM_SETREDRAW,
-    WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN,
-    WS_GROUP, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    GetWindowRect, IsDialogMessageW, IsIconic, IsWindowVisible, KillTimer, LoadCursorW, LoadImageW,
+    MenuItemFromPoint, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage,
+    BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_AUTORADIOBUTTON, CBN_SELCHANGE, CBS_AUTOHSCROLL,
+    CBS_DROPDOWN, CBS_DROPDOWNLIST, CBS_HASSTRINGS, CBS_OWNERDRAWFIXED, CB_ADDSTRING,
+    CB_FINDSTRINGEXACT, CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL, CB_SETDROPPEDWIDTH,
+    CB_SETEDITSEL, CREATESTRUCTW, CW_USEDEFAULT, EN_CHANGE, ES_AUTOHSCROLL, ES_AUTOVSCROLL,
+    ES_MULTILINE, ES_READONLY, GWLP_USERDATA, GWL_STYLE, HICON, HMENU, HTBORDER, HTMENU, ICON_BIG,
+    ICON_SMALL, IDCANCEL, IDC_ARROW, IDC_HAND, IMAGE_ICON, LR_DEFAULTCOLOR, MB_ICONWARNING, MB_OK,
+    MF_CHECKED, MF_ENABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MINMAXINFO,
+    MSG, SC_KEYMENU, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOWMAXIMIZED,
+    SW_SHOWNA, SW_SHOWNORMAL, TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_RIGHTBUTTON, WA_INACTIVE,
+    WINDOWPLACEMENT, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN,
+    WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM,
+    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_NCACTIVATE, WM_NCDESTROY, WM_NCHITTEST,
+    WM_NCLBUTTONDOWN, WM_NCPAINT, WM_NOTIFY, WM_SETCURSOR, WM_SETFONT, WM_SETICON, WM_SETREDRAW,
+    WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE, WM_SYSCOMMAND, WM_THEMECHANGED, WM_TIMER,
+    WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_GROUP, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE,
+    WS_VSCROLL,
 };
 
 use crate::core::blocklist::{normalize_for_match, HardBlocklist};
@@ -90,12 +95,13 @@ use crate::core::wsl_disk::{shrink_wsl_disk, trim_step, ShrinkReport, WslDistro}
 use custom_draw::{icon, look, BarScale, ButtonKind, ButtonLook};
 use gfx::{Align, Graphics, Rect, Scale};
 use map::DiskMapView;
+use modal::{Answer, Tone};
 use summary::{DriveBar, Outcome, Summary, SummaryData};
 use theme::Theme;
 use tree::{TreePanel, TreeResult};
 use win::{
-    create_control, fit_into, message_box, open_folder, place, place_combo, scale, set_text,
-    to_wide, window_dpi, window_text, work_area,
+    create_control, fit_into, message_box, open_folder, place, scale, set_text, to_wide,
+    window_dpi, window_text, work_area,
 };
 
 const WINDOW_CLASS: &str = "WgdMainWindowClass";
@@ -454,7 +460,7 @@ fn personal_data_warning(items: &[ScanItem]) -> Option<String> {
     );
     let projects = section(
         OptInKind::VsCodeWorkspace,
-        "The VS Code CHAT HISTORY and workspace state of these missing projects are lost. If you only moved or renamed a project, choose No:",
+        "The VS Code CHAT HISTORY and workspace state of these missing projects are lost. If you only moved or renamed a project, choose Cancel:",
     );
     if apps.is_empty() && projects.is_empty() {
         return None;
@@ -568,6 +574,12 @@ struct WindowState {
     /// Close the window as soon as the running cleanup has stopped.
     close_pending: Cell<bool>,
     updating_list: Cell<bool>,
+    /// Open dialogs, the newest one last.
+    modals: RefCell<Vec<modal::Layer>>,
+    /// Menu that the tutorial explains.
+    marked_menu: Cell<Option<i32>>,
+    asking_to_exit: Cell<bool>,
+    last_focus: Cell<HWND>,
 }
 
 impl Drop for WindowState {
@@ -754,6 +766,10 @@ unsafe fn create_main_window(
         cancel: RefCell::default(),
         close_pending: Cell::new(false),
         updating_list: Cell::new(false),
+        modals: RefCell::default(),
+        marked_menu: Cell::new(None),
+        asking_to_exit: Cell::new(false),
+        last_focus: Cell::new(null_mut()),
     });
 
     let menu = create_menu_bar();
@@ -817,11 +833,9 @@ unsafe fn append_submenu(bar: HMENU, label: &str, items: &[(usize, &str)]) {
     AppendMenuW(bar, MF_POPUP, popup as usize, wide.as_ptr());
 }
 
-/// Submenus belong to the bar, and the bar is destroyed together with its window.
-unsafe fn create_menu_bar() -> HMENU {
-    let bar = CreateMenu();
-    append_submenu(
-        bar,
+/// Titles and items of the menu bar. Items with id 0 are separators.
+const MENUS: [(&str, &[(usize, &str)]); 5] = [
+    (
         "&File",
         &[
             (IDC_BTN_SCAN, "&Scan\tF5"),
@@ -835,10 +849,9 @@ unsafe fn create_menu_bar() -> HMENU {
             (IDC_BTN_ADMIN, "Restart as &Admin"),
             (IDM_EXIT, "E&xit"),
         ],
-    );
-    append_submenu(bar, "&Select", &SELECT_MENU);
-    append_submenu(
-        bar,
+    ),
+    ("&Select", &SELECT_MENU),
+    (
         "&Tools",
         &[
             (IDM_IGNORE_LIST, "&Ignore List && Overrides..."),
@@ -847,9 +860,8 @@ unsafe fn create_menu_bar() -> HMENU {
             (IDM_WSL_ASSISTANT, "Shrink &WSL Disk..."),
             (IDC_BTN_WSL, "&Opt-In WSL Cache Cleanup..."),
         ],
-    );
-    append_submenu(
-        bar,
+    ),
+    (
         "&View",
         &[
             (IDC_VIEW_CLEAN, "&Clean Up\tCtrl+1"),
@@ -865,9 +877,8 @@ unsafe fn create_menu_bar() -> HMENU {
             (0, ""),
             (IDM_REFRESH_DRIVES, "&Refresh Drives"),
         ],
-    );
-    append_submenu(
-        bar,
+    ),
+    (
         "&Help",
         &[
             (IDM_CHECK_UPDATES, "&Check for Updates..."),
@@ -876,9 +887,8 @@ unsafe fn create_menu_bar() -> HMENU {
             (IDM_AUDIT_EMBEDDED, "Audit &Embedded Rules"),
             (IDM_ABOUT, "A&bout wgd"),
         ],
-    );
-    bar
-}
+    ),
+];
 
 const SELECT_MENU: [(usize, &str); 4] = [
     (IDC_BTN_SEL_T1, "All &Tier 1 Items"),
@@ -886,6 +896,15 @@ const SELECT_MENU: [(usize, &str); 4] = [
     (0, ""),
     (IDC_BTN_IGNORE, "&Ignore the Current Row"),
 ];
+
+/// Submenus belong to the bar, and the bar is destroyed together with its window.
+unsafe fn create_menu_bar() -> HMENU {
+    let bar = CreateMenu();
+    for (label, items) in MENUS {
+        append_submenu(bar, label, items);
+    }
+    bar
+}
 
 /// Returns a counted reference, so the state outlives the window if a nested message loop
 /// destroys it.
@@ -946,6 +965,7 @@ impl WindowState {
             }
             WM_SIZE => {
                 self.layout();
+                self.place_modals();
                 0
             }
             WM_DPICHANGED => {
@@ -954,6 +974,8 @@ impl WindowState {
             }
             // Controls already send messages while the others are still being created.
             WM_COMMAND | WM_NOTIFY | WM_DRAWITEM if self.controls.get().is_none() => 0,
+            // The controls behind an open dialog must not start anything.
+            WM_COMMAND if self.has_modal() && wparam >> 16 == 0 => 0,
             WM_COMMAND => {
                 let id = wparam & 0xFFFF;
                 let code = ((wparam >> 16) & 0xFFFF) as u32;
@@ -969,6 +991,33 @@ impl WindowState {
                 0
             }
             WM_NOTIFY => self.on_notify(lparam),
+            WM_ACTIVATE => {
+                if wparam & 0xFFFF == WA_INACTIVE as WPARAM {
+                    self.last_focus.set(GetFocus());
+                    return DefWindowProcW(hwnd, msg, wparam, lparam);
+                }
+                let result = DefWindowProcW(hwnd, msg, wparam, lparam);
+                self.restore_focus(self.last_focus.get());
+                result
+            }
+            // While a dialog is open, the menu bar neither opens nor reacts to the pointer.
+            WM_NCHITTEST if self.has_modal() => {
+                match DefWindowProcW(hwnd, msg, wparam, lparam) as u32 {
+                    HTMENU => HTBORDER as LRESULT,
+                    other => other as i32 as LRESULT,
+                }
+            }
+            WM_NCLBUTTONDOWN if self.has_modal() && wparam == HTBORDER as WPARAM => {
+                self.on_menu_click_in_dialog(lparam);
+                0
+            }
+            WM_SYSCOMMAND
+                if self.has_modal()
+                    && wparam as u32 & 0xFFF0 == SC_KEYMENU
+                    && lparam != ' ' as LPARAM =>
+            {
+                0
+            }
             WM_DRAWITEM => {
                 self.on_draw_item(&*(lparam as *const DRAWITEMSTRUCT));
                 1
@@ -1004,7 +1053,9 @@ impl WindowState {
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             theme::WM_UAHDRAWMENU | theme::WM_UAHDRAWMENUITEM => {
-                if theme::paint_menu_bar(&self.theme, &self.gfx, hwnd, msg, lparam) {
+                let (dialog, marked) = (self.has_modal(), self.marked_menu.get());
+                let (theme, gfx) = (&self.theme, &self.gfx);
+                if theme::paint_menu_bar(theme, gfx, hwnd, dialog, marked, msg, lparam) {
                     0
                 } else {
                     DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -1045,16 +1096,47 @@ impl WindowState {
         }
     }
 
+    unsafe fn on_menu_click_in_dialog(&self, lparam: LPARAM) {
+        let (hwnd, at) = (
+            self.hwnd.get(),
+            POINT {
+                x: i32::from(lparam as i16),
+                y: i32::from((lparam >> 16) as i16),
+            },
+        );
+        let position = MenuItemFromPoint(hwnd, GetMenu(hwnd), at);
+        if let (Some(card), Ok(position)) = (self.top_card(), usize::try_from(position)) {
+            SendMessageW(card, modal::WM_OUTSIDE_CLICK, position + 1, 0);
+        }
+    }
+
     unsafe fn on_close(&self) {
         let hwnd = self.hwnd.get();
+        if self.asking_to_exit.get() && self.busy.get() {
+            return;
+        }
+        // Each open dialog closes without an action. The code that opened it continues first.
+        if let Some(card) = self.top_card() {
+            PostMessageW(card, WM_CLOSE, 0, 0);
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            return;
+        }
         if self.busy.get() {
-            let text = if self.deleting.get() {
-                "A cleanup, disk shrink, or update is running.\n\nStop it and exit? wgd closes after the current step has ended and paused services run again."
+            let (text, accept) = if self.deleting.get() {
+                (
+                    "A cleanup, disk shrink, or update is running. If you stop it, wgd closes after the current step has ended and paused services run again.",
+                    "Stop and exit",
+                )
             } else {
-                "An operation is currently running in the background.\n\nExit anyway?"
+                ("wgd is still working.", "Exit anyway")
             };
-            let flags = MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2;
-            if message_box(hwnd, text, "Operation in Progress", flags) != IDYES {
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            }
+            self.asking_to_exit.set(true);
+            let exit = self.confirm("Exit wgd?", text, Tone::Question, accept);
+            self.asking_to_exit.set(false);
+            if !exit {
                 return;
             }
             // Checked after the message box, because it pumps messages. Exiting during a deletion
@@ -1144,12 +1226,8 @@ impl WindowState {
             Err(e) => {
                 let text = format!("The ignore list cannot be loaded: {e}");
                 self.log(&text);
-                message_box(
-                    self.hwnd.get(),
-                    &format!("{text}\n\nRepair or delete the file, then try again."),
-                    "Ignore List",
-                    MB_OK | MB_ICONWARNING,
-                );
+                let text = format!("{text}\n\nRepair or delete the file, then try again.");
+                self.tell("Ignore List", &text, Tone::Warning);
                 false
             }
         }
@@ -1200,7 +1278,7 @@ impl WindowState {
             )
         };
         let push = |text: &str, id: usize| make("BUTTON", text, WS_TABSTOP, id);
-        let combo_style = WS_TABSTOP | WS_VSCROLL;
+        let combo_style = WS_TABSTOP | (CBS_OWNERDRAWFIXED | CBS_HASSTRINGS) as u32;
         let owner_drawn = |id: usize| make("STATIC", "", SS_OWNERDRAW, id);
         let admin_label = if self.ctx.is_elevated {
             "Administrator"
@@ -1313,13 +1391,17 @@ impl WindowState {
         ];
         fill_combo(c.cmb_radar, roots.iter().map(String::as_str));
         self.fill_filter_list();
-        custom_draw::install_filter_style(
-            c.edt_filter,
-            custom_draw::HeaderStyle {
-                gfx: &self.gfx,
-                theme: &self.theme,
-            },
-        );
+        let style = custom_draw::HeaderStyle {
+            gfx: &self.gfx,
+            theme: &self.theme,
+        };
+        custom_draw::install_filter_style(c.edt_filter, style);
+        for combo in [c.cmb_filter, c.cmb_radar] {
+            dropdown::install(combo, style);
+        }
+        for control in [c.listview, self.tree.tree(), c.log] {
+            scroll::install(control, style, |palette| palette.surface);
+        }
 
         let ex_style =
             LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_INFOTIP;
@@ -1353,13 +1435,7 @@ impl WindowState {
             );
         }
         custom_draw::install_row_images(c.listview, self.dpi.get());
-        custom_draw::install_header_style(
-            c.listview,
-            custom_draw::HeaderStyle {
-                gfx: &self.gfx,
-                theme: &self.theme,
-            },
-        );
+        custom_draw::install_header_style(c.listview, style);
         // The default limit of 32 KB also applies to appended log lines.
         SendMessageW(c.log, EM_SETLIMITTEXT, 0x7FFF_FFFE, 0);
     }
@@ -1501,7 +1577,7 @@ impl WindowState {
         let top = px(4);
         let bar_h = px(32);
         let mut x = margin - px(8);
-        for (control, w) in [(c.view_clean, 86), (c.view_map, 88)] {
+        for (control, w) in [(c.view_clean, 86), (c.view_map, 82)] {
             place(control, x, top, px(w), bar_h);
             x += px(w);
         }
@@ -1565,7 +1641,7 @@ impl WindowState {
             place(c.btn_map_up, margin, tools_y, up_w, row_h);
             let combo_x = margin + up_w + gap;
             let combo_w = (inner_w - up_w - measure_w - 2 * gap).clamp(px(120), px(460));
-            place_combo(c.cmb_radar, combo_x, tools_y, combo_w, row_h, px(180));
+            dropdown::place_combo(c.cmb_radar, combo_x, tools_y, combo_w, row_h);
             // Resizing an editable combo box selects its whole text.
             SendMessageW(c.cmb_radar, CB_SETEDITSEL, 0, 0);
             let measure_x = combo_x + combo_w + gap;
@@ -1592,7 +1668,8 @@ impl WindowState {
         let edit_w = (filter_w - kind_w).min(px(360));
         place(c.edt_filter, margin, tools_y, edit_w, row_h);
         let kind_x = margin + edit_w + gap;
-        place_combo(c.cmb_filter, kind_x, tools_y, kind_w, row_h, px(420));
+        dropdown::place_combo(c.cmb_filter, kind_x, tools_y, kind_w, row_h);
+        SendMessageW(c.cmb_filter, CB_SETDROPPEDWIDTH, px(240) as WPARAM, 0);
         let select_x = margin + list_w - select_w;
         place(c.btn_select, select_x, tools_y, select_w, row_h);
         place(c.listview, margin, content_y, list_w, content_h);
@@ -1906,6 +1983,7 @@ impl WindowState {
                 self.summary.draw(dis, &self.gfx, &self.theme, compact);
             }
             IDC_PROGRESS => self.draw_progress(dis),
+            IDC_CMB_FILTER | IDC_CMB_RADAR => dropdown::draw_row(dis, &self.gfx, &self.theme),
             IDC_ACTIVITY => label(None, Align::Left),
             IDC_BLOCKLIST => label(Some(icon::LOCK), Align::Left),
             _ => {}
@@ -2067,6 +2145,10 @@ impl WindowState {
         self.theme.apply(hwnd);
         // A theme change restores the default images of the list.
         custom_draw::install_row_images(self.controls().listview, self.dpi.get());
+        self.place_modals();
+        if let Some(card) = self.top_card() {
+            SendMessageW(card, WM_THEMECHANGED, 0, 0);
+        }
     }
 
     /// The user changed the theme, the contrast, or the colors of Windows.
@@ -2286,12 +2368,7 @@ impl WindowState {
             self.enumeration_engine,
             self.state_dir.display()
         );
-        message_box(
-            self.hwnd.get(),
-            &text,
-            "About wgd",
-            MB_OK | MB_ICONINFORMATION,
-        );
+        self.tell("About wgd", &text, Tone::Info);
     }
 
     unsafe fn on_notify(&self, lparam: LPARAM) -> LRESULT {
@@ -2779,7 +2856,7 @@ impl WindowState {
                 root.display()
             );
             self.log(&text.replace("\n\n", " "));
-            message_box(self.hwnd.get(), &text, "Disk Map", MB_OK | MB_ICONWARNING);
+            self.tell("Disk Map", &text, Tone::Warning);
             return;
         }
         if !self.reload_ignore_list() {
@@ -2908,7 +2985,6 @@ impl WindowState {
         if self.busy.get() {
             return;
         }
-        let hwnd = self.hwnd.get();
         // Checked rows hidden by the filter are included; the confirmation says so.
         let mut items: Vec<ScanItem> = self
             .rows
@@ -2922,12 +2998,8 @@ impl WindowState {
             })
             .collect();
         if items.is_empty() {
-            message_box(
-                hwnd,
-                "No cleanable items are checked.\n\nRun [Scan] first and check one or more items.",
-                "Nothing Selected",
-                MB_OK | MB_ICONINFORMATION,
-            );
+            let text = "Run Scan first, and then check one or more items in the list.";
+            self.tell("Nothing is checked", text, Tone::Info);
             return;
         }
 
@@ -3031,17 +3103,12 @@ impl WindowState {
             return true;
         }
         let prompt = format!(
-            "{} selected item(s) require Administrator privileges:\n\n- {}\n\nClick [Yes] to skip them and continue with non-admin items, or [No] to cancel (then click [Restart as Admin]).",
+            "{} selected item(s) require Administrator privileges:\n\n- {}\n\nYou can skip them and continue with the other items. To include them, cancel and click Restart as Admin.",
             names.len(),
             names.join("\n- ")
         );
-        if message_box(
-            self.hwnd.get(),
-            &prompt,
-            "Administrator Privileges Required",
-            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
-        ) != IDYES
-        {
+        let title = "Administrator privileges required";
+        if !self.confirm(title, &prompt, Tone::Question, "Skip them and continue") {
             self.log("Clean canceled. Click [Restart as Admin] to include admin-only items.");
             return false;
         }
@@ -3066,7 +3133,7 @@ impl WindowState {
             }
         }
         let mut prompt = format!(
-            "Permanently delete {} selected item(s) (est. {})?\n\nThis BYPASSES the Recycle Bin and cannot be undone.",
+            "{} selected item(s), about {}.\n\nThis BYPASSES the Recycle Bin and cannot be undone.",
             items.len(),
             format_bytes(total_bytes)
         );
@@ -3081,12 +3148,8 @@ impl WindowState {
                 processes.join(", ")
             ));
         }
-        let confirmed = message_box(
-            self.hwnd.get(),
-            &prompt,
-            "Confirm Permanent Deletion",
-            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
-        ) == IDYES;
+        let title = "Delete permanently?";
+        let confirmed = self.confirm(title, &prompt, Tone::Warning, "Delete permanently");
         if !confirmed {
             self.log("Clean canceled by user.");
         }
@@ -3105,12 +3168,8 @@ impl WindowState {
                 item.opt_in_labels.join("; ")
             ));
         }
-        let confirmed = message_box(
-            self.hwnd.get(),
-            &warning,
-            "Data Loss Warning - Personal Data",
-            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
-        ) == IDYES;
+        let title = "Delete personal data?";
+        let confirmed = self.confirm(title, &warning, Tone::Warning, "Delete personal data");
         if !confirmed {
             self.log("Clean canceled. Nothing was deleted.");
         }
@@ -3200,8 +3259,6 @@ impl WindowState {
         if self.busy.get() {
             return;
         }
-        let hwnd = self.hwnd.get();
-        let question = MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2;
         let dry_run = self.is_dry_run();
         let mode_note = if dry_run {
             "Mode: DRY RUN is on — commands will only be printed to the log and wsl.exe will NOT be executed."
@@ -3217,19 +3274,28 @@ impl WindowState {
              .vhdx virtual disks, ~/.claude/projects, ~/.codex/sessions, and tesis are NEVER touched.\n\n\
              {mode_note}"
         );
-        if message_box(hwnd, &prompt, "Opt-In WSL Cache Cleanup", question) != IDYES {
+        let title = "Opt-In WSL Cache Cleanup";
+        let accept = if dry_run {
+            "Show the commands"
+        } else {
+            "Clean caches"
+        };
+        if !self.confirm(title, &prompt, Tone::Question, accept) {
             self.log("WSL cleanup canceled by user.");
             return;
         }
-        let clean_root_maintenance = message_box(
-            hwnd,
-            "Also include optional WSL root maintenance?\n\n\
-             Command:\n\
-             wsl -u root -- journalctl --vacuum-size=50M && apt-get clean\n\n\
-             Click [No] to run user-cache cleanup only.",
-            "Optional WSL Root Maintenance",
-            question,
-        ) == IDYES;
+        let clean_root_maintenance = match self.ask(
+            "Include root maintenance?",
+            "wgd can also run this command in WSL. It removes old system logs and downloaded packages:\n\n\
+             wsl -u root -- journalctl --vacuum-size=50M && apt-get clean",
+            Tone::Question,
+            "Include it",
+            "Only the caches",
+        ) {
+            Answer::Accepted => true,
+            Answer::Declined => false,
+            Answer::Dismissed => return self.log("WSL cleanup canceled by user."),
+        };
         // The confirmations pump messages, so another operation could have started.
         if self.busy.get() {
             return;

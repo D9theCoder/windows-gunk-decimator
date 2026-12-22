@@ -6,12 +6,9 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::thread;
 
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    IDYES, MB_DEFBUTTON2, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNO,
-};
-
 use super::dialogs::{button, Body, Dialog};
-use super::win::{copy_to_clipboard, message_box, open_url};
+use super::modal::Tone;
+use super::win::{copy_to_clipboard, open_url};
 use super::{Progress, UiEvent, WindowState};
 use crate::core::http::{Download, WinHttp};
 use crate::core::system::UserState;
@@ -84,12 +81,12 @@ pub unsafe fn on_checked(
         Ok(None) if manual => {
             let text = format!("wgd {} is the newest version.", env!("CARGO_PKG_VERSION"));
             state.log(&text);
-            message_box(hwnd, &text, TITLE, MB_OK | MB_ICONINFORMATION);
+            state.tell(TITLE, &text, Tone::Info);
         }
         Err(e) if manual => {
             state.log(&format!("Update check: {e}."));
-            let text = format!("{e}.\n\nOpen the release page in your browser?");
-            if message_box(hwnd, &text, TITLE, MB_YESNO | MB_ICONWARNING) == IDYES {
+            let text = format!("{e}.\n\nYou can also get the new version on the release page.");
+            if state.confirm(TITLE, &text, Tone::Question, "Open release page") {
                 open_url(hwnd, RELEASES_PAGE);
             }
         }
@@ -133,7 +130,6 @@ pub unsafe fn show_update(state: &WindowState) {
         state,
         title: "Update wgd".to_string(),
         size: (680, 460),
-        header_lines: 2,
         has_combo: false,
         check_box: Some((
             IDD_AUTO_CHECK,
@@ -163,6 +159,7 @@ pub unsafe fn show_update(state: &WindowState) {
             _ => open_url(d.window(), RELEASES_PAGE),
         }),
         hwnd: Cell::new(null_mut()),
+        body_frame: Cell::default(),
     };
     dialog.run();
     if confirmed.get() {
@@ -221,10 +218,9 @@ pub unsafe fn on_finished(state: &WindowState, result: Result<(), String>) {
         Ok(()) => state.close_pending.set(true),
         Err(e) => {
             state.log(&format!("wgd was not updated. {e}."));
-            let text =
-                format!("wgd was not updated. {e}.\n\nOpen the release page in your browser?");
-            let flags = MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2;
-            if message_box(state.hwnd.get(), &text, "Update wgd", flags) == IDYES {
+            let text = format!("{e}.\n\nYou can also get the new version on the release page.");
+            let title = "wgd was not updated";
+            if state.confirm(title, &text, Tone::Question, "Open release page") {
                 open_url(state.hwnd.get(), RELEASES_PAGE);
             }
         }

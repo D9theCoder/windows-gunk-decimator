@@ -7,8 +7,9 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleBitmap, CreateCompatibleDC, CreateSolidBrush, DeleteDC, DeleteObject,
     DrawTextW, ExcludeClipRect, FillRect, GetDC, GetWindowDC, InvalidateRect, OffsetRect,
-    ReleaseDC, SelectObject, SetBkMode, SetTextColor, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
-    DT_SINGLELINE, DT_VCENTER, HFONT, TRANSPARENT,
+    RedrawWindow, ReleaseDC, SelectObject, SetBkMode, SetTextColor, DT_END_ELLIPSIS, DT_LEFT,
+    DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HFONT, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE,
+    TRANSPARENT,
 };
 use windows_sys::Win32::UI::Controls::{
     ImageList_AddMasked, ImageList_Create, ImageList_Destroy, BST_CHECKED, CDDS_ITEMPREPAINT,
@@ -53,16 +54,27 @@ pub mod icon {
     pub const CHEVRON_UP: char = '\u{E70E}';
     pub const CHEVRON_RIGHT: char = '\u{E76C}';
     pub const DOWNLOAD: char = '\u{E896}';
+    pub const HELP: char = '\u{E897}';
+    pub const INFO: char = '\u{E946}';
+    pub const WARNING: char = '\u{E7BA}';
 }
 
 pub unsafe fn redraw(hwnd: HWND) {
     InvalidateRect(hwnd, null(), 0);
 }
 
+/// Draws `hwnd` and its controls again, with the background.
+pub unsafe fn redraw_all(hwnd: HWND) {
+    const FLAGS: u32 = RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN;
+    RedrawWindow(hwnd, null(), null_mut(), FLAGS);
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ButtonKind {
     /// The next step. Only one button on the screen has this look.
     Primary,
+    /// The next step deletes files or stops something.
+    Caution,
     Normal,
     /// No frame until the pointer is on it.
     Quiet,
@@ -173,16 +185,21 @@ fn paint_button(
                 text_color = faded(palette.muted, 1.0);
             }
         }
-        ButtonKind::Primary if enabled => {
+        ButtonKind::Primary | ButtonKind::Caution if enabled => {
+            let (fill, on_fill) = if look.kind == ButtonKind::Primary {
+                (palette.safe, palette.on_safe)
+            } else {
+                (palette.review, palette.on_review)
+            };
             let shade = match (state.pressed, state.hot) {
-                (true, _) => mix(palette.safe, palette.text, 0.18),
-                (_, true) => mix(palette.safe, palette.text, 0.09),
-                _ => palette.safe,
+                (true, _) => mix(fill, palette.text, 0.18),
+                (_, true) => mix(fill, palette.text, 0.09),
+                _ => fill,
             };
             p.fill_round(body, radius, shade);
-            text_color = faded(palette.on_safe, 1.0);
+            text_color = faded(on_fill, 1.0);
         }
-        ButtonKind::Primary | ButtonKind::Normal => {
+        ButtonKind::Primary | ButtonKind::Caution | ButtonKind::Normal => {
             let alpha = match (enabled, state.pressed, state.hot) {
                 (false, ..) => 0.08,
                 (_, true, _) => 0.36,
@@ -199,7 +216,7 @@ fn paint_button(
         }
     }
 
-    let font = if state.checked || look.kind == ButtonKind::Primary {
+    let font = if state.checked || matches!(look.kind, ButtonKind::Primary | ButtonKind::Caution) {
         scale.strong()
     } else {
         scale.body()
@@ -713,7 +730,8 @@ unsafe extern "system" fn filter_subclass(
     result
 }
 
-/// What the header subclass needs. Both values must outlive the window.
+/// What a control needs to draw itself. Both values must outlive the window.
+#[derive(Clone, Copy)]
 pub struct HeaderStyle {
     pub gfx: *const Graphics,
     pub theme: *const Theme,

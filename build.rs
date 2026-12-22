@@ -54,14 +54,15 @@ fn main() {
     let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
 
     if target_os == "windows" && target_env == "msvc" {
-        println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
+        // Also for the tests, so that they use the same controls and window features as wgd.exe.
+        println!("cargo:rustc-link-arg=/MANIFEST:EMBED");
+        println!(
+            "cargo:rustc-link-arg=/MANIFESTINPUT:{}",
+            manifest_path.display()
+        );
         // Loads imported DLLs from System32 only. wgd may run elevated from a user-writable folder,
         // where the default search order would load a planted winhttp.dll or d2d1.dll.
         println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
-        println!(
-            "cargo:rustc-link-arg-bins=/MANIFESTINPUT:{}",
-            manifest_path.display()
-        );
 
         if rc_path.is_file() && icon_path.is_file() {
             if let Some(rc_exe) = find_rc_exe() {

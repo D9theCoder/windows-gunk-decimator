@@ -1,4 +1,4 @@
-//! Native modal dialogs: rule audit/import, ignore list, cleanup history, WSL disk shrinker.
+//! Dialogs with one large body: rule audit/import, ignore list, cleanup history, WSL disk shrinker.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
@@ -7,45 +7,47 @@ use std::ptr::{null, null_mut};
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{UpdateWindow, HDC};
+use windows_sys::Win32::Graphics::Gdi::HDC;
 use windows_sys::Win32::System::Com::{
     CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED,
 };
 use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
 use windows_sys::Win32::System::SystemServices::SS_NOPREFIX;
-use windows_sys::Win32::UI::Controls::Dialogs::{
-    OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST,
-    OPENFILENAMEW,
+use windows_sys::Win32::UI::Controls::{
+    Dialogs::{
+        OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST,
+        OPENFILENAMEW,
+    },
+    DRAWITEMSTRUCT,
 };
 use windows_sys::Win32::UI::Controls::{EM_SETLIMITTEXT, NMCUSTOMDRAW, NMHDR, NM_CUSTOMDRAW};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::UI::Shell::{
     SHBrowseForFolderW, SHGetPathFromIDListW, BIF_NEWDIALOGSTYLE, BIF_NONEWFOLDERBUTTON,
     BIF_RETURNONLYFSDIRS, BROWSEINFOW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GetClientRect, GetDlgItem, GetMessageW, GetWindowLongPtrW, GetWindowRect, IsDialogMessageW,
-    LoadCursorW, PostQuitMessage, RegisterClassExW, SendMessageW, SetWindowLongPtrW, ShowWindow,
-    TranslateMessage, BM_SETCHECK, BS_AUTOCHECKBOX, CBN_SELCHANGE, CBS_DROPDOWNLIST, CB_ADDSTRING,
-    CB_GETCURSEL, CB_SETCURSEL, CREATESTRUCTW, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY,
-    GWLP_USERDATA, IDCANCEL, IDC_ARROW, IDYES, LBS_EXTENDEDSEL, LBS_NOINTEGRALHEIGHT, LB_ADDSTRING,
-    LB_GETSELCOUNT, LB_GETSELITEMS, LB_RESETCONTENT, LB_SETHORIZONTALEXTENT, MB_DEFBUTTON2,
-    MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNO, MINMAXINFO, MSG, SW_SHOW, WM_CLOSE,
-    WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC,
-    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_NCDESTROY, WM_NOTIFY, WM_SIZE, WNDCLASSEXW, WS_BORDER,
-    WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_DLGMODALFRAME, WS_HSCROLL, WS_POPUP, WS_SYSMENU,
-    WS_TABSTOP, WS_THICKFRAME, WS_VISIBLE, WS_VSCROLL,
+    DefWindowProcW, DestroyWindow, GetClientRect, GetDlgItem, GetWindowLongPtrW, SendMessageW,
+    SetWindowLongPtrW, BM_SETCHECK, BS_AUTOCHECKBOX, CBN_SELCHANGE, CBS_DROPDOWNLIST,
+    CBS_HASSTRINGS, CBS_OWNERDRAWFIXED, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CREATESTRUCTW,
+    DM_GETDEFID, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, GWLP_USERDATA, IDCANCEL,
+    LBS_EXTENDEDSEL, LBS_HASSTRINGS, LBS_NOINTEGRALHEIGHT, LBS_OWNERDRAWFIXED, LB_ADDSTRING,
+    LB_GETSELCOUNT, LB_GETSELITEMS, LB_RESETCONTENT, LB_SETHORIZONTALEXTENT, WM_CLOSE, WM_COMMAND,
+    WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DRAWITEM,
+    WM_ERASEBKGND, WM_NCDESTROY, WM_NOTIFY, WM_SIZE, WS_CHILD, WS_HSCROLL, WS_TABSTOP, WS_VISIBLE,
+    WS_VSCROLL,
 };
 
-use super::custom_draw::{self, look, ButtonKind};
+use super::custom_draw::{self, look, ButtonKind, HeaderStyle};
+use super::gfx::{Align, Rect, Scale};
+use super::modal::{self, title_font, CardPlace, Tone, WM_CARD_PLACE};
 use super::tree::group_digits;
 use super::updater::IDD_UPDATE;
 use super::win::{
-    copy_to_clipboard, create_control, fit_into, instance, load_system_dll, message_box,
-    open_folder, place, scale, set_text, to_wide, work_area, RawProc,
+    copy_to_clipboard, create_control, load_system_dll, measure_text, open_folder, place, scale,
+    set_text, to_wide, window_text, RawProc,
 };
-use super::WindowState;
+use super::{dropdown, scroll, WindowState};
 use crate::core::diagnostics::{
     audit_rules_toml, generate_wsl_repack_guide, load_cleanup_history, CleanupHistoryEntry,
     RuleAuditReport, WslRepackGuide,
@@ -80,8 +82,7 @@ const IDD_CLOSE: usize = IDCANCEL as usize;
 /// Buttons that do what the dialog was opened for.
 const PRIMARY_BUTTONS: [usize; 4] = [IDD_INSTALL, IDD_SAVE_RULE, IDD_SHRINK, IDD_UPDATE];
 
-const MIN_DIALOG_WIDTH: i32 = 560;
-const MIN_DIALOG_HEIGHT: i32 = 320;
+const TITLE_HEIGHT: i32 = 28;
 const MAX_RULE_PACK_BYTES: u64 = 1024 * 1024;
 const MAX_HISTORY_ENTRIES: usize = 200;
 const MAX_TEXT_LENGTH: WPARAM = 0x7FFF_FFFE;
@@ -109,7 +110,6 @@ pub(super) struct Dialog<'a> {
     pub state: &'a WindowState,
     pub title: String,
     pub size: (i32, i32),
-    pub header_lines: i32,
     pub has_combo: bool,
     /// Control id, label, and first state.
     pub check_box: Option<(usize, &'static str, bool)>,
@@ -120,6 +120,8 @@ pub(super) struct Dialog<'a> {
     /// Receives control ids. Combo boxes report only a changed selection.
     pub on_command: Box<dyn Fn(&Dialog, usize) + 'a>,
     pub hwnd: Cell<HWND>,
+    /// Place of the frame around the body.
+    pub body_frame: Cell<RECT>,
 }
 
 impl Dialog<'_> {
@@ -137,6 +139,7 @@ impl Dialog<'_> {
 
     pub unsafe fn set_header(&self, text: &str) {
         set_text(self.item(IDD_HEADER), &edit_lines(text));
+        self.refresh_layout();
     }
 
     pub unsafe fn set_body(&self, text: &str) {
@@ -178,7 +181,7 @@ impl Dialog<'_> {
 
     unsafe fn warn(&self, text: &str) {
         self.state.log(text);
-        message_box(self.hwnd.get(), text, "wgd", MB_OK | MB_ICONWARNING);
+        self.state.tell(&self.title, text, Tone::Warning);
     }
 
     unsafe fn open_state_folder(&self) {
@@ -197,29 +200,33 @@ impl Dialog<'_> {
         let hwnd = self.hwnd.get();
         let font = self.state.font.get();
         let base = WS_CHILD | WS_VISIBLE;
+        let style = HeaderStyle {
+            gfx: &self.state.gfx,
+            theme: &self.state.theme,
+        };
         create_control("STATIC", "", base | SS_NOPREFIX, hwnd, IDD_HEADER, font);
         if self.has_combo {
-            create_control(
-                "COMBOBOX",
-                "",
-                base | WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32,
-                hwnd,
-                IDD_COMBO,
-                font,
-            );
+            let combo_style = (CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS) as u32;
+            let combo_style = base | WS_TABSTOP | combo_style;
+            let combo = create_control("COMBOBOX", "", combo_style, hwnd, IDD_COMBO, font);
+            dropdown::install(combo, style);
         }
-        let body_base = base | WS_TABSTOP | WS_BORDER | WS_VSCROLL;
-        match self.body {
+        let body_base = base | WS_TABSTOP | WS_VSCROLL;
+        let body = match self.body {
             Body::Text => {
-                let style = (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32;
-                let edit = create_control("EDIT", "", body_base | style, hwnd, IDD_BODY, font);
+                let edit_style = body_base | (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32;
+                let edit = create_control("EDIT", "", edit_style, hwnd, IDD_BODY, font);
                 SendMessageW(edit, EM_SETLIMITTEXT, MAX_TEXT_LENGTH, 0);
+                edit
             }
             Body::List => {
-                let style = WS_HSCROLL | (LBS_EXTENDEDSEL | LBS_NOINTEGRALHEIGHT) as u32;
-                create_control("LISTBOX", "", body_base | style, hwnd, IDD_BODY, font);
+                let list_style =
+                    LBS_EXTENDEDSEL | LBS_NOINTEGRALHEIGHT | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS;
+                let list_style = body_base | WS_HSCROLL | list_style as u32;
+                create_control("LISTBOX", "", list_style, hwnd, IDD_BODY, font)
             }
-        }
+        };
+        scroll::install(body, style, |palette| palette.surface);
         if let Some((id, label, on)) = self.check_box {
             let style = base | WS_TABSTOP | BS_AUTOCHECKBOX as u32;
             let check = create_control("BUTTON", label, style, hwnd, id, font);
@@ -231,112 +238,107 @@ impl Dialog<'_> {
         create_control("BUTTON", "Close", base | WS_TABSTOP, hwnd, IDD_CLOSE, font);
     }
 
+    fn px(&self, value: i32) -> i32 {
+        scale(value, self.state.dpi.get())
+    }
+
     unsafe fn layout(&self) {
         let mut rc: RECT = std::mem::zeroed();
         GetClientRect(self.hwnd.get(), &mut rc);
-        let px = |v: i32| scale(v, self.state.dpi.get());
-        let (margin, gap) = (px(16), px(8));
+        let px = |v: i32| self.px(v);
+        let (margin, gap) = (px(18), px(8));
         let inner_w = rc.right - 2 * margin;
 
-        let mut y = margin;
-        let header_h = px(18) * self.header_lines;
-        place(self.item(IDD_HEADER), margin, y, inner_w, header_h);
-        y += header_h + gap;
+        let mut y = margin + px(TITLE_HEIGHT) + px(6);
+        let header = self.item(IDD_HEADER);
+        let header_text = window_text(header);
+        let header_h = if header_text.is_empty() {
+            0
+        } else {
+            measure_text(self.state.font.get(), &header_text, inner_w).1
+        };
+        place(header, margin, y, inner_w, header_h);
+        if header_h > 0 {
+            y += header_h + px(12);
+        }
         if self.has_combo {
-            place(self.item(IDD_COMBO), margin, y, inner_w, px(200));
-            y += px(26) + gap;
+            dropdown::place_combo(self.item(IDD_COMBO), margin, y, inner_w, px(30));
+            y += px(30) + gap;
         }
 
         let button_h = px(32);
         let button_y = rc.bottom - margin - button_h;
-        let mut body_end = button_y - px(12);
+        let mut body_end = button_y - px(14);
         if let Some((id, ..)) = self.check_box {
             body_end -= button_h;
-            place(
-                self.item(id),
-                margin - px(4),
-                body_end + px(4),
-                inner_w,
-                button_h,
-            );
-            body_end -= px(4);
+            let check_y = body_end + px(6);
+            place(self.item(id), margin - px(4), check_y, inner_w, button_h);
         }
-        place(
-            self.item(IDD_BODY),
-            margin,
-            y,
-            inner_w,
-            (body_end - y).max(px(40)),
-        );
+        let body_h = (body_end - y).max(px(40));
+        let body = self.item(IDD_BODY);
+        let padding = match self.body {
+            Body::List => {
+                dropdown::set_row_height(body);
+                (px(1), px(6))
+            }
+            Body::Text => (px(12), px(10)),
+        };
+        let (dx, dy) = padding;
+        // The scroll bar stays near the right edge of the frame.
+        let body_w = inner_w - dx - px(2);
+        place(body, margin + dx, y + dy, body_w, (body_h - 2 * dy).max(0));
+        self.body_frame.set(RECT {
+            left: margin,
+            top: y,
+            right: margin + inner_w,
+            bottom: y + body_h,
+        });
         let mut x = margin;
         for b in &self.buttons {
             place(self.item(b.id), x, button_y, px(b.width), button_h);
             x += px(b.width) + gap;
         }
         let close_w = px(88);
-        place(
-            self.item(IDD_CLOSE),
-            rc.right - margin - close_w,
-            button_y,
-            close_w,
-            button_h,
-        );
+        let close_x = rc.right - margin - close_w;
+        place(self.item(IDD_CLOSE), close_x, button_y, close_w, button_h);
     }
 
-    /// Shows the dialog and returns after it is closed. The owner is disabled meanwhile, but its
-    /// worker events are still processed by the nested message loop.
-    pub unsafe fn run(self) {
-        register_class();
-        let owner = self.state.hwnd.get();
-        let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_CLIPCHILDREN;
-        let bounds = centered_bounds(owner, self.size, self.state.dpi.get(), style);
-        let class = to_wide(DIALOG_CLASS);
-        let title = to_wide(&self.title);
-        let hwnd = CreateWindowExW(
-            WS_EX_DLGMODALFRAME,
-            class.as_ptr(),
-            title.as_ptr(),
-            style,
-            bounds.left,
-            bounds.top,
-            bounds.right - bounds.left,
-            bounds.bottom - bounds.top,
-            owner,
-            null_mut(),
-            instance(),
-            (&raw const self).cast(),
-        );
-        if hwnd.is_null() {
-            self.state
-                .log(&format!("Could not open dialog: {}", self.title));
-            return;
-        }
-        self.state.theme.apply(hwnd);
-        EnableWindow(owner, 0);
-        ShowWindow(hwnd, SW_SHOW);
-        // Paints now, so that a dark dialog does not start with a white flash.
-        UpdateWindow(hwnd);
-        SetFocus(self.item(IDD_CLOSE));
+    unsafe fn refresh_layout(&self) {
+        self.layout();
+        custom_draw::redraw_all(self.hwnd.get());
+    }
 
-        let mut msg: MSG = std::mem::zeroed();
-        while !self.hwnd.get().is_null() {
-            match GetMessageW(&mut msg, null_mut(), 0, 0) {
-                0 => {
-                    // The quit message belongs to the main loop.
-                    PostQuitMessage(msg.wParam as i32);
-                    break;
-                }
-                -1 => break,
-                _ => {}
-            }
-            if IsDialogMessageW(self.hwnd.get(), &msg) == 0 {
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-        }
-        if !self.hwnd.get().is_null() {
-            self.close();
-        }
+    unsafe fn paint(&self, hdc: HDC) {
+        let mut rc: RECT = std::mem::zeroed();
+        GetClientRect(self.hwnd.get(), &mut rc);
+        let palette = self.state.theme.palette();
+        let scale = Scale::of(self.state.dpi.get());
+        let background = palette.window;
+        self.state
+            .gfx
+            .paint(hdc, &rc, Some(background), background, &|p| {
+                let margin = scale.px(18.0);
+                let width = rc.right as f32 - 2.0 * margin;
+                let title = Rect::new(margin, margin, width, scale.px(TITLE_HEIGHT as f32));
+                p.text(
+                    &self.title,
+                    title,
+                    title_font(scale),
+                    Align::Left,
+                    palette.text,
+                );
+                let frame = Rect::of(&self.body_frame.get());
+                p.fill_round(frame, scale.px(6.0), palette.surface);
+                p.stroke_round(frame, scale.px(6.0), 1.0, palette.line);
+            });
+    }
+
+    /// Shows the dialog and returns after it is closed.
+    pub unsafe fn run(self) {
+        modal::register_class(DIALOG_CLASS, dialog_proc);
+        let data = (&raw const self).cast();
+        let state = self.state;
+        state.run_card(DIALOG_CLASS, &self.title, "", data, &self.hwnd, IDCANCEL);
     }
 
     unsafe fn draw_button(&self, cd: &NMCUSTOMDRAW) -> LRESULT {
@@ -355,41 +357,9 @@ impl Dialog<'_> {
         custom_draw::draw_button(cd, gfx, theme, look(kind, None), background)
     }
 
-    /// Enables the owner before the dialog disappears; otherwise Windows would activate another
-    /// application.
     pub unsafe fn close(&self) {
-        EnableWindow(self.state.hwnd.get(), 1);
         DestroyWindow(self.hwnd.get());
     }
-}
-
-unsafe fn register_class() {
-    let class = to_wide(DIALOG_CLASS);
-    let mut wc: WNDCLASSEXW = std::mem::zeroed();
-    wc.cbSize = size_of::<WNDCLASSEXW>() as u32;
-    wc.lpfnWndProc = Some(dialog_proc);
-    wc.hInstance = instance();
-    wc.hCursor = LoadCursorW(null_mut(), IDC_ARROW);
-    wc.lpszClassName = class.as_ptr();
-    // Fails harmlessly if an earlier dialog already registered the class.
-    RegisterClassExW(&wc);
-}
-
-unsafe fn centered_bounds(owner: HWND, size: (i32, i32), dpi: u32, style: u32) -> RECT {
-    let mut frame = RECT {
-        left: 0,
-        top: 0,
-        right: scale(size.0, dpi),
-        bottom: scale(size.1, dpi),
-    };
-    AdjustWindowRectEx(&mut frame, style, 0, WS_EX_DLGMODALFRAME);
-    let width = frame.right - frame.left;
-    let height = frame.bottom - frame.top;
-    let mut parent: RECT = std::mem::zeroed();
-    GetWindowRect(owner, &mut parent);
-    let left = parent.left + (parent.right - parent.left - width) / 2;
-    let top = parent.top + (parent.bottom - parent.top - height) / 2;
-    fit_into(work_area(owner), left, top, width, height)
 }
 
 unsafe extern "system" fn dialog_proc(
@@ -404,7 +374,6 @@ unsafe extern "system" fn dialog_proc(
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
         dialog.hwnd.set(hwnd);
         dialog.create_controls();
-        dialog.layout();
         (dialog.on_init)(dialog);
         return 0;
     }
@@ -419,11 +388,16 @@ unsafe extern "system" fn dialog_proc(
             dialog.layout();
             0
         }
-        WM_GETMINMAXINFO => {
-            let info = &mut *(lparam as *mut MINMAXINFO);
-            info.ptMinTrackSize.x = scale(MIN_DIALOG_WIDTH, dialog.state.dpi.get());
-            info.ptMinTrackSize.y = scale(MIN_DIALOG_HEIGHT, dialog.state.dpi.get());
+        WM_CARD_PLACE => {
+            let card = &mut *(lparam as *mut CardPlace);
+            card.size = (dialog.px(dialog.size.0), dialog.px(dialog.size.1));
             0
+        }
+        DM_GETDEFID => modal::focused_button(hwnd),
+        WM_DRAWITEM => {
+            let dis = &*(lparam as *const DRAWITEMSTRUCT);
+            dropdown::draw_row(dis, &dialog.state.gfx, &dialog.state.theme);
+            1
         }
         WM_COMMAND => {
             let id = wparam & 0xFFFF;
@@ -444,7 +418,7 @@ unsafe extern "system" fn dialog_proc(
             0
         }
         WM_ERASEBKGND => {
-            dialog.state.theme.erase_window(hwnd, wparam as HDC);
+            dialog.paint(wparam as HDC);
             1
         }
         WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORBTN | WM_CTLCOLORLISTBOX => dialog
@@ -543,12 +517,7 @@ pub unsafe fn import_rule_pack(state: &WindowState) {
         Ok(pack) => show_audit(state, &path.display().to_string(), pack, true),
         Err(e) => {
             state.log(&e);
-            message_box(
-                state.hwnd.get(),
-                &e,
-                "Import Rule Pack",
-                MB_OK | MB_ICONWARNING,
-            );
+            state.tell("Import Rule Pack", &e, Tone::Warning);
         }
     }
 }
@@ -570,12 +539,8 @@ pub unsafe fn create_personal_rule(state: &WindowState, folder: &Path) {
         Ok(draft) => draft,
         Err(e) => {
             state.log(&format!("No personal rule was created. {e}."));
-            message_box(
-                state.hwnd.get(),
-                &format!("{e}.\n\nNo rule was created."),
-                "Create Personal Rule",
-                MB_OK | MB_ICONWARNING,
-            );
+            let text = format!("{e}.\n\nNo rule was created.");
+            state.tell("Create Personal Rule", &text, Tone::Warning);
             return;
         }
     };
@@ -591,7 +556,6 @@ pub unsafe fn create_personal_rule(state: &WindowState, folder: &Path) {
         state,
         title: "Create Personal Rule".to_string(),
         size: (720, 500),
-        header_lines: 3,
         has_combo: false,
         check_box: None,
         body: Body::Text,
@@ -606,8 +570,8 @@ pub unsafe fn create_personal_rule(state: &WindowState, folder: &Path) {
                     "This folder does not look like a cache. It holds:\n\n- {}\n\nSave the rule anyway?",
                     warnings.join("\n- ")
                 );
-                let flags = MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2;
-                if message_box(d.hwnd.get(), &prompt, "Check the Folder", flags) != IDYES {
+                let title = "Check the folder";
+                if !state.confirm(title, &prompt, Tone::Warning, "Save anyway") {
                     return;
                 }
             }
@@ -619,17 +583,13 @@ pub unsafe fn create_personal_rule(state: &WindowState, folder: &Path) {
                         path.display()
                     );
                     state.log(&text);
-                    message_box(
-                        d.hwnd.get(),
-                        &text,
-                        "Personal Rule Saved",
-                        MB_OK | MB_ICONINFORMATION,
-                    );
+                    state.tell("Personal rule saved", &text, Tone::Info);
                 }
                 Err(e) => d.warn(&e),
             }
         }),
         hwnd: Cell::new(null_mut()),
+        body_frame: Cell::default(),
     };
     dialog.run();
 }
@@ -703,7 +663,6 @@ pub(super) unsafe fn show_audit(
         state,
         title: "Rule Pack Audit".to_string(),
         size: (760, 480),
-        header_lines: 3,
         has_combo: false,
         check_box: None,
         body: Body::Text,
@@ -722,17 +681,13 @@ pub(super) unsafe fn show_audit(
                         path.display()
                     );
                     state.log(&text);
-                    message_box(
-                        d.hwnd.get(),
-                        &text,
-                        "Rule Pack Installed",
-                        MB_OK | MB_ICONINFORMATION,
-                    );
+                    state.tell("Rule pack installed", &text, Tone::Info);
                 }
                 Err(e) => d.warn(&e),
             }
         }),
         hwnd: Cell::new(null_mut()),
+        body_frame: Cell::default(),
     };
     dialog.run();
 }
@@ -784,7 +739,6 @@ pub unsafe fn manage_ignore_list(state: &WindowState) {
         state,
         title: "Ignore List & Overrides".to_string(),
         size: (760, 460),
-        header_lines: 3,
         has_combo: false,
         check_box: None,
         body: Body::List,
@@ -810,14 +764,15 @@ pub unsafe fn manage_ignore_list(state: &WindowState) {
             IDD_CLEAR => {
                 let count = d.state.ignore_list.borrow().len();
                 let prompt = format!("Remove all {count} path(s) from the ignore list?");
-                let flags = MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2;
-                if count > 0 && message_box(d.hwnd.get(), &prompt, "Clear All", flags) == IDYES {
+                let state = d.state;
+                if count > 0 && state.confirm("Clear All", &prompt, Tone::Warning, "Remove all") {
                     save_ignore_list(d, HashSet::new(), count);
                 }
             }
             _ => d.open_state_folder(),
         }),
         hwnd: Cell::new(null_mut()),
+        body_frame: Cell::default(),
     };
     dialog.run();
 }
@@ -859,7 +814,6 @@ pub unsafe fn manage_project_folders(state: &WindowState) {
         state,
         title: "Project Folders".to_string(),
         size: (680, 380),
-        header_lines: 3,
         has_combo: false,
         check_box: None,
         body: Body::List,
@@ -871,7 +825,7 @@ pub unsafe fn manage_project_folders(state: &WindowState) {
         on_command: Box::new(|d, id| {
             let mut folders = d.state.project_folders.borrow().clone();
             if id == IDD_ADD_FOLDER {
-                let Some(folder) = pick_folder(d.hwnd.get(), "Choose a folder with projects")
+                let Some(folder) = pick_folder(d.state.hwnd.get(), "Choose a folder with projects")
                 else {
                     return;
                 };
@@ -896,6 +850,7 @@ pub unsafe fn manage_project_folders(state: &WindowState) {
             save_project_folders(d, folders);
         }),
         hwnd: Cell::new(null_mut()),
+        body_frame: Cell::default(),
     };
     dialog.run();
 }
@@ -999,7 +954,6 @@ pub unsafe fn show_history(state: &WindowState) {
         state,
         title: "Cleanup History".to_string(),
         size: (760, 500),
-        header_lines: 2,
         has_combo: false,
         check_box: None,
         body: Body::Text,
@@ -1010,6 +964,7 @@ pub unsafe fn show_history(state: &WindowState) {
         }),
         on_command: Box::new(|d, _| d.open_state_folder()),
         hwnd: Cell::new(null_mut()),
+        body_frame: Cell::default(),
     };
     dialog.run();
 }
@@ -1130,7 +1085,6 @@ pub unsafe fn show_wsl_assistant(state: &WindowState) {
         state,
         title: "Shrink WSL Disk".to_string(),
         size: (780, 560),
-        header_lines: 3,
         has_combo: true,
         check_box: None,
         body: Body::Text,
@@ -1170,7 +1124,7 @@ pub unsafe fn show_wsl_assistant(state: &WindowState) {
             }
             _ => {
                 let filter = [("Virtual disks (*.vhdx)", "*.vhdx")];
-                match pick_file(d.hwnd.get(), "Choose a WSL virtual disk", &filter) {
+                match pick_file(d.state.hwnd.get(), "Choose a WSL virtual disk", &filter) {
                     Ok(Some(path)) => {
                         let disk = WslDiskReport {
                             bytes: file_size_exact(&path).unwrap_or(0),
@@ -1189,6 +1143,7 @@ pub unsafe fn show_wsl_assistant(state: &WindowState) {
             }
         }),
         hwnd: Cell::new(null_mut()),
+        body_frame: Cell::default(),
     };
     dialog.run();
     if confirmed.get() {
@@ -1213,8 +1168,13 @@ unsafe fn confirm_shrink(d: &Dialog, distro: &WslDistro) -> bool {
         distro.name,
         distro.disk.display()
     );
-    let flags = MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2;
-    message_box(d.hwnd.get(), &prompt, "Shrink WSL Disk", flags) == IDYES
+    let accept = if d.state.is_dry_run() {
+        "Show the steps"
+    } else {
+        "Shrink now"
+    };
+    let title = "Shrink WSL Disk";
+    d.state.confirm(title, &prompt, Tone::Warning, accept)
 }
 
 /// A terminal runs every line of a multi-line paste. The command that deletes a distro is

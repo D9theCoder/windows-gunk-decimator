@@ -8,9 +8,10 @@ use windows_sys::Win32::Foundation::{
     GetLastError, GlobalFree, HINSTANCE, HMODULE, HWND, POINT, RECT, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateFontW, GetMonitorInfoW, MonitorFromWindow, ScreenToClient, CLEARTYPE_QUALITY,
-    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, FF_DONTCARE, FW_NORMAL, HFONT,
-    MONITORINFO, MONITOR_DEFAULTTONULL, OUT_DEFAULT_PRECIS,
+    CreateFontW, DrawTextW, GetDC, GetMonitorInfoW, MonitorFromWindow, ReleaseDC, ScreenToClient,
+    SelectObject, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH,
+    DT_CALCRECT, DT_EDITCONTROL, DT_EXPANDTABS, DT_NOPREFIX, DT_WORDBREAK, FF_DONTCARE, FW_NORMAL,
+    HFONT, MONITORINFO, MONITOR_DEFAULTTONULL, OUT_DEFAULT_PRECIS,
 };
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
@@ -19,12 +20,12 @@ use windows_sys::Win32::System::LibraryLoader::{
     GetModuleHandleW, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
 };
 use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows_sys::Win32::UI::Controls::ShowScrollBar;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, GetClassNameW, GetCursorPos, GetWindowRect, GetWindowTextLengthW,
-    GetWindowTextW, MessageBoxW, MoveWindow, SendMessageW, SetWindowTextW, SW_SHOWNORMAL,
-    WM_SETFONT,
+    CreateWindowExW, GetClassNameW, GetCursorPos, GetWindowTextLengthW, GetWindowTextW,
+    MessageBoxW, MoveWindow, SendMessageW, SetWindowTextW, SW_SHOWNORMAL, WM_SETFONT,
 };
 
 const CF_UNICODETEXT: u32 = 13;
@@ -173,6 +174,7 @@ pub unsafe fn class_name(hwnd: HWND) -> String {
     String::from_utf16_lossy(&buf[..len.max(0) as usize])
 }
 
+/// Only for errors before the main window exists. Later messages use `WindowState::tell`.
 pub unsafe fn message_box(owner: HWND, text: &str, title: &str, flags: u32) -> i32 {
     let text = to_wide(text);
     let title = to_wide(title);
@@ -215,13 +217,32 @@ pub unsafe fn cursor_in(hwnd: HWND, at: &mut POINT) {
     ScreenToClient(hwnd, at);
 }
 
-/// Centers a combo box in a row. Its closed height comes from its font, and the height argument of
-/// the control includes the open list.
-pub unsafe fn place_combo(hwnd: HWND, x: i32, y: i32, w: i32, row_h: i32, list_h: i32) {
-    let mut rc: RECT = std::mem::zeroed();
-    GetWindowRect(hwnd, &mut rc);
-    let closed = (rc.bottom - rc.top).clamp(0, row_h);
-    place(hwnd, x, y + (row_h - closed) / 2, w, list_h);
+/// Width and height of `text` with line breaks at `width`. Zero means no limit.
+pub unsafe fn measure_text(font: HFONT, text: &str, width: i32) -> (i32, i32) {
+    if text.is_empty() {
+        return (0, 0);
+    }
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    let mut rc = RECT {
+        left: 0,
+        top: 0,
+        right: width.max(0),
+        bottom: 0,
+    };
+    let mut format = DT_CALCRECT | DT_NOPREFIX | DT_EXPANDTABS;
+    if width > 0 {
+        format |= DT_WORDBREAK | DT_EDITCONTROL;
+    }
+    let hdc = GetDC(null_mut());
+    let old = SelectObject(hdc, font);
+    DrawTextW(hdc, wide.as_ptr(), wide.len() as i32, &mut rc, format);
+    SelectObject(hdc, old);
+    ReleaseDC(null_mut(), hdc);
+    (rc.right, rc.bottom)
+}
+
+pub unsafe fn show_scroll_bar(hwnd: HWND, bar: i32, show: bool) {
+    ShowScrollBar(hwnd, bar, i32::from(show));
 }
 
 pub unsafe fn copy_to_clipboard(owner: HWND, text: &str) -> Result<(), String> {

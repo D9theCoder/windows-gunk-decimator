@@ -129,7 +129,9 @@ Both `windows-sys` and `windows` are official crates from `microsoft/windows-rs`
 | `src/ui/{map,treemap}.rs` | Disk map window and its layout |
 | `src/ui/access.rs` | UI Automation elements for the boxes of the Disk map |
 | `src/ui/updater.rs` | Update notice, dialog, and installation |
-| `src/ui/{custom_draw,dialogs,tree,win}.rs` | Drawing of buttons and list rows, modal dialogs, folder panel, Win32 helpers |
+| `src/ui/modal.rs` | Dialogs inside the main window: dim layer, round card, and all questions and messages |
+| `src/ui/{scroll,dropdown}.rs` | Thin scroll bars over the native ones, and the look of combo boxes and list boxes |
+| `src/ui/{custom_draw,dialogs,tree,win}.rs` | Drawing of buttons and list rows, dialogs with one large body, folder panel, Win32 helpers |
 | `src/ui/tests.rs`, `tests/core_tests.rs` | UI tests and core tests on temporary fixtures |
 | `rules/default_rules.toml` | Embedded rule bank |
 | `build.rs`, `app.manifest`, `wgd.rc`, `assets/wgd.ico` | Application manifest, icon, and the linker flag that loads DLLs only from the system folder |

@@ -1,7 +1,6 @@
 //! Model tests plus a GUI test on an off-screen window with a synthetic profile. The GUI test
 //! never activates the window, runs a cleanup, or touches real user folders.
 
-use std::os::windows::ffi::OsStrExt;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
@@ -244,50 +243,6 @@ fn personal_data_gets_its_own_warning() {
     assert!(!projects.contains("SIGNED OUT"));
 }
 
-/// Test executables have no manifest, so common controls version 6 must be activated here to test
-/// the same control behavior as in `wgd.exe`.
-unsafe fn activate_app_manifest() {
-    #[repr(C)]
-    struct ActCtxW {
-        size: u32,
-        flags: u32,
-        source: *const u16,
-        architecture: u16,
-        language: u16,
-        assembly_directory: *const u16,
-        resource_name: *const u16,
-        application_name: *const u16,
-        module: *mut c_void,
-    }
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn CreateActCtxW(context: *const ActCtxW) -> *mut c_void;
-        fn ActivateActCtx(context: *mut c_void, cookie: *mut usize) -> i32;
-    }
-
-    // The app manifest also holds sections that an activation context does not accept.
-    let manifest = std::env::temp_dir().join(format!("wgd-test-{}.manifest", std::process::id()));
-    std::fs::write(
-        &manifest,
-        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-<dependency><dependentAssembly><assemblyIdentity type="win32"
- name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*"
- publicKeyToken="6595b64144ccf1df" language="*"/></dependentAssembly></dependency>
-</assembly>"#,
-    )
-    .unwrap();
-    let source: Vec<u16> = manifest.as_os_str().encode_wide().chain([0]).collect();
-    let mut context: ActCtxW = std::mem::zeroed();
-    context.size = size_of::<ActCtxW>() as u32;
-    context.source = source.as_ptr();
-    let handle = CreateActCtxW(&context);
-    std::fs::remove_file(&manifest).unwrap();
-    assert_ne!(handle as isize, -1, "CreateActCtxW failed");
-    let mut cookie = 0;
-    assert_ne!(ActivateActCtx(handle, &mut cookie), 0);
-}
-
 struct Fixture(PathBuf);
 
 impl Fixture {
@@ -417,49 +372,101 @@ unsafe fn set_filter(state: &WindowState, text: &str, kind_index: usize) {
     state.on_filter_changed();
 }
 
-unsafe fn find_dialog(owner: HWND) -> HWND {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindow, GW_OWNER};
-    let class = to_wide("WgdDialogClass");
-    let mut dialog = null_mut();
-    loop {
-        dialog = FindWindowExW(null_mut(), dialog, class.as_ptr(), null());
-        if dialog.is_null() || GetWindow(dialog, GW_OWNER) == owner {
-            return dialog;
-        }
-    }
+unsafe fn find_dialog(main: HWND, class: &str) -> HWND {
+    let class = to_wide(class);
+    FindWindowExW(main, null_mut(), class.as_ptr(), null())
 }
 
-/// Runs `open`, which blocks in a modal dialog, while a helper thread inspects and closes the
-/// dialog. `install` is the expected state of the install button, or `None` if there is none.
+/// Runs `open`, which blocks in a dialog, while a helper thread looks at the dialog and closes it.
+unsafe fn with_dialog(
+    state: &WindowState,
+    class: &'static str,
+    open: impl FnOnce(),
+    look: impl FnOnce(HWND, HWND) + Send + 'static,
+) {
+    let main = state.hwnd.get() as isize;
+    let helper = thread::spawn(move || {
+        SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let main = main as HWND;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let card = find_dialog(main, class);
+            if !card.is_null() && IsWindowVisible(card) != 0 {
+                look(main, card);
+                if IsWindow(card) != 0 {
+                    PostMessageW(card, WM_CLOSE, 0, 0);
+                }
+                return;
+            }
+            assert!(Instant::now() < deadline, "{class} did not open");
+            thread::sleep(Duration::from_millis(10));
+        }
+    });
+    open();
+    helper.join().unwrap();
+    assert!(!state.has_modal() && find_dialog(state.hwnd.get(), class).is_null());
+}
+
+/// `install` is the expected state of the install button, or `None` if there is none.
 unsafe fn exercise_dialog(
     state: &WindowState,
     name: &'static str,
     install: Option<bool>,
     open: impl FnOnce(),
 ) {
-    let owner = state.hwnd.get() as isize;
-    let closer = thread::spawn(move || {
-        SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let deadline = Instant::now() + Duration::from_secs(20);
-        loop {
-            let dialog = find_dialog(owner as HWND);
-            if !dialog.is_null() && IsWindowVisible(dialog) != 0 {
-                snapshot(dialog, name);
-                let button = GetDlgItem(dialog, dialogs::IDD_INSTALL as i32);
-                let enabled = (!button.is_null()).then(|| IsWindowEnabled(button) != 0);
-                assert_eq!(enabled, install, "{name}");
-                assert_eq!(IsWindowEnabled(owner as HWND), 0, "{name}: owner enabled");
-                PostMessageW(dialog, WM_CLOSE, 0, 0);
-                return;
-            }
-            assert!(Instant::now() < deadline, "{name} did not open");
-            thread::sleep(Duration::from_millis(10));
-        }
+    with_dialog(state, "WgdDialogClass", open, move |main, card| {
+        snapshot(main, name);
+        let button = GetDlgItem(card, dialogs::IDD_INSTALL as i32);
+        let enabled = (!button.is_null()).then(|| IsWindowEnabled(button) != 0);
+        assert_eq!(enabled, install, "{name}");
+        stays_inside(card, main, name);
+        // A command from a control behind the dialog does nothing.
+        SendMessageW(main, WM_COMMAND, IDC_VIEW_MAP, 0);
+        assert_eq!(IsWindowVisible(GetDlgItem(main, IDC_MAP as i32)), 0);
     });
-    open();
-    closer.join().unwrap();
-    assert!(find_dialog(owner as HWND).is_null(), "{name} still open");
-    assert_ne!(IsWindowEnabled(owner as HWND), 0, "{name}: owner disabled");
+}
+
+unsafe fn stays_inside(card: HWND, main: HWND, what: &str) {
+    let (mut a, mut b): (RECT, RECT) = std::mem::zeroed();
+    GetWindowRect(card, &mut a);
+    GetWindowRect(main, &mut b);
+    let inside = a.left >= b.left && a.top >= b.top && a.right <= b.right && a.bottom <= b.bottom;
+    assert!(inside, "{what} is not inside of the window");
+}
+
+/// Only the action button accepts. Escape, closing, and Enter on the first focus do not.
+unsafe fn answer_questions(state: &WindowState) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IDNO, IDYES};
+    for (command, expected) in [
+        (IDYES, Answer::Accepted),
+        (IDNO, Answer::Declined),
+        (IDCANCEL, Answer::Dismissed),
+        (0, Answer::Dismissed),
+    ] {
+        let answer = Cell::new(None);
+        let ask = || {
+            let text = "This cannot be undone.";
+            answer.set(Some(state.ask(
+                "Sure?",
+                text,
+                Tone::Warning,
+                "Do it",
+                "Cancel",
+            )));
+        };
+        with_dialog(state, "WgdPromptCard", ask, move |main, card| {
+            if command == IDYES {
+                snapshot(main, "prompt");
+            }
+            if command != 0 {
+                PostMessageW(card, WM_COMMAND, command as WPARAM, 0);
+                while IsWindow(card) != 0 {
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+        });
+        assert_eq!(answer.get(), Some(expected));
+    }
 }
 
 /// Measures the fixture profile, opens a folder, and goes back, all with the keyboard.
@@ -498,7 +505,9 @@ unsafe fn controls_do_not_overlap(state: &WindowState, what: &str) {
         let mut rc: RECT = std::mem::zeroed();
         GetWindowRect(child, &mut rc);
         let empty = rc.right <= rc.left || rc.bottom <= rc.top;
-        if IsWindowVisible(child) != 0 && !empty {
+        // A thin scroll bar covers the native bar of its control on purpose.
+        let is_bar = win::class_name(child) == scroll::BAR_CLASS;
+        if IsWindowVisible(child) != 0 && !empty && !is_bar {
             let id = GetDlgCtrlID(child);
             assert!(
                 rc.left >= client.left && rc.right <= client.right && rc.bottom <= client.bottom,
@@ -522,7 +531,6 @@ unsafe fn controls_do_not_overlap(state: &WindowState, what: &str) {
 fn main_window_filters_sorts_inspects_and_opens_dialogs() {
     unsafe {
         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        activate_app_manifest();
         let fixture = Fixture::new();
         let ctx = UserContext::synthetic_for_test(&fixture.0);
         let cache = ctx.user_profile.join("Cache");
@@ -641,6 +649,8 @@ fn main_window_filters_sorts_inspects_and_opens_dialogs() {
             });
         }
 
+        answer_questions(&state);
+
         // Smallest window, then a move to a 150% monitor.
         state.show_tree(true);
         SetWindowPos(
@@ -659,6 +669,9 @@ fn main_window_filters_sorts_inspects_and_opens_dialogs() {
         state.show_view(View::Clean);
         state.toggle_log(true);
         controls_do_not_overlap(&state, "smallest window with the log");
+        exercise_dialog(&state, "dialog-wsl-small", None, || {
+            state.on_command(IDM_WSL_ASSISTANT)
+        });
         let bounds = RECT {
             left: -20_000,
             top: -20_000,
