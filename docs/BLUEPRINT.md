@@ -226,7 +226,7 @@ Enforced in `src/core/blocklist.rs` at **both** resolution time and right before
 
 ```text
 +----------------------------------------------------------------------------------+
-| windows-gunk-decimator (wgd) v0.2.0                                      _ [] X  |
+| windows-gunk-decimator (wgd) v0.3.0                                      _ [] X  |
 | File   Tools   View   Help                                                       |
 +----------------------------------------------------------------------------------+
 | [Scan] [Clean Selected] [Large Folder Radar] [x] Dry Run      [Restart as Admin] |
