@@ -2738,7 +2738,7 @@ impl WindowState {
         }
         let selected = self.selected_uid();
         for row in self.rows.borrow_mut().iter_mut() {
-            if row.rule_id == "WSL" && row.paths.first().is_some_and(|p| p == disk) {
+            if row.tier_label == "WSL" && row.paths.first().is_some_and(|p| p == disk) {
                 row.bytes = report.after;
             }
         }
