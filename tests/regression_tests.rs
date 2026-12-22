@@ -646,3 +646,88 @@ fn shader_caches_are_never_checked_by_default() {
     }
     assert_eq!(found, 3);
 }
+
+#[test]
+fn tool_cache_rules_keep_logins_links_and_installed_files() {
+    let fx = Fixture::new("toolcaches");
+    let ctx = fx.ctx();
+    let local = "profile/AppData/Local";
+    let keep = [
+        "profile/.cache/huggingface/token".to_string(),
+        format!("{local}/pnpm/store/v11/links/a/index.js"),
+        format!("{local}/Discord/packages/RELEASES"),
+        format!("{local}/Discord/app-1.0.1/Discord.exe"),
+        format!("{local}/EpicGamesLauncher/Saved/Config/x.ini"),
+        format!("{local}/EpicGamesLauncher/Saved/webcache_1/Local State"),
+        "profile/go/bin/tool.exe".to_string(),
+        "Program Files (x86)/Steam/steam.exe".to_string(),
+        "Program Files (x86)/Steam/steamapps/common/Game/game.exe".to_string(),
+        "Program Files (x86)/Steam/steamapps/appmanifest_1.acf".to_string(),
+    ]
+    .map(|rel| fx.file(&rel));
+    let tier_1 = [
+        format!("{local}/go-build/00/x"),
+        format!("{local}/node-gyp/Cache/22.0.0/x"),
+        format!("{local}/Yarn/Cache/v6/x"),
+        format!("{local}/JetBrains/Transient/x"),
+        format!("{local}/CrashDumps/app.dmp"),
+        format!("{local}/EpicGamesLauncher/Saved/webcache_1/Cache/x"),
+        "ProgramData/USOShared/Logs/System/x.etl".to_string(),
+        "Program Files (x86)/Steam/logs/x.txt".to_string(),
+        "Program Files (x86)/Steam/dumps/x.dmp".to_string(),
+    ]
+    .map(|rel| fx.file(&rel));
+    let tier_2 = [
+        "profile/.cache/huggingface/hub/models--a/x".to_string(),
+        "profile/.cache/puppeteer/chrome/x".to_string(),
+        "profile/go/pkg/mod/a@v1/x".to_string(),
+        format!("{local}/pnpm/store/v11/files/00/x"),
+        format!("{local}/pnpm/store/v11/index.db"),
+        format!("{local}/Cypress/Cache/13.0.0/x"),
+        format!("{local}/Discord/packages/Discord-1.0.1-full.nupkg"),
+        format!("{local}/UnrealEngine/Common/DerivedDataCache/x"),
+        format!("{local}/Unity/cache/upm/x"),
+        "profile/AppData/Roaming/Adobe/Common/Media Cache Files/x".to_string(),
+        "Program Files (x86)/Steam/steamapps/shadercache/1/x".to_string(),
+    ]
+    .map(|rel| fx.file(&rel));
+
+    let rules = embedded(&[
+        "windows-update-logs",
+        "app-crash-dumps",
+        "go-build-cache",
+        "node-gyp-cache",
+        "yarn-cache",
+        "jetbrains-transient",
+        "epic-launcher-webcache",
+        "steam-logs",
+        "steam-shader-cache",
+        "huggingface-models",
+        "go-module-cache",
+        "pnpm-store",
+        "test-browsers",
+        "discord-installer-packages",
+        "adobe-media-cache",
+        "game-engine-caches",
+    ]);
+    let elevated = UserContext {
+        is_elevated: true,
+        ..ctx
+    };
+    let (scan, _) = clean(&elevated, &rules, &HashSet::new());
+    for (files, tier) in [(&tier_1[..], 1), (&tier_2[..], 2)] {
+        for file in files {
+            let item = scan
+                .items
+                .iter()
+                .find(|i| i.opt_in.is_none() && i.paths.iter().any(|p| file.starts_with(p)));
+            let item = item.unwrap_or_else(|| panic!("no rule for {}", file.display()));
+            assert_eq!(item.tier, tier, "{}", file.display());
+            assert!(tier == 1 || !item.checked_default);
+            assert!(!file.exists(), "not cleaned: {}", file.display());
+        }
+    }
+    for file in keep {
+        assert!(file.exists(), "deleted {}", file.display());
+    }
+}

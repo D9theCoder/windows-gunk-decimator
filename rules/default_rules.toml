@@ -77,6 +77,36 @@ notes = "Stops Windows Update (wuauserv) and BITS briefly, clears downloaded upd
 # --- Shallow Signature Discovery (AppData & MSIX EBWebView) ---
 
 [[rules]]
+id = "windows-update-logs"
+name = "Windows Update Logs"
+tier = 1
+category = "System"
+targets = [
+    "%PROGRAMDATA%\\USOShared\\Logs",
+]
+exclude = []
+requires_admin = true
+process_check = []
+service_hook = []
+resolver = "glob_path"
+notes = "Trace logs of the Windows Update orchestrator."
+
+[[rules]]
+id = "app-crash-dumps"
+name = "App Crash Dumps"
+tier = 1
+category = "System"
+targets = [
+    "%LOCALAPPDATA%\\CrashDumps",
+]
+exclude = []
+requires_admin = false
+process_check = []
+service_hook = []
+resolver = "glob_path"
+notes = "Memory dumps of crashed programs. Keep them only if you still debug a crash."
+
+[[rules]]
 id = "signature-discovery"
 name = "App & Updater Cache Discovery"
 tier = 1
@@ -299,6 +329,66 @@ process_check = []
 service_hook = []
 resolver = "glob_path"
 notes = "Cached Poetry wheels and artifacts."
+
+[[rules]]
+id = "go-build-cache"
+name = "Go Build Cache"
+tier = 1
+category = "Dev"
+targets = [
+    "%LOCALAPPDATA%\\go-build",
+]
+exclude = []
+requires_admin = false
+process_check = ["go.exe"]
+service_hook = []
+resolver = "glob_path"
+notes = "Compiled packages and test results. Go rebuilds them."
+
+[[rules]]
+id = "node-gyp-cache"
+name = "node-gyp Headers"
+tier = 1
+category = "Dev"
+targets = [
+    "%LOCALAPPDATA%\\node-gyp\\Cache",
+]
+exclude = []
+requires_admin = false
+process_check = []
+service_hook = []
+resolver = "glob_path"
+notes = "Node.js headers for native modules. Downloaded again on the next native build."
+
+[[rules]]
+id = "yarn-cache"
+name = "Yarn Classic Cache"
+tier = 1
+category = "Dev"
+targets = [
+    "%LOCALAPPDATA%\\Yarn\\Cache",
+]
+exclude = []
+requires_admin = false
+process_check = []
+service_hook = []
+resolver = "glob_path"
+notes = "Downloaded packages of Yarn 1."
+
+[[rules]]
+id = "jetbrains-transient"
+name = "JetBrains Transient Caches"
+tier = 1
+category = "Dev"
+targets = [
+    "%LOCALAPPDATA%\\JetBrains\\Transient",
+]
+exclude = []
+requires_admin = false
+process_check = ["rider64.exe", "devenv.exe"]
+service_hook = []
+resolver = "glob_path"
+notes = "ReSharper and Rider solution caches. The solution is analyzed again when you open it."
 
 [[rules]]
 id = "playwright-browsers"
@@ -912,6 +1002,21 @@ resolver = "glob_path"
 notes = "Only the cache folders inside the overlay browser; logins are kept."
 
 [[rules]]
+id = "epic-launcher-webcache"
+name = "Epic Games Launcher Web Cache"
+tier = 1
+category = "Gaming"
+targets = [
+    "%LOCALAPPDATA%\\EpicGamesLauncher\\Saved\\webcache*",
+]
+exclude = []
+requires_admin = false
+process_check = ["EpicGamesLauncher.exe"]
+service_hook = []
+resolver = "glob_path"
+notes = "Web cache of the launcher."
+
+[[rules]]
 id = "steam-htmlcache"
 name = "Steam HTML & Web Cache"
 tier = 1
@@ -926,6 +1031,22 @@ process_check = ["steam.exe"]
 service_hook = []
 resolver = "glob_path"
 notes = "Steam embedded browser HTML/HTTP cache."
+
+[[rules]]
+id = "steam-logs"
+name = "Steam Logs & Crash Dumps"
+tier = 1
+category = "Gaming"
+targets = [
+    "%PROGRAMFILES(X86)%\\Steam\\logs",
+    "%PROGRAMFILES(X86)%\\Steam\\dumps",
+]
+exclude = []
+requires_admin = false
+process_check = ["steam.exe"]
+service_hook = []
+resolver = "glob_path"
+notes = "Client logs and crash dumps. Games and saves are untouched."
 
 [[rules]]
 id = "discord-caches"
@@ -1059,6 +1180,132 @@ process_check = []
 service_hook = []
 resolver = "glob_path"
 notes = "Large downloaded AI/ONNX/speech/NGX/Claude VM bundles. Re-downloading may be slow."
+
+[[rules]]
+id = "steam-shader-cache"
+name = "Steam Shader Cache"
+tier = 2
+category = "GPU"
+targets = [
+    "%PROGRAMFILES(X86)%\\Steam\\steamapps\\shadercache",
+]
+exclude = []
+requires_admin = false
+process_check = ["steam.exe"]
+service_hook = []
+resolver = "glob_path"
+notes = "Games can stutter until the shaders are downloaded or compiled again. Covers the main library folder only."
+
+[[rules]]
+id = "huggingface-models"
+name = "Hugging Face Models & Datasets"
+tier = 2
+category = "AI"
+targets = [
+    "%USERPROFILE%\\.cache\\huggingface\\hub",
+]
+exclude = []
+requires_admin = false
+process_check = []
+service_hook = []
+resolver = "glob_path"
+notes = "Downloaded models and datasets. Downloading them again may be slow. The login token is kept."
+
+[[rules]]
+id = "go-module-cache"
+name = "Go Module Cache"
+tier = 2
+category = "Dev"
+targets = [
+    "%USERPROFILE%\\go\\pkg\\mod",
+]
+exclude = []
+requires_admin = false
+process_check = ["go.exe"]
+service_hook = []
+resolver = "glob_path"
+notes = "Downloaded module sources. The next build needs internet."
+
+[[rules]]
+id = "pnpm-store"
+name = "pnpm Package Store"
+tier = 2
+category = "Dev"
+targets = [
+    "%LOCALAPPDATA%\\pnpm\\store\\*\\files",
+    "%LOCALAPPDATA%\\pnpm\\store\\*\\index",
+    "%LOCALAPPDATA%\\pnpm\\store\\*\\index.db*",
+    "%LOCALAPPDATA%\\pnpm-cache",
+]
+exclude = []
+requires_admin = false
+process_check = []
+service_hook = []
+resolver = "glob_path"
+notes = "Downloaded packages. Folders that projects link to are kept. Files that a project still uses free no space."
+
+[[rules]]
+id = "test-browsers"
+name = "Cypress & Puppeteer Browsers"
+tier = 2
+category = "Dev"
+targets = [
+    "%LOCALAPPDATA%\\Cypress\\Cache",
+    "%USERPROFILE%\\.cache\\puppeteer",
+]
+exclude = []
+requires_admin = false
+process_check = ["Cypress.exe"]
+service_hook = []
+resolver = "glob_path"
+notes = "Browsers for automated tests. Run the install command of the tool again to restore them."
+
+[[rules]]
+id = "discord-installer-packages"
+name = "Discord Installer Packages"
+tier = 2
+category = "Chat"
+targets = [
+    "%LOCALAPPDATA%\\Discord\\packages\\*.nupkg",
+]
+exclude = []
+requires_admin = false
+process_check = ["Discord.exe"]
+service_hook = []
+resolver = "glob_path"
+notes = "Packages of installed versions. Discord downloads what it needs for the next update."
+
+[[rules]]
+id = "adobe-media-cache"
+name = "Adobe Media Cache"
+tier = 2
+category = "Media"
+targets = [
+    "%APPDATA%\\Adobe\\Common\\Media Cache Files",
+    "%APPDATA%\\Adobe\\Common\\Media Cache",
+]
+exclude = []
+requires_admin = false
+process_check = ["Adobe Premiere Pro.exe", "AfterFX.exe", "Adobe Media Encoder.exe"]
+service_hook = []
+resolver = "glob_path"
+notes = "Premiere Pro, After Effects, and Media Encoder build these files again when you open a project."
+
+[[rules]]
+id = "game-engine-caches"
+name = "Unreal & Unity Caches"
+tier = 2
+category = "Dev"
+targets = [
+    "%LOCALAPPDATA%\\UnrealEngine\\Common\\DerivedDataCache",
+    "%LOCALAPPDATA%\\Unity\\cache\\upm",
+]
+exclude = []
+requires_admin = false
+process_check = ["UnrealEditor.exe", "UE4Editor.exe", "Unity.exe"]
+service_hook = []
+resolver = "glob_path"
+notes = "Unreal derived data and Unity packages. The next start of the editor can be slow."
 
 [[rules]]
 id = "spotify-offline-data"
