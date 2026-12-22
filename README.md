@@ -151,7 +151,7 @@ A rule with the `id` of an existing rule replaces the full rule. Set `enabled = 
 
 ## Release and packaging
 
-Each push to `main` publishes a release with [`release.yml`](.github/workflows/release.yml). The workflow runs all CI checks, builds the binary, checks the size limit, creates the tag, and publishes `wgd-x86_64-windows.exe`, `SHA256SUMS.txt`, and the Scoop and WinGet manifests. The release notes list the commit messages. If a check fails, there is no release.
+Each push to `main` publishes a release with [`release.yml`](.github/workflows/release.yml). The workflow runs all CI checks, builds the binary, checks the size limit, creates the tag, and publishes `wgd-x86_64-windows.exe`, `SHA256SUMS.txt`, and the Scoop and WinGet manifests. The release notes are the section of the version in [`CHANGELOG.md`](CHANGELOG.md). Without a section, they list the commit messages. If a check fails, there is no release.
 
 The commits since the last release decide the version:
 

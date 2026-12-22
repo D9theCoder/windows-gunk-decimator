@@ -421,7 +421,7 @@ dependencies = [
 
 [[package]]
 name = "windows-gunk-decimator"
-version = "0.3.1"
+version = "1.0.0"
 dependencies = [
  "ntfs-reader",
  "rayon",

@@ -1,10 +1,14 @@
-# Prints Markdown release notes from the commit subjects since the last release tag.
+# Prints Markdown release notes: the section of the version in CHANGELOG.md, or the commit subjects
+# since the last release tag if the file has no such section.
 param([Parameter(Mandatory)][string]$Version, [Parameter(Mandatory)][string]$Repository)
 $ErrorActionPreference = 'Stop'
 
 $url = "https://github.com/$Repository"
 $last = git describe --tags --abbrev=0 --match 'v[0-9]*' HEAD 2>$null
 $range = if ($last) { "$last..HEAD" } else { 'HEAD' }
+# The app shows the lists below these exact titles: New features, Fixes, Other changes.
+$changelog = [IO.File]::ReadAllText("$PWD/CHANGELOG.md") -replace "`r`n", "`n"
+$section = [regex]::Match($changelog, "(?ms)^## $([regex]::Escape($Version))( [^\n]*)?\n(?<text>.*?)(?=^## |\z)")
 $commits = git log --no-merges --reverse --format='%h%x09%s' $range
 if ($LASTEXITCODE -ne 0) { throw "git log exited with $LASTEXITCODE" }
 
@@ -26,8 +30,13 @@ foreach ($commit in $commits) {
   $groups[$group] += "- $breaking$subject ([$hash]($url/commit/$hash))"
 }
 
-foreach ($title in $groups.Keys) {
-  if ($groups[$title]) { "## $title", '', $groups[$title], '' }
+if ($section.Success) {
+  ($section.Groups['text'].Value.Trim() -replace '(?m)^### ', '## ') -split "`n"
+  ''
+} else {
+  foreach ($title in $groups.Keys) {
+    if ($groups[$title]) { "## $title", '', $groups[$title], '' }
+  }
 }
 '## Install', ''
 'Download `wgd-x86_64-windows.exe` and start it. With [Scoop](https://scoop.sh):', ''
