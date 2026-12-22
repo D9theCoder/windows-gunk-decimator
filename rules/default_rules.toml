@@ -1051,7 +1051,6 @@ targets = [
     "%APPDATA%\\FlowframesData",
     "%PROGRAMDATA%\\NVIDIA\\NGX",
     "%USERPROFILE%\\.t3\\userdata\\speech",
-    "%USERPROFILE%\\.cache\\rheopulse_models",
     "%APPDATA%\\Claude\\vm_bundles",
 ]
 exclude = []
