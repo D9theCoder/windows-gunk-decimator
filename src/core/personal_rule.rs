@@ -59,6 +59,7 @@ pub fn draft_personal_rule(
         notes: "Personal rule. Deletes everything inside this folder and keeps the folder."
             .to_string(),
         min_age_hours: 0,
+        shared_files: false,
         enabled: true,
     })
 }

@@ -4070,6 +4070,9 @@ fn result_text(result: &RuleCleanResult, dry_run: bool) -> String {
 }
 
 /// What the user must know now. An empty text means that nothing is special.
+/// Less than this is not worth a note.
+const SHARED_NOTE_BYTES: u64 = 1024 * 1024;
+
 fn plain_status(item: &ScanItem, elevated: bool) -> String {
     if item.requires_admin && !elevated {
         "Needs administrator.".to_string()
@@ -4078,6 +4081,11 @@ fn plain_status(item: &ScanItem, elevated: bool) -> String {
         format!("Open now: {}.", names.replace(".exe", ""))
     } else if item.resolver == ResolverKind::ProjectBuilds && item.status.contains("day") {
         format!("{}.", item.status)
+    } else if item.shared_bytes >= SHARED_NOTE_BYTES {
+        format!(
+            "{} more stays, because projects use it.",
+            format_bytes(item.shared_bytes)
+        )
     } else {
         String::new()
     }

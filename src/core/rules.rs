@@ -72,11 +72,19 @@ pub struct Rule {
     /// Keep files and folders that were created or modified in the last hours.
     #[serde(default)]
     pub min_age_hours: u32,
+    /// The files can be hard links that a project uses too. The scan then counts only the space
+    /// that a cleanup returns, which needs more time.
+    #[serde(default)]
+    pub shared_files: bool,
     #[serde(default = "default_true")]
     pub enabled: bool,
 }
 
 impl Rule {
+    pub fn counts_links(&self) -> bool {
+        self.shared_files || self.resolver == ResolverKind::ProjectBuilds
+    }
+
     /// Rule packs of other people often have only notes.
     pub fn plain_summary(&self) -> String {
         if !self.summary.is_empty() {

@@ -25,6 +25,9 @@ use windows_sys::Win32::Storage::FileSystem::{
     VOLUME_NAME_DOS, WIN32_FIND_DATAW,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+};
 
 use crate::core::blocklist::{normalize_for_match, HardBlocklist};
 use crate::core::diagnostics::find_locking_processes;
@@ -70,6 +73,8 @@ pub struct DirEntryInfo {
     pub mtime: u64,
     pub ctime: u64,
     pub attrs: u32,
+    /// File reference number. 0 if it is unknown.
+    pub id: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -79,6 +84,18 @@ pub struct ScanStats {
     pub dirs: u64,
     pub skipped_blocked: u64,
     pub timed_out: bool,
+    /// Files with more than one hard link. They are in `bytes` too. Empty without
+    /// [`WalkLimits::count_links`].
+    pub linked: Vec<LinkedFile>,
+}
+
+/// Its space is free only after the deletion of all its links.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkedFile {
+    /// The same for all links of the file.
+    pub id: (u32, u64),
+    pub links: u32,
+    pub bytes: u64,
 }
 
 impl ScanStats {
@@ -88,6 +105,7 @@ impl ScanStats {
         self.dirs = self.dirs.saturating_add(other.dirs);
         self.skipped_blocked = self.skipped_blocked.saturating_add(other.skipped_blocked);
         self.timed_out |= other.timed_out;
+        self.linked.extend(other.linked);
     }
 }
 
@@ -267,6 +285,8 @@ pub struct WalkLimits<'a> {
     pub cancel: Option<&'a AtomicBool>,
     /// `FILETIME`: entries created or modified after this moment are kept.
     pub newer_than: Option<u64>,
+    /// Opens each file to find its hard links.
+    pub count_links: bool,
 }
 
 impl WalkLimits<'_> {
@@ -297,6 +317,27 @@ impl WalkLimits<'_> {
     }
 }
 
+/// Runs `work` with more threads than processors, because the threads mostly wait for the disk. An SSD
+/// is faster with many requests at the same time.
+pub fn with_disk_threads<T: Send>(work: impl FnOnce() -> T + Send) -> T {
+    static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    let pool = POOL.get_or_init(|| {
+        let processors = std::thread::available_parallelism().map_or(4, |n| n.get());
+        rayon::ThreadPoolBuilder::new()
+            .num_threads((processors * 3).clamp(8, 64))
+            // The window and all other programs go first.
+            .start_handler(|_| unsafe {
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            })
+            .build()
+            .ok()
+    });
+    match pool {
+        Some(pool) => pool.install(work),
+        None => work(),
+    }
+}
+
 pub fn is_reparse_point(attrs: u32) -> bool {
     (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
 }
@@ -305,6 +346,8 @@ const FILE_LIST_DIRECTORY: u32 = 0x0001;
 const SYNCHRONIZE: u32 = 0x0010_0000;
 const FILE_DIRECTORY_INFORMATION_CLASS: u32 = 1;
 const FILE_DIRECTORY_INFORMATION_HEADER_LEN: usize = 64;
+const FILE_ID_FULL_DIR_INFORMATION_CLASS: u32 = 38;
+const FILE_ID_FULL_DIR_INFORMATION_HEADER_LEN: usize = 80;
 const STATUS_SUCCESS: i32 = 0;
 const STATUS_NO_MORE_FILES: i32 = 0x8000_0006u32 as i32;
 const STATUS_NO_SUCH_FILE: i32 = 0xC000_000Fu32 as i32;
@@ -363,6 +406,30 @@ fn is_dot_or_dotdot_utf16le(bytes: &[u8]) -> bool {
 /// Fast directory enumeration via `ntdll!NtQueryDirectoryFileEx` with a 256 KB 8-byte-aligned
 /// buffer (`FILE_DIRECTORY_INFORMATION` class 1).
 pub fn read_dir_nt(dir: &Path) -> Result<Vec<DirEntryInfo>, u32> {
+    query_dir(
+        dir,
+        FILE_DIRECTORY_INFORMATION_CLASS,
+        FILE_DIRECTORY_INFORMATION_HEADER_LEN,
+    )
+}
+
+/// Like [`read_dir_win32`], but with the `id` of each entry if the file system has them.
+pub fn read_dir_with_ids(dir: &Path) -> Result<Vec<DirEntryInfo>, u32> {
+    query_dir(
+        dir,
+        FILE_ID_FULL_DIR_INFORMATION_CLASS,
+        FILE_ID_FULL_DIR_INFORMATION_HEADER_LEN,
+    )
+    .or_else(|err| {
+        if err == ERROR_ACCESS_DENIED {
+            Err(err)
+        } else {
+            read_dir_win32(dir)
+        }
+    })
+}
+
+fn query_dir(dir: &Path, class: u32, header_len: usize) -> Result<Vec<DirEntryInfo>, u32> {
     let nt_query = resolve_nt_query_directory_file_ex().ok_or(ERROR_NOT_SUPPORTED)?;
     let wide_dir = to_extended_wide(dir);
 
@@ -410,7 +477,7 @@ pub fn read_dir_nt(dir: &Path) -> Result<Vec<DirEntryInfo>, u32> {
                     &mut iosb,
                     buf.as_mut_ptr() as *mut c_void,
                     buf_len_bytes as u32,
-                    FILE_DIRECTORY_INFORMATION_CLASS,
+                    class,
                     0,
                     std::ptr::null(),
                 )
@@ -424,7 +491,7 @@ pub fn read_dir_nt(dir: &Path) -> Result<Vec<DirEntryInfo>, u32> {
             }
 
             let valid_len = iosb.information.min(buf_len_bytes);
-            if valid_len < FILE_DIRECTORY_INFORMATION_HEADER_LEN {
+            if valid_len < header_len {
                 break;
             }
 
@@ -432,8 +499,7 @@ pub fn read_dir_nt(dir: &Path) -> Result<Vec<DirEntryInfo>, u32> {
             let mut offset = 0usize;
 
             loop {
-                let Some(hdr_end) = offset.checked_add(FILE_DIRECTORY_INFORMATION_HEADER_LEN)
-                else {
+                let Some(hdr_end) = offset.checked_add(header_len) else {
                     return Err(ERROR_INVALID_PARAMETER);
                 };
                 if hdr_end > valid_len {
@@ -486,6 +552,11 @@ pub fn read_dir_nt(dir: &Path) -> Result<Vec<DirEntryInfo>, u32> {
                         end_of_file.max(0) as u64
                     };
                     let mtime = last_write_time as u64;
+                    let id = if class == FILE_ID_FULL_DIR_INFORMATION_CLASS {
+                        u64::from_le_bytes(raw[offset + 72..offset + 80].try_into().unwrap())
+                    } else {
+                        0
+                    };
                     entries.push(DirEntryInfo {
                         path: dir.join(&name),
                         name,
@@ -496,6 +567,7 @@ pub fn read_dir_nt(dir: &Path) -> Result<Vec<DirEntryInfo>, u32> {
                         mtime,
                         ctime: creation_time as u64,
                         attrs,
+                        id,
                     });
                 }
 
@@ -566,6 +638,7 @@ pub fn read_dir_find_first(dir: &Path) -> Result<Vec<DirEntryInfo>, u32> {
                 mtime: filetime_u64(data.ftLastWriteTime),
                 ctime: filetime_u64(data.ftCreationTime),
                 attrs,
+                id: 0,
             });
         }
 
@@ -746,9 +819,12 @@ pub fn measure_path_with(
                     filetime_u64(d.ftLastWriteTime),
                 ) =>
             {
+                let bytes = ((d.nFileSizeHigh as u64) << 32) | (d.nFileSizeLow as u64);
+                let linked = limits.count_links.then(|| linked_file(&path, bytes));
                 ScanStats {
-                    bytes: ((d.nFileSizeHigh as u64) << 32) | (d.nFileSizeLow as u64),
+                    bytes,
                     files: 1,
+                    linked: linked.flatten().into_iter().collect(),
                     ..Default::default()
                 }
             }
@@ -757,6 +833,58 @@ pub fn measure_path_with(
     }
 
     measure_dir_inner(&path, &excludes, blocklist, limits)
+}
+
+/// Opening each file takes most of the time of a scan. A package manager links complete folders, so
+/// small files are checked only if a larger file of the same folder has several links.
+fn linked_files(mut files: Vec<(PathBuf, u64)>) -> Vec<LinkedFile> {
+    const ALWAYS_CHECKED: u64 = 256 * 1024;
+    files.sort_unstable_by_key(|(_, bytes)| std::cmp::Reverse(*bytes));
+    let large = files
+        .partition_point(|(_, bytes)| *bytes >= ALWAYS_CHECKED)
+        .max(1)
+        .min(files.len());
+    let check = |files: &[(PathBuf, u64)]| -> Vec<LinkedFile> {
+        files
+            .par_iter()
+            .filter_map(|(path, bytes)| linked_file(path, *bytes))
+            .collect()
+    };
+    let mut linked = check(&files[..large]);
+    if !linked.is_empty() {
+        linked.extend(check(&files[large..]));
+    }
+    linked
+}
+
+/// `None` if the file has only one link.
+fn linked_file(path: &Path, bytes: u64) -> Option<LinkedFile> {
+    let wide = to_extended_wide(path);
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let _guard = FileHandle(handle);
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    let known = unsafe { GetFileInformationByHandle(handle, &mut info) } != 0;
+    (known && info.nNumberOfLinks > 1).then(|| LinkedFile {
+        id: (
+            info.dwVolumeSerialNumber,
+            (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+        ),
+        links: info.nNumberOfLinks,
+        bytes,
+    })
 }
 
 fn measure_dir_inner(
@@ -782,6 +910,7 @@ fn measure_dir_inner(
         ..Default::default()
     };
     let mut subdirs = Vec::new();
+    let mut files = Vec::new();
 
     for entry in entries {
         if is_excluded(&entry.path, excludes) {
@@ -800,8 +929,13 @@ fn measure_dir_inner(
         } else if !limits.keeps(entry.ctime, entry.mtime) {
             stats.bytes = stats.bytes.saturating_add(entry.size);
             stats.files += 1;
+            // An empty file needs no space.
+            if limits.count_links && entry.size > 0 {
+                files.push((entry.path, entry.size));
+            }
         }
     }
+    stats.linked = linked_files(files);
 
     if !subdirs.is_empty() {
         let child_stats = if subdirs.len() >= 2 {

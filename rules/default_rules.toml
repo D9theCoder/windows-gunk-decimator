@@ -210,6 +210,7 @@ service_hook = []
 resolver = "glob_path"
 summary = "Downloaded packages. Bun downloads them again."
 notes = "Cached Bun package tarballs."
+shared_files = true
 
 [[rules]]
 id = "npm-cache"
@@ -281,6 +282,7 @@ service_hook = []
 resolver = "glob_path"
 summary = "Downloaded packages. uv downloads them again."
 notes = "Cached Python wheels and uv build artifacts."
+shared_files = true
 
 [[rules]]
 id = "nuget-cache"
@@ -396,6 +398,7 @@ service_hook = []
 resolver = "glob_path"
 summary = "Downloaded packages. Yarn downloads them again."
 notes = "Downloaded packages of Yarn 1."
+shared_files = true
 
 [[rules]]
 id = "jetbrains-transient"
@@ -1312,6 +1315,7 @@ service_hook = []
 resolver = "glob_path"
 summary = "Downloaded packages. The next install needs internet."
 notes = "Downloaded packages. Folders that projects link to are kept. Files that a project still uses free no space."
+shared_files = true
 
 [[rules]]
 id = "test-browsers"

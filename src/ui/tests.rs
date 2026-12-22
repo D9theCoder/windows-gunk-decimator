@@ -248,6 +248,8 @@ fn scan_item(tier: u8, targets: &[(&str, u64)]) -> ScanItem {
         skipped_blocked: 0,
         delete_root_dirs: true,
         path_bytes: targets.iter().map(|t| t.1).collect(),
+        linked_bytes: 0,
+        shared_bytes: 0,
         min_age_hours: 0,
         opt_in: None,
         opt_in_labels: Vec::new(),

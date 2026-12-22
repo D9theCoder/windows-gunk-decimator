@@ -539,6 +539,8 @@ fn test_09_dry_run_clean_deletes_zero_files_and_reports_expected_counts() {
         skipped_blocked: 0,
         delete_root_dirs: false,
         path_bytes: Vec::new(),
+        linked_bytes: 0,
+        shared_bytes: 0,
         min_age_hours: 0,
         opt_in: None,
         opt_in_labels: Vec::new(),
@@ -1516,6 +1518,7 @@ fn test_28_disabled_rule_and_parent_ignore_prevent_signature_rediscovery() {
             summary: String::new(),
             notes: String::new(),
             min_age_hours: 0,
+            shared_files: false,
             enabled: false,
         },
         Rule {
@@ -1532,6 +1535,7 @@ fn test_28_disabled_rule_and_parent_ignore_prevent_signature_rediscovery() {
             summary: String::new(),
             notes: String::new(),
             min_age_hours: 0,
+            shared_files: false,
             enabled: true,
         },
     ];
@@ -1911,4 +1915,56 @@ fn only_review_items_that_fit_go_to_the_recycle_bin() {
     assert_eq!(plan_recycling(&mut items, room), [1, 4]);
     let recycle: Vec<bool> = items.iter().map(|i| i.recycle).collect();
     assert_eq!(recycle, [false, false, true, true, false]);
+}
+
+/// A package manager links the files of its cache into the projects.
+#[test]
+fn files_that_a_project_shares_are_not_free_space() {
+    let fx = TempFixture::new("links");
+    let ctx = UserContext::synthetic_for_test(&fx.root);
+    let cache = ctx.local_app_data.join("Linked");
+    let project = fx.root.join("project");
+    std::fs::create_dir_all(cache.join("sub")).unwrap();
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(cache.join("alone.bin"), vec![0u8; 100]).unwrap();
+    std::fs::write(cache.join("used.bin"), vec![0u8; 2000]).unwrap();
+    std::fs::hard_link(cache.join("used.bin"), project.join("used.bin")).unwrap();
+    std::fs::write(cache.join("twice.bin"), vec![0u8; 30_000]).unwrap();
+    std::fs::hard_link(cache.join("twice.bin"), cache.join(r"sub\twice.bin")).unwrap();
+
+    let rule = |shared: bool| {
+        parse_rules_toml(&format!(
+            "[[rules]]\nid = \"linked\"\nname = \"Linked\"\ntier = 1\ntargets = ['%LOCALAPPDATA%\\Linked']\nshared_files = {shared}"
+        ))
+        .unwrap()
+    };
+    let scan = |shared: bool| {
+        let report = scan_all(&ctx, &rule(shared), &HashSet::new(), |_, _, _| {});
+        let mut items = report.items.into_iter();
+        items.find(|i| i.rule_id == "linked").unwrap()
+    };
+    assert_eq!(scan(false).bytes, 62_100);
+    let item = scan(true);
+    assert_eq!((item.bytes, item.files), (30_100, 4));
+    assert_eq!((item.linked_bytes, item.shared_bytes), (32_000, 2000));
+    assert_eq!(item.path_bytes.iter().sum::<u64>(), 30_100);
+
+    let selected = HashSet::from(["linked".to_string()]);
+    let services = MockServiceController::default();
+    for dry_run in [true, false] {
+        let items = [item.clone()];
+        let report = clean_selected(
+            &ctx,
+            &items,
+            &selected,
+            dry_run,
+            false,
+            &services,
+            None,
+            |_, _, _| {},
+        );
+        assert_eq!(report.total_bytes_freed, 30_100, "dry run: {dry_run}");
+    }
+    assert_eq!(std::fs::read(project.join("used.bin")).unwrap().len(), 2000);
+    assert!(!cache.join("used.bin").exists());
 }

@@ -63,6 +63,7 @@ pub fn inspect_directory_tree(
         path: root.to_path_buf(),
         is_dir,
         is_reparse: is_reparse_point(attrs),
+        id: 0,
         size: if is_dir {
             0
         } else {

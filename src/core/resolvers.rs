@@ -451,103 +451,66 @@ pub fn discover_signatures(
     covered_paths: &HashSet<String>,
     blocklist: &HardBlocklist,
 ) -> Vec<PathBuf> {
-    let mut found = Vec::new();
-    let mut seen_norms = HashSet::new();
-
-    for root in roots {
-        if get_attributes(root).is_none() {
-            continue;
-        }
-        discover_walk(
-            root,
-            "",
-            1,
-            4,
-            covered_paths,
-            blocklist,
-            &mut seen_norms,
-            &mut found,
-        );
-    }
-
-    found
+    let mut seen = HashSet::new();
+    roots
+        .iter()
+        .filter(|root| get_attributes(root).is_some())
+        .flat_map(|root| discover_walk(root, "", 1, covered_paths, blocklist))
+        // Roots can overlap.
+        .filter(|path| seen.insert(normalize_for_match(path)))
+        .collect()
 }
 
-#[allow(clippy::too_many_arguments)]
 fn discover_walk(
     dir: &Path,
     parent_name_lower: &str,
     depth: usize,
-    max_depth: usize,
     covered_paths: &HashSet<String>,
     blocklist: &HardBlocklist,
-    seen_norms: &mut HashSet<String>,
-    found: &mut Vec<PathBuf>,
-) {
-    if depth > max_depth {
-        return;
-    }
-
-    let Ok(entries) = read_dir_win32(dir) else {
-        return;
-    };
-
-    for entry in entries {
-        if !entry.is_dir || entry.is_reparse {
-            continue;
-        }
-
-        let norm = normalize_for_match(&entry.path);
-        let name_lower = entry.name.to_ascii_lowercase();
-
-        // Never descend into dependency trees or app resource folders.
-        if is_discovery_skip_dir(&name_lower) {
-            continue;
-        }
-
-        // Never descend into blocked leaf directories (e.g., Cookies, Local Storage, IndexedDB, TokenBroker, OneNote).
-        if blocklist.is_blocked(&entry.path).is_some() {
-            continue;
-        }
-
-        // Skip anything already covered by the explicit Rule Bank.
-        if is_covered(&norm, covered_paths) {
-            continue;
-        }
-
-        if is_signature_match(&name_lower, parent_name_lower, depth) {
-            let matches = if is_chromium_profile_root(&entry.path) {
+) -> Vec<PathBuf> {
+    const MAX_DEPTH: usize = 4;
+    read_dir_win32(dir)
+        .unwrap_or_default()
+        .into_par_iter()
+        .filter(|entry| entry.is_dir && !entry.is_reparse)
+        .flat_map_iter(|entry| {
+            let name_lower = entry.name.to_ascii_lowercase();
+            // Never descend into dependency trees or app resource folders, into blocked folders
+            // (e.g., Cookies, Local Storage, IndexedDB, TokenBroker, OneNote), or into anything
+            // already covered by the explicit Rule Bank.
+            if is_discovery_skip_dir(&name_lower)
+                || blocklist.is_blocked(&entry.path).is_some()
+                || is_covered(&normalize_for_match(&entry.path), covered_paths)
+            {
+                return Vec::new();
+            }
+            if !is_signature_match(&name_lower, parent_name_lower, depth) {
+                return if depth < MAX_DEPTH {
+                    discover_walk(
+                        &entry.path,
+                        &name_lower,
+                        depth + 1,
+                        covered_paths,
+                        blocklist,
+                    )
+                } else {
+                    Vec::new()
+                };
+            }
+            // Do not recurse into a matched cache container.
+            let mut matches = if is_chromium_profile_root(&entry.path) {
                 chromium_cache_dirs(&entry.path)
             } else {
                 vec![entry.path]
             };
-            for path in matches {
-                let norm = normalize_for_match(&path);
-                // Final Hard Blocklist check before flagging.
-                if !is_covered(&norm, covered_paths)
-                    && blocked_reason(blocklist, &path, true).is_none()
-                    && seen_norms.insert(norm)
-                {
-                    found.push(path);
-                }
-            }
-            // Do not recurse into matched cache container.
-            continue;
-        }
-
-        if depth < max_depth {
-            discover_walk(
-                &entry.path,
-                &name_lower,
-                depth + 1,
-                max_depth,
-                covered_paths,
-                blocklist,
-                seen_norms,
-                found,
-            );
-        }
-    }
+            // Final Hard Blocklist check before flagging.
+            matches.retain(|path| {
+                !is_covered(&normalize_for_match(path), covered_paths)
+                    && blocked_reason(blocklist, path, true).is_none()
+            });
+            matches
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

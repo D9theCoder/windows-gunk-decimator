@@ -14,7 +14,8 @@ use crate::core::context::UserContext;
 use crate::core::diagnostics::{compute_drive_deltas, query_fixed_drives, DriveSpaceDelta};
 use crate::core::fs_win32::{
     blocked_reason, delete_path_with, get_attributes, measure_path_with, recycle_path_with,
-    strip_extended_prefix, DeleteStats, ScanStats, WalkLimits, MAX_ERROR_SAMPLES,
+    strip_extended_prefix, with_disk_threads, DeleteStats, LinkedFile, ScanStats, WalkLimits,
+    MAX_ERROR_SAMPLES,
 };
 use crate::core::opt_in::{delete_opt_in, find_opt_in_targets, OptInKind, OptInTarget};
 use crate::core::projects::{find_project_builds, project_root_problem, ProjectBuild};
@@ -58,6 +59,12 @@ pub struct ScanItem {
     /// Measured bytes of each entry in `paths`.
     #[serde(default)]
     pub path_bytes: Vec<u64>,
+    /// Bytes of other hard links that a cleanup deletes without a gain. They are not in `bytes`.
+    #[serde(default)]
+    pub linked_bytes: u64,
+    /// The part of `linked_bytes` that stays on the disk, because files outside use it.
+    #[serde(default)]
+    pub shared_bytes: u64,
     #[serde(default)]
     pub min_age_hours: u32,
     /// Set for personal data that is deleted only after its own confirmation.
@@ -426,6 +433,8 @@ impl ScanEnv<'_> {
             merged.files += item.files;
             merged.dirs += item.dirs;
             merged.skipped_blocked += item.skipped_blocked;
+            merged.linked_bytes += item.linked_bytes;
+            merged.shared_bytes += item.shared_bytes;
             merged.path_bytes.extend(item.path_bytes);
             merged.paths.extend(item.paths);
             merged.excludes.extend(item.excludes);
@@ -571,6 +580,8 @@ impl ScanEnv<'_> {
             skipped_blocked: 0,
             delete_root_dirs: rule.resolver != ResolverKind::GlobPath,
             path_bytes: Vec::new(),
+            linked_bytes: 0,
+            shared_bytes: 0,
             min_age_hours: rule.min_age_hours,
             opt_in: None,
             opt_in_labels: Vec::new(),
@@ -583,6 +594,7 @@ impl ScanEnv<'_> {
         let limits = WalkLimits {
             cancel: Some(self.cancel),
             newer_than: WalkLimits::min_age_cutoff(item.min_age_hours),
+            count_links: rule.counts_links(),
             ..Default::default()
         };
         let stats: Vec<ScanStats> = paths
@@ -590,10 +602,12 @@ impl ScanEnv<'_> {
             .map(|p| measure_path_with(p, &item.excludes, &self.blocklist, &limits))
             .collect();
         item.path_bytes = stats.iter().map(|s| s.bytes).collect();
+        let links = stats.iter().map(|s| s.linked.as_slice());
+        (item.linked_bytes, item.shared_bytes) = remove_linked(&mut item.path_bytes, links);
         let mut total = ScanStats::default();
         stats.into_iter().for_each(|s| total.merge(s));
         item.paths = paths;
-        item.bytes = total.bytes;
+        item.bytes = total.bytes.saturating_sub(item.linked_bytes);
         item.files = total.files;
         item.dirs = total.dirs;
         item.skipped_blocked = total.skipped_blocked;
@@ -613,6 +627,34 @@ impl ScanEnv<'_> {
             && item.running_processes.is_empty()
             && (item.bytes > 0 || item.files > 0);
     }
+}
+
+/// Keeps each file with several hard links only once in `path_bytes`, and only if all of its links
+/// are in these paths. Returns the removed bytes, and the part of them that stays on the disk.
+fn remove_linked<'a>(
+    path_bytes: &mut [u64],
+    links: impl Iterator<Item = &'a [LinkedFile]>,
+) -> (u64, u64) {
+    let mut seen: HashMap<(u32, u64), (u32, usize, &LinkedFile)> = HashMap::new();
+    let mut removed = 0;
+    for (index, files) in links.enumerate() {
+        for file in files {
+            path_bytes[index] = path_bytes[index].saturating_sub(file.bytes);
+            removed += file.bytes;
+            let entry = seen.entry(file.id).or_insert((0, index, file));
+            entry.0 += 1;
+        }
+    }
+    let mut shared = 0;
+    for (count, index, file) in seen.into_values() {
+        if count >= file.links {
+            path_bytes[index] += file.bytes;
+            removed -= file.bytes;
+        } else {
+            shared += file.bytes;
+        }
+    }
+    (removed, shared)
 }
 
 fn opt_in_item(
@@ -647,6 +689,8 @@ fn opt_in_item(
         skipped_blocked: 0,
         delete_root_dirs: true,
         path_bytes: targets.iter().map(|t| t.stats.bytes).collect(),
+        linked_bytes: 0,
+        shared_bytes: 0,
         min_age_hours: 0,
         opt_in: targets.first().map(|t| t.kind),
         opt_in_labels: targets.iter().map(|t| t.label.clone()).collect(),
@@ -706,29 +750,43 @@ pub fn scan_all_with(
     let mut done = 0;
 
     let (sender, finished) = mpsc::channel::<String>();
-    let mut outcomes = thread::scope(|scope| {
+    let (mut outcomes, personal) = thread::scope(|scope| {
         let env = &env;
+        let personal_sender = sender.clone();
+        let personal = scope.spawn(move || {
+            let items = with_disk_threads(|| env.opt_in_items());
+            let _ = personal_sender.send(PERSONAL_DATA_STEP.to_string());
+            items
+        });
         let worker = scope.spawn(move || {
-            path_rules
-                .par_iter()
-                .map_with(sender, |sender, rule| {
-                    let outcome = if cancel.load(Ordering::Relaxed) {
-                        RuleOutcome::default()
-                    } else {
-                        env.evaluate(rule)
-                    };
-                    let _ = sender.send(rule.name.clone());
-                    outcome
-                })
-                .collect::<Vec<_>>()
+            let evaluate = |sender: &mut mpsc::Sender<String>, rule: &&Rule| {
+                let outcome = if cancel.load(Ordering::Relaxed) {
+                    RuleOutcome::default()
+                } else {
+                    env.evaluate(rule)
+                };
+                let _ = sender.send(rule.name.clone());
+                outcome
+            };
+            with_disk_threads(|| {
+                path_rules
+                    .par_iter()
+                    .map_with(sender, evaluate)
+                    .collect::<Vec<_>>()
+            })
         });
         for name in finished {
             done += 1;
             on_progress(done, total, &name);
         }
-        worker
-            .join()
-            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        (
+            worker
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+            personal
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+        )
     });
 
     let mut covered_paths: HashSet<String> = ignore_list.clone();
@@ -740,19 +798,15 @@ pub fn scan_all_with(
             break;
         }
         on_progress(done, total, &rule.name);
-        outcomes.push(env.discover(rule, &mut covered_paths));
+        outcomes.push(with_disk_threads(|| env.discover(rule, &mut covered_paths)));
         done += 1;
         on_progress(done, total, &rule.name);
     }
 
-    if !cancel.load(Ordering::Relaxed) {
-        on_progress(done, total, PERSONAL_DATA_STEP);
-        outcomes.push(RuleOutcome {
-            items: env.opt_in_items(),
-            ..Default::default()
-        });
-        on_progress(total, total, PERSONAL_DATA_STEP);
-    }
+    outcomes.push(RuleOutcome {
+        items: personal,
+        ..Default::default()
+    });
 
     let mut report = ScanReport {
         items: Vec::new(),
@@ -992,9 +1046,14 @@ pub fn clean_selected_with<C: ServiceController>(
             }
         }
         drop(guard);
+        if dry_run {
+            agg.bytes_freed = agg.bytes_freed.saturating_sub(item.linked_bytes);
+        }
         if item.recycle && dry_run {
             agg.bytes_recycled = std::mem::take(&mut agg.bytes_freed);
             agg.files_recycled = std::mem::take(&mut agg.files_deleted);
+        } else {
+            agg.bytes_recycled = agg.bytes_recycled.saturating_sub(item.linked_bytes);
         }
 
         total_bytes_recycled = total_bytes_recycled.saturating_add(agg.bytes_recycled);

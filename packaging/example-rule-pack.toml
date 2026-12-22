@@ -26,6 +26,8 @@
 #   summary         One short sentence for the list. Without it, the list shows the start of notes.
 #   notes           All details, as free text.
 #   min_age_hours   Keep files and folders newer than this many hours (default: 0).
+#   shared_files    true if the files can be hard links in projects. The scan then counts only the
+#                   space that a cleanup returns (default: false).
 #   enabled         false removes the rule from the list (default: true).
 
 # =============================================================================
