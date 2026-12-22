@@ -54,3 +54,17 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "--version exited with $LASTEXITCODE" }
           .\target\release\wgd.exe --audit-rules | Out-String
           if ($LASTEXITCODE -ne 0) { throw "--audit-rules exited with $LASTEXITCODE" }
+
+  # Server 2022 has the window code of Windows 10: no Mica, no round corners, and other icon fonts.
+  windows-10:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test

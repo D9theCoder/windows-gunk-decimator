@@ -136,6 +136,7 @@ Both `windows-sys` and `windows` are official crates from `microsoft/windows-rs`
 | `src/ui/{scroll,dropdown}.rs` | Thin scroll bars over the native ones, and the look of combo boxes and list boxes |
 | `src/ui/{custom_draw,dialogs,tree,win}.rs` | Drawing of buttons and list rows, dialogs with one large body, folder panel, Win32 helpers |
 | `src/ui/tests.rs`, `tests/core_tests.rs` | UI tests (with and without Direct2D) and core tests on temporary fixtures |
+| `tests/window_tests.rs` | Starts the real `wgd.exe` with a synthetic profile and reads it with UI Automation, as a screen reader does |
 | `rules/default_rules.toml` | Embedded rule bank |
 | `build.rs`, `app.manifest`, `wgd.rc`, `assets/wgd.ico` | Application manifest, icon, and the linker flag that loads DLLs only from the system folder |
 | `.github/workflows/{ci,release}.yml`, `.github/scripts/` | CI checks, and a release for each push to `main` |
@@ -289,7 +290,7 @@ Enforced in `src/core/blocklist.rs` at **both** resolution time and right before
 - **Disk map:** each top folder has its own hue (blue, violet, rose), and each level inside has a stronger tone. A strip at the bottom shows how much of a folder the rules can clean. While a measurement runs, the map grows, but it shows no cleanable parts, because they need the final sizes.
 - **Shared files:** if two rules cover the same files, the totals count them once, for the rule with the lower tier.
 - **Type:** Bahnschrift for measurements and map names, the Windows UI font for words, and Segoe Fluent Icons (Segoe MDL2 Assets on Windows 10).
-- **Accessibility:** contrast themes use only system colors. A test checks that all text has a contrast of at least 4.5:1. The Windows setting "Animation effects" turns all motion off.
+- **Accessibility:** contrast themes use only system colors. A test checks that all text has a contrast of at least 4.5:1, and another test that each control has a name for screen readers. The Windows setting "Animation effects" turns all motion off.
 
 - **CLI Flags (Headless Support):**
   - `--scan-only` / `--dry-run`: Attaches to parent console (if present), runs a read-only scan of all rules + resolvers, prints summary table (or `--json`), and exits with code 0. Never deletes anything.
