@@ -507,6 +507,54 @@ resolver = "glob_path"
 notes = "Explicit Gather thumbnail/smooth/Electron caches only. Gather DB, offline.json, and config files are hard-blocked."
 
 [[rules]]
+id = "installer-leftovers"
+name = "Installer Leftovers (Squirrel, rustup)"
+tier = 1
+category = "System"
+targets = [
+    "%LOCALAPPDATA%\\SquirrelTemp",
+    "%USERPROFILE%\\.rustup\\tmp",
+]
+exclude = []
+requires_admin = false
+process_check = ["Update.exe", "rustup.exe", "rustup-init.exe"]
+service_hook = []
+resolver = "glob_path"
+notes = "Temporary files of finished installations."
+
+[[rules]]
+id = "zotero-cache"
+name = "Zotero Cache"
+tier = 1
+category = "Apps"
+targets = [
+    "%LOCALAPPDATA%\\Zotero\\Zotero\\Profiles\\*\\cache2",
+    "%LOCALAPPDATA%\\Zotero\\Zotero\\Profiles\\*\\startupCache",
+]
+exclude = []
+requires_admin = false
+process_check = ["zotero.exe"]
+service_hook = []
+resolver = "glob_path"
+notes = "Web cache only. The library and attachments are untouched."
+
+[[rules]]
+id = "ai-tool-logs"
+name = "Claude Desktop & OpenCode Logs"
+tier = 1
+category = "Apps"
+targets = [
+    "%LOCALAPPDATA%\\Claude\\logs",
+    "%USERPROFILE%\\.local\\share\\opencode\\log",
+]
+exclude = []
+requires_admin = false
+process_check = ["claude.exe", "opencode.exe"]
+service_hook = []
+resolver = "glob_path"
+notes = "Log files only. Chats and sessions are untouched."
+
+[[rules]]
 id = "misc-app-caches"
 name = "DeepL, Herd & CometUpdater Caches"
 tier = 1
@@ -657,6 +705,7 @@ targets = [
     "%LOCALAPPDATA%\\BraveSoftware\\Brave-Browser\\User Data\\*\\GPUCache",
     "%LOCALAPPDATA%\\BraveSoftware\\Brave-Browser\\User Data\\*\\Service Worker\\CacheStorage",
     "%LOCALAPPDATA%\\BraveSoftware\\Brave-Browser\\User Data\\component_crx_cache",
+    "%LOCALAPPDATA%\\BraveSoftware\\Brave-Browser\\User Data\\extensions_crx_cache",
 ]
 exclude = []
 requires_admin = false
@@ -675,10 +724,32 @@ targets = [
     "%LOCALAPPDATA%\\Google\\Chrome\\User Data\\*\\Code Cache",
     "%LOCALAPPDATA%\\Google\\Chrome\\User Data\\*\\GPUCache",
     "%LOCALAPPDATA%\\Google\\Chrome\\User Data\\*\\Service Worker\\CacheStorage",
+    "%LOCALAPPDATA%\\Google\\Chrome\\User Data\\component_crx_cache",
+    "%LOCALAPPDATA%\\Google\\Chrome\\User Data\\extensions_crx_cache",
 ]
 exclude = []
 requires_admin = false
 process_check = ["chrome.exe"]
+service_hook = []
+resolver = "glob_path"
+notes = "Safe cache subdirectories only. Cookies, logins, bookmarks, IndexedDB, and Local Storage are hard-blocked."
+
+[[rules]]
+id = "edge-cache"
+name = "Microsoft Edge Cache"
+tier = 1
+category = "Browser"
+targets = [
+    "%LOCALAPPDATA%\\Microsoft\\Edge\\User Data\\*\\Cache",
+    "%LOCALAPPDATA%\\Microsoft\\Edge\\User Data\\*\\Code Cache",
+    "%LOCALAPPDATA%\\Microsoft\\Edge\\User Data\\*\\GPUCache",
+    "%LOCALAPPDATA%\\Microsoft\\Edge\\User Data\\*\\Service Worker\\CacheStorage",
+    "%LOCALAPPDATA%\\Microsoft\\Edge\\User Data\\component_crx_cache",
+    "%LOCALAPPDATA%\\Microsoft\\Edge\\User Data\\extensions_crx_cache",
+]
+exclude = []
+requires_admin = false
+process_check = ["msedge.exe"]
 service_hook = []
 resolver = "glob_path"
 notes = "Safe cache subdirectories only. Cookies, logins, bookmarks, IndexedDB, and Local Storage are hard-blocked."
@@ -709,6 +780,9 @@ targets = [
     "%LOCALAPPDATA%\\Perplexity\\Comet\\User Data\\*\\Code Cache",
     "%LOCALAPPDATA%\\Perplexity\\Comet\\User Data\\*\\GPUCache",
     "%LOCALAPPDATA%\\Perplexity\\Comet\\User Data\\*\\Service Worker\\CacheStorage",
+    "%LOCALAPPDATA%\\Perplexity\\Comet\\User Data\\component_crx_cache",
+    "%LOCALAPPDATA%\\Perplexity\\Comet\\User Data\\extensions_crx_cache",
+    "%LOCALAPPDATA%\\Perplexity\\Comet\\User Data\\*\\component_crx_cache",
 ]
 exclude = []
 requires_admin = false
@@ -790,6 +864,54 @@ resolver = "glob_path"
 notes = "Riot Client logs, crash dumps, and HTTP cache."
 
 [[rules]]
+id = "valorant-logs"
+name = "VALORANT Logs"
+tier = 1
+category = "Gaming"
+targets = [
+    "%LOCALAPPDATA%\\VALORANT\\Saved\\Logs",
+]
+exclude = []
+requires_admin = false
+process_check = ["VALORANT-Win64-Shipping.exe"]
+service_hook = []
+resolver = "glob_path"
+notes = "Game logs and their backups."
+
+[[rules]]
+id = "kuro-launcher-logs"
+name = "Kuro Games Launcher Logs"
+tier = 1
+category = "Gaming"
+targets = [
+    "%APPDATA%\\KRLauncher\\*\\log",
+    "%APPDATA%\\KRLauncher\\*\\*\\log",
+    "%APPDATA%\\KRLauncher\\*\\crash",
+    "%APPDATA%\\KRLauncher\\*\\*\\crash",
+]
+exclude = []
+requires_admin = false
+process_check = []
+service_hook = []
+resolver = "glob_path"
+notes = "Logs and crash dumps of the launcher for Wuthering Waves. Login data is kept."
+
+[[rules]]
+id = "epic-overlay-cache"
+name = "Epic Games Overlay Cache"
+tier = 1
+category = "Gaming"
+targets = [
+    "%LOCALAPPDATA%\\Epic Games\\EOSOverlay\\BrowserCache\\*",
+]
+exclude = []
+requires_admin = false
+process_check = ["EOSOverlayRenderer-Win64-Shipping.exe", "EpicGamesLauncher.exe"]
+service_hook = []
+resolver = "glob_path"
+notes = "Only the cache folders inside the overlay browser; logins are kept."
+
+[[rules]]
 id = "steam-htmlcache"
 name = "Steam HTML & Web Cache"
 tier = 1
@@ -815,6 +937,8 @@ targets = [
     "%APPDATA%\\discord\\Code Cache",
     "%APPDATA%\\discord\\GPUCache",
     "%APPDATA%\\discord\\Crashpad",
+    "%APPDATA%\\discord\\component_crx_cache",
+    "%APPDATA%\\discord\\logs",
 ]
 exclude = []
 requires_admin = false
@@ -833,6 +957,11 @@ targets = [
     "%LOCALAPPDATA%\\Spotify\\Browser\\Cache",
     "%LOCALAPPDATA%\\Spotify\\Browser\\Code Cache",
     "%LOCALAPPDATA%\\Spotify\\Update",
+    "%LOCALAPPDATA%\\Spotify\\component_crx_cache",
+    "%LOCALAPPDATA%\\Spotify\\extensions_crx_cache",
+    "%LOCALAPPDATA%\\Spotify\\GraphiteDawnCache",
+    "%LOCALAPPDATA%\\Spotify\\GrShaderCache",
+    "%LOCALAPPDATA%\\Spotify\\ShaderCache",
 ]
 exclude = []
 requires_admin = false
