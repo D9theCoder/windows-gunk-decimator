@@ -97,16 +97,16 @@ notes = "Shallow scan (depths 1-4) for *-updater, EBWebView, webview2, CefCache,
 
 [[rules]]
 id = "nvidia-gpu-caches"
-name = "NVIDIA Shader & CEF Caches"
-tier = 1
+name = "NVIDIA Shader Caches"
+tier = 2
 category = "GPU"
 targets = [
     "%LOCALAPPDATA%\\NVIDIA\\DXCache",
+    "%USERPROFILE%\\AppData\\LocalLow\\NVIDIA\\DXCache",
+    "%USERPROFILE%\\AppData\\LocalLow\\NVIDIA\\PerDriverVersion\\DXCache",
     "%LOCALAPPDATA%\\NVIDIA\\GLCache",
     "%LOCALAPPDATA%\\NVIDIA\\OptixCache",
     "%LOCALAPPDATA%\\NVIDIA Corporation\\NV_Cache",
-    "%LOCALAPPDATA%\\NVIDIA Corporation\\NVIDIA app\\CefCache",
-    "%LOCALAPPDATA%\\NVIDIA Corporation\\NVIDIA Overlay\\CefCache",
     "%APPDATA%\\NVIDIA\\ComputeCache",
 ]
 exclude = []
@@ -114,7 +114,44 @@ requires_admin = false
 process_check = []
 service_hook = []
 resolver = "glob_path"
-notes = "Compiled GPU shader and overlay caches. Rebuilt automatically on launch."
+notes = "Games compile the shaders again after a cleanup, which causes stutter for some time."
+
+[[rules]]
+id = "gpu-shader-caches"
+name = "DirectX, AMD & Intel Shader Caches"
+tier = 2
+category = "GPU"
+targets = [
+    "%LOCALAPPDATA%\\D3DSCache",
+    "%LOCALAPPDATA%\\AMD\\DxCache",
+    "%LOCALAPPDATA%\\AMD\\DxcCache",
+    "%LOCALAPPDATA%\\AMD\\VkCache",
+    "%LOCALAPPDATA%\\AMD\\GLCache",
+    "%USERPROFILE%\\AppData\\LocalLow\\AMD\\DxCache",
+    "%USERPROFILE%\\AppData\\LocalLow\\Intel\\ShaderCache",
+]
+exclude = []
+requires_admin = false
+process_check = []
+service_hook = []
+resolver = "glob_path"
+notes = "Games compile the shaders again after a cleanup, which causes stutter for some time."
+
+[[rules]]
+id = "nvidia-app-caches"
+name = "NVIDIA App & Overlay Caches"
+tier = 1
+category = "GPU"
+targets = [
+    "%LOCALAPPDATA%\\NVIDIA Corporation\\NVIDIA app\\CefCache",
+    "%LOCALAPPDATA%\\NVIDIA Corporation\\NVIDIA Overlay\\CefCache",
+]
+exclude = []
+requires_admin = false
+process_check = []
+service_hook = []
+resolver = "glob_path"
+notes = "Web caches of the NVIDIA App window and overlay. Game shaders are not affected."
 
 # --- Package & Build Caches ---
 

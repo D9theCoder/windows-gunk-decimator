@@ -620,3 +620,29 @@ fn project_finder_refuses_folders_with_installed_programs() {
         (1, 1, 0)
     );
 }
+
+#[test]
+fn shader_caches_are_never_checked_by_default() {
+    let fx = Fixture::new("shaders");
+    let ctx = fx.ctx();
+    for path in [
+        "Local/NVIDIA/DXCache/x",
+        "LocalLow/NVIDIA/DXCache/x",
+        "Local/D3DSCache/x",
+    ] {
+        fx.file(&format!("profile/AppData/{path}"));
+    }
+    let rules = parse_rules_toml(EMBEDDED_RULES_TOML).unwrap();
+    let scan = scan_all(&ctx, &rules, &HashSet::new(), |_, _, _| {});
+    let mut found = 0;
+    for item in &scan.items {
+        for path in &item.paths {
+            let path = normalize_for_match(path);
+            if path.ends_with("dxcache") || path.ends_with("d3dscache") {
+                assert!(item.tier == 2 && !item.checked_default, "{path}");
+                found += 1;
+            }
+        }
+    }
+    assert_eq!(found, 3);
+}

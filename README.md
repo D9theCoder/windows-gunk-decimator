@@ -103,6 +103,7 @@ A rule with the `id` of an existing rule replaces the full rule. Set `enabled = 
   - **Reset App Data** removes the full WebView2 profile of one app, which signs you out of it. Browsers and shared Windows profiles are not offered.
   - **Old VS Code Workspaces** removes the state and chat history of projects whose folder no longer exists on a local fixed drive. Remote, WSL, network, and removable-drive projects are kept.
   - An app that is still open is skipped completely, so its data is never deleted in part.
+- **Game shader caches:** NVIDIA, AMD, Intel, and DirectX shader caches are Tier 2, because games stutter until they have compiled the shaders again.
 - **Links:** `wgd` never follows symbolic links or junctions.
 - **Services:** for the Windows Update cache, it stops `wuauserv` and `bits` only if they run, and starts them again after success or failure.
 - **No background work:** there is no service, no scheduled task, and no automatic deletion.
