@@ -4,6 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
+use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{UpdateWindow, HDC};
@@ -49,10 +50,12 @@ use crate::core::diagnostics::{
 };
 use crate::core::engine::format_bytes;
 use crate::core::fs_win32::file_size_exact;
+use crate::core::personal_rule::{draft_personal_rule, inspect_folder, FolderContent};
 use crate::core::projects::project_root_problem;
 use crate::core::resolvers::WslDiskReport;
 use crate::core::rules::{
-    install_rule_pack, parse_rules_toml, EMBEDDED_RULES_TOML, EXTERNAL_RULES_FILE,
+    install_rule_pack, load_rules_layered_all, parse_rules_toml, rule_pack_toml,
+    EMBEDDED_RULES_TOML, EXTERNAL_RULES_FILE,
 };
 use crate::core::system::{UiSettings, UserState};
 
@@ -67,6 +70,7 @@ const IDD_OPEN_FOLDER: usize = 3013;
 const IDD_COPY: usize = 3014;
 const IDD_PICK_VHDX: usize = 3015;
 const IDD_ADD_FOLDER: usize = 3016;
+const IDD_SAVE_RULE: usize = 3017;
 const IDD_CLOSE: usize = IDCANCEL as usize;
 
 const MIN_DIALOG_WIDTH: i32 = 560;
@@ -496,6 +500,109 @@ pub unsafe fn import_rule_pack(state: &WindowState) {
             );
         }
     }
+}
+
+pub unsafe fn pick_personal_rule(state: &WindowState) {
+    let title = "Choose a folder whose full content can be deleted";
+    if let Some(folder) = pick_folder(state.hwnd.get(), title) {
+        create_personal_rule(state, &folder);
+    }
+}
+
+/// Previews a rule for `folder` and saves it after a content check.
+pub unsafe fn create_personal_rule(state: &WindowState, folder: &Path) {
+    const INSPECT_LIMIT: Duration = Duration::from_millis(1500);
+    let draft = load_rules_layered_all(state.exe_dir.as_deref(), &state.state_dir)
+        .and_then(|rules| draft_personal_rule(folder, &rules, &state.ctx))
+        .and_then(|rule| Ok((rule.id.clone(), rule_pack_toml(vec![rule])?)));
+    let (id, pack) = match draft {
+        Ok(draft) => draft,
+        Err(e) => {
+            state.log(&format!("No personal rule was created. {e}."));
+            message_box(
+                state.hwnd.get(),
+                &format!("{e}.\n\nNo rule was created."),
+                "Create Personal Rule",
+                MB_OK | MB_ICONWARNING,
+            );
+            return;
+        }
+    };
+    let content = inspect_folder(folder, INSPECT_LIMIT);
+    let warnings = content.warnings();
+    let header = format!(
+        "{}\nA cleanup with this rule deletes EVERYTHING inside this folder.\n\
+         The rule is Tier 2: it is never checked by default.",
+        folder.display()
+    );
+    let body = personal_rule_text(&content, &pack);
+    let dialog = Dialog {
+        state,
+        title: "Create Personal Rule".to_string(),
+        size: (720, 500),
+        header_lines: 3,
+        has_combo: false,
+        body: Body::Text,
+        buttons: vec![button(IDD_SAVE_RULE, "Save Rule", 110)],
+        on_init: Box::new(move |d| {
+            d.set_header(&header);
+            d.set_body(&body);
+        }),
+        on_command: Box::new(move |d, _| {
+            if !warnings.is_empty() {
+                let prompt = format!(
+                    "This folder does not look like a cache. It holds:\n\n- {}\n\nSave the rule anyway?",
+                    warnings.join("\n- ")
+                );
+                let flags = MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2;
+                if message_box(d.hwnd.get(), &prompt, "Check the Folder", flags) != IDYES {
+                    return;
+                }
+            }
+            match install_rule_pack(&state.state_dir, &pack, &state.ctx) {
+                Ok(path) => {
+                    d.enable(IDD_SAVE_RULE, false);
+                    let text = format!(
+                        "Rule \"{id}\" saved in {}. Run Scan to use it. Nothing was deleted.",
+                        path.display()
+                    );
+                    state.log(&text);
+                    message_box(
+                        d.hwnd.get(),
+                        &text,
+                        "Personal Rule Saved",
+                        MB_OK | MB_ICONINFORMATION,
+                    );
+                }
+                Err(e) => d.warn(&e),
+            }
+        }),
+        hwnd: Cell::new(null_mut()),
+    };
+    dialog.run();
+}
+
+fn personal_rule_text(content: &FolderContent, pack: &str) -> String {
+    let at_least = if content.partial { "at least " } else { "" };
+    let mut out = format!(
+        "CONTENT CHECK ({at_least}{} files)\n",
+        group_digits(content.files)
+    );
+    let warnings = content.warnings();
+    if warnings.is_empty() {
+        out.push_str(
+            "  No programs, media, documents, databases, or Git projects found.\n\
+             \x20 This is not a guarantee. Save the rule only if you know this folder.\n",
+        );
+    }
+    for warning in &warnings {
+        out.push_str(&format!("  WARNING: {at_least}{warning}\n"));
+    }
+    if let Some(example) = &content.example {
+        out.push_str(&format!("  Example: {}\n", example.display()));
+    }
+    out.push_str(&format!("\nHARD BLOCKLIST AUDIT\n  PASS\n\nRULE\n{pack}"));
+    out
 }
 
 pub unsafe fn audit_embedded_rules(state: &WindowState) {

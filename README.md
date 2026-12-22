@@ -36,6 +36,7 @@ Start `wgd.exe` without options.
 | Stop | Stops a scan, a Radar run, or a cleanup (also `Esc`). A stopped cleanup restarts the services that it paused. |
 | Shortcuts | `F5` scans, `Ctrl+F` goes to the filter, `Esc` stops. |
 | Large Folder Radar | Finds folders larger than 500 MB that no rule covers. Protected folders are shown and marked. Results are read-only. Double-click a result to open it in Explorer. |
+| Personal rules | Right-click a Radar result and choose **Create Personal Rule...**, or use **File > Create Personal Rule...** for any folder. `wgd` checks the folder against the Hard Blocklist, warns about programs, media, documents, databases, virtual disks, game saves, and Git projects inside, and saves a Tier 2 rule in `wgd-rules.toml`. |
 | Right-click menu | Open in Explorer, inspect the directory tree, copy paths, show the target paths in the log, add to the ignore list. |
 | Restart as Admin | Starts again with Administrator rights for system items, and keeps your user profile as the target. |
 | **File > Import & Audit Rule Pack** | Checks a rule pack against the Hard Blocklist, then merges it into `wgd-rules.toml`. |

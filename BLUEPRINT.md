@@ -108,6 +108,7 @@ Both `windows-sys` and `windows` are official crates from `microsoft/windows-rs`
 | `src/core/fs_win32.rs` | Directory enumeration, measurement, deletion |
 | `src/core/system.rs` | Process list, `ServiceGuard`, ignore list, cleanup logs |
 | `src/core/wsl.rs` | Opt-in WSL cache cleanup behind the `WslExecutor` trait |
+| `src/core/personal_rule.rs` | Drafts a Tier 2 rule for one folder and checks what the folder holds |
 | `src/core/projects.rs` | Project finder: build folders with a manifest, and the idle time of each project |
 | `src/core/opt_in.rs` | Opt-in deletion of WebView2 profiles and orphaned VS Code workspaces; the only code that may relax the browser-data rules, for one verified folder |
 | `src/core/diagnostics.rs` | Tree inspector, Restart Manager lock owners, drive space, history, rule audit, WSL repack guide |

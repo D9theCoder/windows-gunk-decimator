@@ -14,9 +14,11 @@ use windows_gunk_decimator::core::engine::{
     CleanupReport, ScanItem, ScanReport,
 };
 use windows_gunk_decimator::core::fs_win32::{delete_path, delete_path_with, WalkLimits};
+use windows_gunk_decimator::core::personal_rule::{draft_personal_rule, inspect_folder};
 use windows_gunk_decimator::core::projects::project_root_problem;
 use windows_gunk_decimator::core::rules::{
-    add_project_folders, parse_rules_toml, Rule, EMBEDDED_RULES_TOML,
+    add_project_folders, install_rule_pack, load_rules_layered_all, parse_rules_toml,
+    rule_pack_toml, Rule, EMBEDDED_RULES_TOML,
 };
 use windows_gunk_decimator::core::system::{
     ServiceController, ServiceGuard, UiSettings, UserState,
@@ -769,4 +771,67 @@ fn project_folder_check_sees_through_an_aliased_profile() {
     let _ = std::fs::remove_dir(&link);
     assert!(direct_refused);
     assert_eq!(results, [[true, true, true, false]; 2]);
+}
+
+#[test]
+fn personal_rule_covers_only_its_folder_and_needs_a_choice() {
+    let fx = Fixture::new("personalrule");
+    let ctx = fx.ctx();
+    let cache = fx.file("data/100% %TEMP% cache/a/x");
+    let neighbour = fx.file("data/other/x");
+    let folder = cache.parent().unwrap().parent().unwrap();
+    let state = fx.0.join("state");
+    let rules = || load_rules_layered_all(None, &state).unwrap();
+
+    let rule = draft_personal_rule(folder, &rules(), &ctx).unwrap();
+    assert_eq!(rule.tier, 2);
+    assert!(rule.id.starts_with("my-") && rule.id.ends_with("-100-temp-cache"));
+    install_rule_pack(&state, &rule_pack_toml(vec![rule.clone()]).unwrap(), &ctx).unwrap();
+    let again = draft_personal_rule(folder, &rules(), &ctx);
+    assert!(again.unwrap_err().contains("already covers"));
+
+    // Another folder whose name gives the same id must not replace the first rule.
+    let twin = fx.file("data/100 TEMP cache/x");
+    let second = draft_personal_rule(twin.parent().unwrap(), &rules(), &ctx).unwrap();
+    assert_eq!(second.id, format!("{}-2", rule.id));
+
+    let mut mine = rules();
+    mine.retain(|r| r.id == rule.id);
+    let (scan, _) = clean(&ctx, &mine, &HashSet::new());
+    assert_eq!(scan.items.len(), 1);
+    assert!(!scan.items[0].checked_default);
+    assert!(!cache.exists() && folder.exists() && neighbour.exists() && twin.exists());
+}
+
+#[test]
+fn personal_rule_refuses_protected_folders_and_warns_about_content() {
+    let fx = Fixture::new("personalcheck");
+    let ctx = fx.ctx();
+    fx.file("profile/Documents/x");
+    for folder in [
+        ctx.user_profile.clone(),
+        ctx.user_profile.join("Documents"),
+        PathBuf::from(r"C:\\"),
+    ] {
+        assert!(draft_personal_rule(&folder, &[], &ctx).is_err());
+    }
+
+    let limit = std::time::Duration::from_secs(10);
+    fx.file("plain/a/x.bin");
+    assert!(inspect_folder(&fx.0.join("plain"), limit)
+        .warnings()
+        .is_empty());
+    for file in [
+        "app.exe",
+        "a/photo.JPG",
+        "a/cv.docx",
+        "a/chat.db",
+        "vm.vdi",
+        "world/r.0.0.mca",
+    ] {
+        fx.file(&format!("mixed/{file}"));
+    }
+    fx.file("mixed/code/.git/HEAD");
+    let content = inspect_folder(&fx.0.join("mixed"), limit);
+    assert_eq!(content.warnings().len(), 7, "{content:?}");
 }

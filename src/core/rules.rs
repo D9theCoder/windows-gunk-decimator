@@ -36,7 +36,7 @@ pub fn add_project_folders(rules: &mut [Rule], folders: &[PathBuf]) {
         .find(|r| r.id == PROJECT_RULE_ID && r.resolver == ResolverKind::ProjectBuilds)
     {
         rule.targets
-            .extend(folders.iter().map(|f| f.display().to_string()));
+            .extend(folders.iter().map(|f| escape_env(&f.display().to_string())));
     }
 }
 
@@ -169,8 +169,7 @@ pub fn install_rule_pack(dir: &Path, pack: &str, ctx: &UserContext) -> Result<Pa
     }
     merge_rules(&mut rules, parse_rules_toml(pack)?);
 
-    let merged = toml::to_string_pretty(&RuleFile { rules })
-        .map_err(|e| format!("Failed to serialize rules: {e}"))?;
+    let merged = rule_pack_toml(rules)?;
     let temp = dir.join(format!("{EXTERNAL_RULES_FILE}.tmp"));
     std::fs::write(&temp, merged)
         .and_then(|()| std::fs::rename(&temp, &path))
@@ -192,6 +191,16 @@ pub fn merge_rules(base: &mut Vec<Rule>, overrides: Vec<Rule>) {
             base.push(ov);
         }
     }
+}
+
+pub fn rule_pack_toml(rules: Vec<Rule>) -> Result<String, String> {
+    toml::to_string_pretty(&RuleFile { rules })
+        .map_err(|e| format!("Failed to serialize rules: {e}"))
+}
+
+/// Writes a real path as a rule target. Folder names can contain `%`.
+pub fn escape_env(path: &str) -> String {
+    path.replace('%', "%%")
 }
 
 /// Expands `%VAR%` placeholders using `UserContext`. Returns `None` if a variable is unknown.

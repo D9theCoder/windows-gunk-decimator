@@ -123,6 +123,7 @@ const IDM_CTX_COPY_PATHS: usize = 2002;
 const IDM_CTX_INSPECT_LOG: usize = 2003;
 const IDM_CTX_IGNORE: usize = 2004;
 const IDM_CTX_INSPECT_TREE: usize = 2005;
+const IDM_CTX_PERSONAL_RULE: usize = 2006;
 
 const IDM_IMPORT_RULES: usize = 2101;
 const IDM_EXIT: usize = 2102;
@@ -135,6 +136,7 @@ const IDM_AUDIT_EMBEDDED: usize = 2108;
 const IDM_ABOUT: usize = 2109;
 const IDM_TOGGLE_EMPTY: usize = 2110;
 const IDM_PROJECT_FOLDERS: usize = 2111;
+const IDM_PERSONAL_RULE: usize = 2112;
 
 const MIN_WINDOW_WIDTH: i32 = 900;
 const MIN_WINDOW_HEIGHT: i32 = 600;
@@ -744,6 +746,7 @@ unsafe fn create_menu_bar() -> HMENU {
             (IDC_BTN_RADAR, "Run Large Folder &Radar"),
             (IDC_BTN_CANCEL, "S&top Current Operation\tEsc"),
             (IDM_IMPORT_RULES, "&Import && Audit Rule Pack..."),
+            (IDM_PERSONAL_RULE, "Create &Personal Rule..."),
             (0, ""),
             (IDM_EXIT, "E&xit"),
         ],
@@ -1584,6 +1587,7 @@ impl WindowState {
             IDM_IMPORT_RULES,
             IDM_IGNORE_LIST,
             IDM_PROJECT_FOLDERS,
+            IDM_PERSONAL_RULE,
         ] {
             let flag = if busy { MF_GRAYED } else { MF_ENABLED };
             EnableMenuItem(menu, id as u32, flag);
@@ -1756,6 +1760,7 @@ impl WindowState {
             },
             IDC_BTN_WSL => self.start_wsl_cleanup(),
             IDC_BTN_THEME => self.toggle_theme(),
+            IDM_PERSONAL_RULE => dialogs::pick_personal_rule(self),
             IDM_IMPORT_RULES => dialogs::import_rule_pack(self),
             IDM_EXIT => {
                 PostMessageW(self.hwnd.get(), WM_CLOSE, 0, 0);
@@ -2714,8 +2719,13 @@ impl WindowState {
         append_menu_item(menu, IDM_CTX_COPY_PATHS, "Copy Path(s) to Clipboard");
         append_menu_item(menu, IDM_CTX_INSPECT_LOG, "Inspect Target Paths in Log");
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        let is_radar = self.rows.borrow()[index].is_radar;
+        if is_radar {
+            append_menu_item(menu, IDM_CTX_PERSONAL_RULE, "Create Personal Rule...");
+        }
         append_menu_item(menu, IDM_CTX_IGNORE, "Add to Ignore List");
         if self.busy.get() {
+            EnableMenuItem(menu, IDM_CTX_PERSONAL_RULE as u32, MF_GRAYED);
             EnableMenuItem(menu, IDM_CTX_IGNORE as u32, MF_GRAYED);
         }
 
@@ -2746,6 +2756,12 @@ impl WindowState {
             }
             IDM_CTX_COPY_PATHS => self.copy_row_paths(index),
             IDM_CTX_INSPECT_LOG => self.log_row_paths(index),
+            IDM_CTX_PERSONAL_RULE => {
+                let folder = self.rows.borrow()[index].paths.first().cloned();
+                if let Some(folder) = folder {
+                    dialogs::create_personal_rule(self, &folder);
+                }
+            }
             IDM_CTX_IGNORE => self.ignore_row(index),
             _ => {}
         }
