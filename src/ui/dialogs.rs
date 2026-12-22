@@ -1,4 +1,4 @@
-//! Native modal dialogs: rule audit/import, ignore list, cleanup history, WSL repack guide.
+//! Native modal dialogs: rule audit/import, ignore list, cleanup history, WSL disk shrinker.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
@@ -58,6 +58,7 @@ use crate::core::rules::{
     EMBEDDED_RULES_TOML, EXTERNAL_RULES_FILE,
 };
 use crate::core::system::{UiSettings, UserState};
+use crate::core::wsl_disk::{distro_of_disk, registered_wsl_distros, WslDistro};
 
 const DIALOG_CLASS: &str = "WgdDialogClass";
 const IDD_HEADER: usize = 3001;
@@ -71,6 +72,7 @@ const IDD_COPY: usize = 3014;
 const IDD_PICK_VHDX: usize = 3015;
 const IDD_ADD_FOLDER: usize = 3016;
 const IDD_SAVE_RULE: usize = 3017;
+const IDD_SHRINK: usize = 3018;
 const IDD_CLOSE: usize = IDCANCEL as usize;
 
 const MIN_DIALOG_WIDTH: i32 = 560;
@@ -1002,7 +1004,24 @@ fn history_text(history: &[CleanupHistoryEntry]) -> String {
 }
 
 pub unsafe fn show_wsl_assistant(state: &WindowState) {
-    let disks: RefCell<Vec<WslDiskReport>> = RefCell::new(state.wsl_reports.borrow().clone());
+    let distros = registered_wsl_distros();
+    let mut known = state.wsl_reports.borrow().clone();
+    for distro in &distros {
+        let listed = known
+            .iter()
+            .any(|d| distro_of_disk(std::slice::from_ref(distro), &d.path).is_some());
+        if let (false, Some(bytes)) = (listed, file_size_exact(&distro.disk)) {
+            known.push(WslDiskReport {
+                path: distro.disk.clone(),
+                bytes,
+                read_only: true,
+            });
+        }
+    }
+    known.sort_by_key(|disk| std::cmp::Reverse(disk.bytes));
+    let disks = RefCell::new(known);
+    let selected: RefCell<Option<WslDistro>> = RefCell::new(None);
+    let confirmed: Cell<bool> = Cell::new(false);
     let guide: RefCell<Option<WslRepackGuide>> = RefCell::new(None);
 
     let show_disk = |d: &Dialog, index: usize| {
@@ -1011,10 +1030,20 @@ pub unsafe fn show_wsl_assistant(state: &WindowState) {
             .get(index)
             .map(|disk| generate_wsl_repack_guide(&disk.path, disk.bytes));
         if let Some(g) = &next {
-            d.set_header(&format!(
-                "{}\nRead-only guide: wgd never runs these commands and never changes a .vhdx file.",
-                g.title
-            ));
+            let distro = distro_of_disk(&distros, &g.vhdx_path).cloned();
+            let header = match &distro {
+                Some(distro) => format!(
+                    "WSL distro: {}\n[Shrink Disk...] returns the empty space to Windows and keeps your Linux files.\nThe commands below are the manual method. wgd never runs them.",
+                    distro.name
+                ),
+                None => format!(
+                    "{}\nwgd cannot shrink this disk, because it is not the disk of a WSL distro of this user.\nThe commands below are the manual method. wgd never runs them.",
+                    g.title
+                ),
+            };
+            d.set_header(&header);
+            d.enable(IDD_SHRINK, distro.is_some() && !state.busy.get());
+            selected.replace(distro);
             d.set_body(&format!(
                 "{}\n\nPOWERSHELL COMMANDS\n\n{}",
                 g.instructions,
@@ -1022,6 +1051,7 @@ pub unsafe fn show_wsl_assistant(state: &WindowState) {
             ));
         } else {
             d.set_header("No virtual disk is known yet.");
+            d.enable(IDD_SHRINK, false);
             d.set_body(
                 "Run Scan first to detect WSL and Docker virtual disks, or use [Choose .vhdx File].\n\n\
                  Usual locations:\n\
@@ -1044,12 +1074,13 @@ pub unsafe fn show_wsl_assistant(state: &WindowState) {
 
     let dialog = Dialog {
         state,
-        title: "WSL VHDX Repack Assistant (Read-Only)".to_string(),
+        title: "Shrink WSL Disk".to_string(),
         size: (780, 560),
-        header_lines: 2,
+        header_lines: 3,
         has_combo: true,
         body: Body::Text,
         buttons: vec![
+            button(IDD_SHRINK, "Shrink Disk...", 120),
             button(IDD_COPY, "Copy Commands to Clipboard", 190),
             button(IDD_PICK_VHDX, "Choose .vhdx File...", 140),
         ],
@@ -1065,6 +1096,15 @@ pub unsafe fn show_wsl_assistant(state: &WindowState) {
                 let index = SendMessageW(d.item(IDD_COMBO), CB_GETCURSEL, 0, 0);
                 if index >= 0 {
                     show_disk(d, index as usize);
+                }
+            }
+            IDD_SHRINK => {
+                let Some(distro) = selected.borrow().clone() else {
+                    return;
+                };
+                if confirm_shrink(d, &distro) {
+                    confirmed.set(true);
+                    d.close();
                 }
             }
             IDD_COPY => {
@@ -1096,6 +1136,30 @@ pub unsafe fn show_wsl_assistant(state: &WindowState) {
         hwnd: Cell::new(null_mut()),
     };
     dialog.run();
+    if confirmed.get() {
+        if let Some(distro) = selected.take() {
+            state.start_wsl_shrink(distro);
+        }
+    }
+}
+
+unsafe fn confirm_shrink(d: &Dialog, distro: &WslDistro) -> bool {
+    let mode = if d.state.is_dry_run() {
+        "Dry Run is ON: wgd only shows the steps in the log."
+    } else {
+        "Dry Run is OFF: wgd starts now."
+    };
+    let prompt = format!(
+        "Shrink the disk of {}?\n{}\n\n\
+         1. Linux releases its empty blocks (fstrim).\n\
+         2. wgd runs wsl --shutdown. This stops ALL distros and Docker Desktop, so save your work in WSL first.\n\
+         3. Windows compacts the disk file. This can take some minutes. You cannot use this distro meanwhile.\n\n\
+         Your Linux files do not change. As with every disk operation, keep a backup of important files.\n\n{mode}",
+        distro.name,
+        distro.disk.display()
+    );
+    let flags = MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2;
+    message_box(d.hwnd.get(), &prompt, "Shrink WSL Disk", flags) == IDYES
 }
 
 /// A terminal runs every line of a multi-line paste. The command that deletes a distro is

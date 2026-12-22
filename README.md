@@ -43,8 +43,8 @@ Start `wgd.exe` without options.
 | **Tools > Ignore List & Overrides** | Shows and removes ignored paths, and shows which external rule files are active. |
 | **Tools > Project Folders** | Chooses the folders to search for projects. Scan lists their build folders (`node_modules`, `.venv`, `target`, and more) with one row per project, its size, and its idle time. They are Tier 2. A build folder counts only if the file that can rebuild it (for example `package.json`) is next to it. |
 | **Tools > Cleanup History** | Lists previous runs and the change in free space. |
-| **Tools > WSL VHDX Repack Assistant** | Shows the manual commands to shrink a WSL or Docker disk. It never runs them. |
-| **Tools > Opt-In WSL Cache Cleanup** | Cleans caches inside WSL after two confirmations. It supports Dry Run and never deletes a `.vhdx` file. |
+| **Tools > Shrink WSL Disk** | Returns the empty space in the disk file of a WSL distro to Windows. It keeps your Linux files, needs no Administrator rights, and supports Dry Run. It runs `fstrim` in the distro, then `wsl --shutdown`, which stops all distros and Docker Desktop, and then compacts the file. For a Docker disk, it shows only the manual commands. |
+| **Tools > Opt-In WSL Cache Cleanup** | Cleans caches inside WSL after two confirmations. It supports Dry Run and never deletes a `.vhdx` file. The disk file keeps its size until you shrink it. |
 | **View** | Shows or hides the tree panel and the empty items, changes the dark or light theme, and refreshes the drive gauges. |
 | **Help > Audit Embedded Rules** | Checks the built-in rules against the Hard Blocklist. |
 

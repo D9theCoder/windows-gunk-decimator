@@ -75,6 +75,9 @@ pub trait WslExecutor {
         step: &WslStep,
         on_line: &mut dyn FnMut(&str),
     ) -> Result<i32, String>;
+
+    /// Stops all distros and the WSL virtual machine.
+    fn shutdown(&self) -> Result<(), String>;
 }
 
 /// Real Windows `wsl.exe` executor with hidden console window and live stdout/stderr streaming.
@@ -166,6 +169,19 @@ impl WslExecutor for RealWslExecutor {
             .wait()
             .map_err(|e| format!("Failed waiting for wsl.exe step '{}': {e}", step.label))?;
         Ok(status.code().unwrap_or(-1))
+    }
+
+    fn shutdown(&self) -> Result<(), String> {
+        let output = Command::new("wsl.exe")
+            .arg("--shutdown")
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("Failed to start wsl.exe: {e}"))?;
+        if output.status.success() {
+            return Ok(());
+        }
+        let text = decode_wsl_output(&output.stdout);
+        Err(format!("wsl --shutdown failed: {}", text.trim()))
     }
 }
 

@@ -10,3 +10,4 @@ pub mod resolvers;
 pub mod rules;
 pub mod system;
 pub mod wsl;
+pub mod wsl_disk;

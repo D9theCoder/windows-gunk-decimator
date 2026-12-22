@@ -839,6 +839,10 @@ impl WslExecutor for MockWslExecutor {
         on_line(&format!("done: {}", step.label));
         Ok(0)
     }
+
+    fn shutdown(&self) -> Result<(), String> {
+        Err("not expected".to_string())
+    }
 }
 
 #[test]

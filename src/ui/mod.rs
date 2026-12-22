@@ -81,6 +81,7 @@ use crate::core::system::{list_running_processes, UiSettings, UserState, Win32Se
 use crate::core::wsl::{
     build_wsl_commands, execute_wsl_cleanup, RealWslExecutor, WslCleanupOptions, WslCleanupSummary,
 };
+use crate::core::wsl_disk::{shrink_wsl_disk, trim_step, ShrinkReport, WslDistro};
 use custom_draw::{BarScale, DriveGauge};
 use theme::Theme;
 use tree::{TreePanel, TreeResult};
@@ -176,6 +177,10 @@ enum UiEvent {
     Drives(Vec<DriveSpaceInfo>),
     LogLine(String),
     WslCleanComplete(WslCleanupSummary),
+    WslShrinkComplete {
+        disk: PathBuf,
+        result: Result<ShrinkReport, String>,
+    },
     Error(String),
 }
 
@@ -758,10 +763,7 @@ unsafe fn create_menu_bar() -> HMENU {
             (IDM_IGNORE_LIST, "&Ignore List && Overrides..."),
             (IDM_PROJECT_FOLDERS, "&Project Folders..."),
             (IDM_HISTORY, "Cleanup &History..."),
-            (
-                IDM_WSL_ASSISTANT,
-                "WSL VHDX &Repack Assistant (Read-Only)...",
-            ),
+            (IDM_WSL_ASSISTANT, "Shrink &WSL Disk..."),
             (IDC_BTN_WSL, "&Opt-In WSL Cache Cleanup..."),
         ],
     );
@@ -927,7 +929,7 @@ impl WindowState {
         let hwnd = self.hwnd.get();
         if self.busy.get() {
             let text = if self.deleting.get() {
-                "A cleanup is running.\n\nStop it and exit? wgd closes after it has restarted the services that it paused."
+                "A cleanup or disk shrink is running.\n\nStop it and exit? wgd closes after the current step has ended and paused services run again."
             } else {
                 "An operation is currently running in the background.\n\nExit anyway?"
             };
@@ -2027,6 +2029,11 @@ impl WindowState {
                 ));
                 self.finish_operation();
             }
+            UiEvent::WslShrinkComplete { disk, result } => {
+                self.show_shrink_result(&disk, result);
+                self.finish_operation();
+                self.refresh_drives();
+            }
             UiEvent::Error(err) => {
                 self.log(&format!("Error: {err}"));
                 self.finish_operation();
@@ -2656,6 +2663,86 @@ impl WindowState {
             });
             queue.push(UiEvent::WslCleanComplete(summary));
         });
+    }
+
+    unsafe fn start_wsl_shrink(&self, distro: WslDistro) {
+        if self.busy.get() {
+            return;
+        }
+        if self.is_dry_run() {
+            self.log(&format!(
+                "[DRY RUN] Shrink {} (nothing was run or changed):",
+                distro.disk.display()
+            ));
+            self.log(&format!(
+                "  [DRY RUN] wsl.exe -d {} -u root -- sh -lc \"{}\"",
+                distro.name,
+                trim_step().command
+            ));
+            self.log("  [DRY RUN] wsl.exe --shutdown");
+            self.log("  [DRY RUN] Compact the disk file. Clear [Dry Run (Preview)] to do it.");
+            return;
+        }
+        self.begin_operation(format!("Shrinking the disk of {}", distro.name), 0);
+        self.deleting.set(true);
+        self.log(&format!("Shrinking {}...", distro.disk.display()));
+        let cancel = Arc::clone(&self.cancel.borrow());
+        let queue = self.queue();
+        thread::spawn(move || {
+            let mut shown = None;
+            let result = shrink_wsl_disk(
+                &RealWslExecutor,
+                &distro,
+                &cancel,
+                &mut |line| queue.push(UiEvent::LogLine(format!("[WSL] {line}"))),
+                &mut |percent| {
+                    if shown.replace(percent) != Some(percent) {
+                        queue.push(UiEvent::Progress {
+                            current: percent as usize,
+                            total: 100,
+                            activity: format!("Compacting the disk of {}: {percent}%", distro.name),
+                        });
+                    }
+                },
+            );
+            queue.push(UiEvent::WslShrinkComplete {
+                disk: distro.disk,
+                result,
+            });
+        });
+    }
+
+    unsafe fn show_shrink_result(&self, disk: &Path, result: Result<ShrinkReport, String>) {
+        let report = match result {
+            Ok(report) => report,
+            Err(e) => {
+                self.log(&format!("The disk was not shrunk. {e}."));
+                return;
+            }
+        };
+        self.log(&format!(
+            "Disk shrink {}: {} -> {} ({} returned to Windows).",
+            if report.canceled {
+                "stopped"
+            } else {
+                "complete"
+            },
+            format_bytes(report.before),
+            format_bytes(report.after),
+            format_bytes(report.before.saturating_sub(report.after))
+        ));
+        for known in self.wsl_reports.borrow_mut().iter_mut() {
+            if known.path == disk {
+                known.bytes = report.after;
+            }
+        }
+        let selected = self.selected_uid();
+        for row in self.rows.borrow_mut().iter_mut() {
+            if row.rule_id == "WSL" && row.paths.first().is_some_and(|p| p == disk) {
+                row.bytes = report.after;
+            }
+        }
+        self.rebuild_list(selected);
     }
 
     unsafe fn ignore_row(&self, index: usize) {

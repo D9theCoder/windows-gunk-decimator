@@ -58,7 +58,7 @@ Both `windows-sys` and `windows` are official crates from `microsoft/windows-rs`
 +-------------------------------------------------------------------+
 |                     Win32 Native GUI (src/ui)                     |
 |  Menu | Toolbar | Drive Gauges | Filter | ListView | Tree | Log   |
-|  Dialogs: Rule Audit, Ignore List, History, WSL Repack Assistant  |
+|  Dialogs: Rule Audit, Ignore List, History, WSL Disk Shrinker     |
 |  (Posts commands to background std::thread; receives WM_APP msgs) |
 +---------------------------------+---------------------------------+
                                   |
@@ -108,6 +108,7 @@ Both `windows-sys` and `windows` are official crates from `microsoft/windows-rs`
 | `src/core/fs_win32.rs` | Directory enumeration, measurement, deletion |
 | `src/core/system.rs` | Process list, `ServiceGuard`, ignore list, cleanup logs |
 | `src/core/wsl.rs` | Opt-in WSL cache cleanup behind the `WslExecutor` trait |
+| `src/core/wsl_disk.rs` | Compacts the disk of a registered WSL distro in place (`fstrim`, `wsl --shutdown`, `CompactVirtualDisk`); the only code that changes a `.vhdx` file |
 | `src/core/personal_rule.rs` | Drafts a Tier 2 rule for one folder and checks what the folder holds |
 | `src/core/projects.rs` | Project finder: build folders with a manifest, and the idle time of each project |
 | `src/core/opt_in.rs` | Opt-in deletion of WebView2 profiles and orphaned VS Code workspaces; the only code that may relax the browser-data rules, for one verified folder |
@@ -156,7 +157,7 @@ notes = "Stops Windows Update & BITS briefly, clears downloaded update cache, re
   - Chromium/Electron cache subdirs: `Cache`, `Code Cache`, `GPUCache`, `Service Worker\CacheStorage` (never `Cookies`, `Database`, `IndexedDB`, `Local Storage`, `Sessions`, or logins).
   - Deduplicated against already-covered Rule Bank targets.
 - `project_builds`: Searches `targets` (depth 8) for projects and lists build folders whose manifest is next to them, one Tier 2 row per project with its idle time. Drive roots, the user profile, and program folders are refused as targets.
-- `wsl_report`: Read-only inspection of `ext4.vhdx` / `docker_data.vhdx` disk file sizes (and optional opt-in WSL cache commands via `wsl.exe` / `wsl -u root --`: npm/npx, `uv`, T3 logs, `journalctl --vacuum-size=50M`, `apt clean`). Never deletes or auto-compacts `.vhdx`.
+- `wsl_report`: Read-only inspection of `ext4.vhdx` / `docker_data.vhdx` disk file sizes (and optional opt-in WSL cache commands via `wsl.exe` / `wsl -u root --`: npm/npx, `uv`, T3 logs, `journalctl --vacuum-size=50M`, `apt clean`). Never deletes `.vhdx`. Only **Tools > Shrink WSL Disk** compacts one, after a confirmation.
 
 ### 4.2 User State (Minimal)
 
@@ -301,4 +302,4 @@ All phases are complete.
 - Optional Authenticode signing in the release workflow (skipped without the `CODESIGN_PFX_*` secrets), plus a signing and SmartScreen guide (`docs/SIGNING.md`).
 - Scoop and WinGet manifest templates (`packaging/scoop/wgd.json`, `packaging/winget/D9theCoder.wgd.yaml`). The version and hash are set after each release.
 - Community/team `wgd-rules.toml` pack import with a Hard Blocklist audit report, and a tested example pack (`packaging/example-rule-pack.toml`).
-- Read-only guided WSL `.vhdx` repack command generator (`wsl --export` → `--unregister` → `--import`; never touches `.vhdx` directly).
+- Read-only guided WSL `.vhdx` repack command generator (`wsl --export` → `--unregister` → `--import`), later extended with an in-place compaction of WSL distro disks.
