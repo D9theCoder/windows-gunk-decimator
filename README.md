@@ -113,14 +113,18 @@ A rule with the `id` of an existing rule replaces the full rule. Set `enabled = 
 
 ## Release and packaging
 
-A tag that matches the version in `Cargo.toml` starts [`release.yml`](.github/workflows/release.yml):
+Each push to `main` publishes a release with [`release.yml`](.github/workflows/release.yml). The workflow runs all CI checks, builds the binary, checks the size limit, creates the tag, and publishes `wgd-x86_64-windows.exe` with `SHA256SUMS.txt`. If a check fails, there is no release.
 
-```powershell
-git tag v0.2.0
-git push origin v0.2.0
-```
+The commits since the last release decide the version:
 
-The workflow runs the tests, builds the binary, checks the size limit, and publishes `wgd-x86_64-windows.exe` with `SHA256SUMS.txt`. A manual run (`workflow_dispatch`) uploads the same files as workflow artifacts and does not publish a release.
+| Commits | Example |
+| :--- | :--- |
+| At least one `feat:` or a breaking change (`feat!:`, `BREAKING CHANGE:`) | 0.2.0 → 0.3.0 |
+| Only other commits (`fix:`, `docs:`, `chore:`, ...) | 0.2.0 → 0.2.1 |
+
+From 1.0.0 on, a breaking change raises the first number. To choose a version yourself, set a higher `version` in `Cargo.toml`. The workflow does not commit the version, so a local build shows the version in `Cargo.toml`. To push without a release, write `[skip ci]` in the last commit message. This also skips the checks.
+
+A manual run (`workflow_dispatch`) uploads the same files as workflow artifacts and does not publish a release.
 
 | File | Purpose |
 | :--- | :--- |

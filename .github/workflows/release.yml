@@ -2,25 +2,61 @@ name: Release
 
 on:
   push:
-    tags: ['v*']
+    branches: [main]
   workflow_dispatch:
 
 permissions:
-  contents: write
-  id-token: write
-  attestations: write
+  contents: read
+
+# One release at a time, so that two pushes never get the same version. If several pushes wait,
+# GitHub keeps only the newest one, and its release contains the commits of the others.
+concurrency:
+  group: release-${{ github.event_name }}
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  checks:
+    uses: ./.github/workflows/ci.yml
+
+  version:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.next.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Choose the version
+        id: next
+        shell: pwsh
+        run: |
+          $version = ./.github/scripts/next-version.ps1
+          if ($version) {
+            Write-Host "Next version: $version"
+          } else {
+            Write-Host '::notice::This commit already has a release.'
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+
   release:
+    needs: [checks, version]
+    if: needs.version.outputs.version != ''
     runs-on: windows-latest
     timeout-minutes: 45
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     defaults:
       run:
         shell: pwsh
     env:
+      VERSION: ${{ needs.version.outputs.version }}
       HAS_SIGNPATH: ${{ secrets.SIGNPATH_API_TOKEN != '' && vars.SIGNPATH_ORGANIZATION_ID != '' }}
       HAS_PFX_CODESIGN: ${{ secrets.CODESIGN_PFX_BASE64 != '' && secrets.CODESIGN_PFX_PASSWORD != '' }}
     steps:
@@ -28,19 +64,8 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
-      - name: Check that the tag matches Cargo.toml
-        if: startsWith(github.ref, 'refs/tags/v')
-        run: |
-          $metadata = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
-          if ($LASTEXITCODE -ne 0) { throw "cargo metadata exited with $LASTEXITCODE" }
-          $expected = "v$($metadata.packages[0].version)"
-          if ($env:GITHUB_REF_NAME -cne $expected) {
-            throw "Tag $env:GITHUB_REF_NAME does not match the Cargo.toml version ($expected)"
-          }
-          Write-Host "Tag $env:GITHUB_REF_NAME matches Cargo.toml"
-
-      - name: Test
-        run: cargo test --locked
+      - name: Set the version
+        run: ./.github/scripts/set-version.ps1 $env:VERSION
 
       - name: Build release
         run: cargo build --release --locked
@@ -120,8 +145,9 @@ jobs:
       # wgd.exe is a GUI-subsystem binary: the pipe makes PowerShell wait for it and set $LASTEXITCODE.
       - name: Read-only smoke checks
         run: |
-          .\dist\wgd-x86_64-windows.exe --version | Out-String
+          $shown = (.\dist\wgd-x86_64-windows.exe --version | Out-String).Trim()
           if ($LASTEXITCODE -ne 0) { throw "--version exited with $LASTEXITCODE" }
+          if ($shown -cne "wgd $env:VERSION") { throw "The binary shows '$shown', not 'wgd $env:VERSION'" }
           .\dist\wgd-x86_64-windows.exe --audit-rules | Out-String
           if ($LASTEXITCODE -ne 0) { throw "--audit-rules exited with $LASTEXITCODE" }
 
@@ -140,11 +166,11 @@ jobs:
           subject-path: dist/wgd-x86_64-windows.exe
 
       - name: Publish GitHub Release
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create $env:GITHUB_REF_NAME dist/wgd-x86_64-windows.exe dist/SHA256SUMS.txt --verify-tag --title "wgd $env:GITHUB_REF_NAME" --generate-notes
+          gh release create "v$env:VERSION" dist/wgd-x86_64-windows.exe dist/SHA256SUMS.txt --target $env:GITHUB_SHA --title "wgd v$env:VERSION" --generate-notes
           if ($LASTEXITCODE -ne 0) { throw "gh release create exited with $LASTEXITCODE" }
 
       - name: Upload workflow artifacts

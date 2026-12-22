@@ -118,7 +118,7 @@ Both `windows-sys` and `windows` are official crates from `microsoft/windows-rs`
 | `src/ui/tests.rs`, `tests/core_tests.rs` | UI tests and core tests on temporary fixtures |
 | `rules/default_rules.toml` | Embedded rule bank |
 | `build.rs`, `app.manifest`, `wgd.rc`, `assets/wgd.ico` | Application manifest and icon |
-| `.github/workflows/{ci,release}.yml` | CI checks and tag-triggered releases |
+| `.github/workflows/{ci,release}.yml`, `.github/scripts/` | CI checks, and a release for each push to `main` |
 | `packaging/` | Scoop and WinGet templates, example rule pack |
 | `.agents/skills/` | Skills for AI agents. `.claude/skills/` has a symbolic link for each skill |
 | `docs/SIGNING.md` | Code signing and SmartScreen guide |
@@ -298,7 +298,7 @@ All phases are complete.
 - Subtle color-coded Tier/Status badges plus instant client-side rule search & filter chips.
 
 ### Phase 4 — Distribution, Signing & Extensibility (Completed)
-- Tag-triggered GitHub Releases (`.github/workflows/release.yml`): checks the tag against `Cargo.toml`, runs the tests, the 5 MB size gate, and the read-only smoke checks, then publishes `wgd-x86_64-windows.exe` and `SHA256SUMS.txt`. A manual run uploads workflow artifacts only.
+- A GitHub Release for each push to `main` (`.github/workflows/release.yml`): runs the CI checks, gets the version from the commits since the last tag, runs the 5 MB size gate, and the read-only smoke checks, then publishes `wgd-x86_64-windows.exe` and `SHA256SUMS.txt`. A manual run uploads workflow artifacts only.
 - Optional Authenticode signing in the release workflow (skipped without the `CODESIGN_PFX_*` secrets), plus a signing and SmartScreen guide (`docs/SIGNING.md`).
 - Scoop and WinGet manifest templates (`packaging/scoop/wgd.json`, `packaging/winget/D9theCoder.wgd.yaml`). The version and hash are set after each release.
 - Community/team `wgd-rules.toml` pack import with a Hard Blocklist audit report, and a tested example pack (`packaging/example-rule-pack.toml`).

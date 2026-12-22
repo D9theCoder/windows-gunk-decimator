@@ -81,7 +81,7 @@ gh variable set SIGNPATH_ORGANIZATION_ID --body "<org-guid>"     # organization 
 
 Optional override variables if you use different slugs: `SIGNPATH_PROJECT_SLUG`, `SIGNPATH_POLICY_SLUG`, `SIGNPATH_ARTIFACT_SLUG`.
 
-Once set, pushing a tag (`git tag v0.2.0 && git push origin v0.2.0`) automatically builds, submits `wgd-x86_64-windows.exe` to SignPath, verifies the Authenticode signature, generates `SHA256SUMS.txt` and a GitHub Build Provenance Attestation, and publishes the signed release.
+Once set, each push to `main` automatically builds, submits `wgd-x86_64-windows.exe` to SignPath, verifies the Authenticode signature, generates `SHA256SUMS.txt` and a GitHub Build Provenance Attestation, and publishes the signed release.
 
 ## 4. Sign releases with a `.pfx` certificate
 
