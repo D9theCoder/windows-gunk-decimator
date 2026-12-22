@@ -20,8 +20,8 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::UI::Shell::{
     FileOperation, IFileOperation, IFileOperationProgressSink, IFileOperationProgressSink_Impl,
-    IShellItem, SHCreateItemFromParsingName, FOFX_ADDUNDORECORD, FOFX_EARLYFAILURE,
-    FOFX_RECYCLEONDELETE, FOF_NO_UI, SIGDN_FILESYSPATH, TSF_DELETE_RECYCLE_IF_POSSIBLE,
+    IShellItem, SHCreateItemFromParsingName, FOFX_ADDUNDORECORD, FOFX_RECYCLEONDELETE, FOF_NO_UI,
+    SIGDN_FILESYSPATH, TSF_DELETE_RECYCLE_IF_POSSIBLE,
 };
 use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS};
 use windows_sys::Win32::Storage::FileSystem::{
@@ -48,6 +48,11 @@ const POLICIES_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Policies\
 pub trait Trash {
     /// `length` is the length of all files in `path`. Returns the new place.
     fn take(&self, path: &Path, length: u64) -> Result<PathBuf, Refusal>;
+
+    /// Like `take` for each entry. The result has the same order.
+    fn take_all(&self, entries: &[(PathBuf, u64)]) -> Vec<Result<PathBuf, Refusal>> {
+        entries.iter().map(|(p, len)| self.take(p, *len)).collect()
+    }
 }
 
 /// The reason why an entry stays where it is.
@@ -101,25 +106,69 @@ impl Drop for RecycleBin {
 
 impl Trash for RecycleBin {
     fn take(&self, path: &Path, length: u64) -> Result<PathBuf, Refusal> {
-        // Windows permanently deletes an entry that is larger than the bin, and it removes older
-        // entries from a full bin. It does both without a question, so this check comes first.
+        self.reserve(path, length)?;
+        let outcome = Outcome::default();
+        let started = unsafe { delete_to_bin(&[(path, &outcome)]) };
+        let result = finish(&outcome).unwrap_or_else(|| {
+            Err(match started {
+                Err(e) => refusal(e.code()),
+                Ok(()) => Refusal::Other("Windows did not move it".to_string()),
+            })
+        });
+        if result.is_err() {
+            self.give_back(path, length);
+        }
+        result
+    }
+
+    /// One operation of the shell for all entries, because its start takes most of the time.
+    fn take_all(&self, entries: &[(PathBuf, u64)]) -> Vec<Result<PathBuf, Refusal>> {
+        let reserved: Vec<Result<Outcome, Refusal>> = entries
+            .iter()
+            .map(|(path, length)| self.reserve(path, *length).map(|()| Outcome::default()))
+            .collect();
+        let batch: Vec<(&Path, &Outcome)> = entries
+            .iter()
+            .zip(&reserved)
+            .filter_map(|((path, _), outcome)| Some((path.as_path(), outcome.as_ref().ok()?)))
+            .collect();
+        if !batch.is_empty() {
+            // Each entry has its own result, so the result of the whole operation adds nothing.
+            let _ = unsafe { delete_to_bin(&batch) };
+        }
+        entries
+            .iter()
+            .zip(&reserved)
+            .map(|((path, length), outcome)| {
+                let result = finish(outcome.as_ref().map_err(Clone::clone)?);
+                if !matches!(result, Some(Ok(_))) {
+                    self.give_back(path, *length);
+                }
+                // The operation can stop before it gets to an entry.
+                result.unwrap_or_else(|| self.take(path, *length))
+            })
+            .collect()
+    }
+}
+
+impl RecycleBin {
+    /// Windows permanently deletes an entry that is larger than the bin, and it removes older
+    /// entries from a full bin. It does both without a question, so this check comes first.
+    fn reserve(&self, path: &Path, length: u64) -> Result<(), Refusal> {
         let letter = drive_letter(path).ok_or(Refusal::NoRoom)?;
         let mut rooms = self.room.borrow_mut();
         let room = rooms.entry(letter).or_insert_with(|| room_on_drive(letter));
         if length >= *room {
             return Err(Refusal::NoRoom);
         }
-        let outcome = Outcome::default();
-        let started = unsafe { delete_to_bin(path, &outcome) };
-        let outcome = lock(&outcome).take();
-        match (outcome, started) {
-            (Some(Ok(to)), _) => {
-                *room -= length;
-                Ok(to)
-            }
-            (Some(Err(refusal)), _) => Err(refusal),
-            (None, Err(e)) => Err(refusal(e.code())),
-            (None, Ok(())) => Err(Refusal::Other("Windows did not move it".to_string())),
+        *room -= length;
+        Ok(())
+    }
+
+    fn give_back(&self, path: &Path, length: u64) {
+        let mut rooms = self.room.borrow_mut();
+        if let Some(room) = drive_letter(path).and_then(|letter| rooms.get_mut(&letter)) {
+            *room += length;
         }
     }
 }
@@ -130,16 +179,26 @@ fn lock(outcome: &Outcome) -> MutexGuard<'_, Option<Result<PathBuf, Refusal>>> {
     outcome.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-unsafe fn delete_to_bin(path: &Path, outcome: &Outcome) -> ComResult<()> {
-    let plain = strip_extended_prefix(path);
-    let name = wide(&plain.to_string_lossy());
-    let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(name.as_ptr()), None)?;
+fn finish(outcome: &Outcome) -> Option<Result<PathBuf, Refusal>> {
+    lock(outcome).take()
+}
+
+unsafe fn delete_to_bin(entries: &[(&Path, &Outcome)]) -> ComResult<()> {
     let operation: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
-    operation.SetOperationFlags(
-        FOF_NO_UI | FOFX_RECYCLEONDELETE | FOFX_ADDUNDORECORD | FOFX_EARLYFAILURE,
-    )?;
-    let watch: IFileOperationProgressSink = Watch(Arc::clone(outcome)).into();
-    operation.DeleteItem(&item, &watch)?;
+    operation.SetOperationFlags(FOF_NO_UI | FOFX_RECYCLEONDELETE | FOFX_ADDUNDORECORD)?;
+    for (path, outcome) in entries {
+        let plain = strip_extended_prefix(path);
+        let name = wide(&plain.to_string_lossy().replace('/', "\\"));
+        let queued = SHCreateItemFromParsingName(PCWSTR(name.as_ptr()), None).and_then(
+            |item: IShellItem| {
+                let watch: IFileOperationProgressSink = Watch(Arc::clone(outcome)).into();
+                operation.DeleteItem(&item, &watch)
+            },
+        );
+        if let Err(e) = queued {
+            *lock(outcome) = Some(Err(refusal(e.code())));
+        }
+    }
     operation.PerformOperations()
 }
 
@@ -511,6 +570,39 @@ mod tests {
             assert!(!entry.from.exists() && entry.to.exists());
             assert!(info_file(&entry.to).unwrap().exists());
         }
+
+        // In a group, an entry in use stays complete, and all others move.
+        let group: Vec<(PathBuf, u64)> = (0..6)
+            .map(|n| {
+                let dir = home.join(format!("group{n}"));
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(dir.join("a.txt"), "a").unwrap();
+                std::fs::write(dir.join("z.txt"), "z").unwrap();
+                (dir, if n == 4 { u64::MAX } else { 2 })
+            })
+            .chain([(home.join("missing"), 0)])
+            .collect();
+        let used = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(group[2].0.join("z.txt"))
+            .unwrap();
+        let results = bin.take_all(&group);
+        drop(used);
+        assert_eq!(results[2], Err(Refusal::InUse));
+        assert_eq!(results[4], Err(Refusal::NoRoom));
+        assert!(matches!(results[6], Err(Refusal::Other(_))));
+        assert_eq!(std::fs::read_dir(&group[2].0).unwrap().count(), 2);
+        let moved: Vec<Recycled> = [0, 1, 3, 5]
+            .into_iter()
+            .map(|n| Recycled {
+                from: group[n].0.clone(),
+                to: results[n].clone().unwrap(),
+            })
+            .collect();
+        assert!(moved.iter().all(|e| is_in_bin(e) && !e.from.exists()));
+        assert_eq!(restore(&moved, &ctx), (4, Vec::new()));
+        assert!(group[5].0.join("z.txt").exists());
 
         // Something new in the old place is never replaced.
         std::fs::write(home.join("one.txt"), "new").unwrap();

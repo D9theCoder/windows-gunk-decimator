@@ -1136,6 +1136,52 @@ pub fn recycle_path_with(
     trash: &dyn Trash,
     limits: &WalkLimits,
 ) -> DeleteStats {
+    // A group is faster than single entries, but the user can stop only between groups.
+    const GROUP: usize = 100;
+    let mut entries = Vec::new();
+    let mut stats = find_recyclable(
+        path,
+        take_root_dir,
+        excludes,
+        blocklist,
+        limits,
+        &mut entries,
+    );
+    while !entries.is_empty() && !limits.canceled() {
+        let rest = entries.split_off(entries.len().min(GROUP));
+        let group = std::mem::replace(&mut entries, rest);
+        let lengths: Vec<(PathBuf, u64)> = group
+            .iter()
+            .map(|(path, plan)| (path.clone(), plan.length))
+            .collect();
+        for ((path, plan), result) in group.into_iter().zip(trash.take_all(&lengths)) {
+            match result {
+                Ok(to) => {
+                    stats.bytes_recycled += plan.bytes_freed;
+                    stats.files_recycled += plan.files_deleted;
+                    stats.recycled.push(Recycled { from: path, to });
+                }
+                Err(e) => {
+                    stats.preserved = true;
+                    stats.skipped_locked += u64::from(e == Refusal::InUse);
+                    stats.push_error(format!("Kept {}: {e}", path.display()));
+                }
+            }
+        }
+    }
+    stats
+}
+
+/// Adds the entries for the Recycle Bin to `found`, with what each one contains. The result has
+/// everything else, for example the blocked paths.
+fn find_recyclable(
+    path: &Path,
+    take_root_dir: bool,
+    excludes: &[String],
+    blocklist: &HardBlocklist,
+    limits: &WalkLimits,
+    found: &mut Vec<(PathBuf, DeleteStats)>,
+) -> DeleteStats {
     let plan = delete_path_with(path, take_root_dir, excludes, blocklist, true, limits);
     if plan.files_deleted == 0 && plan.dirs_deleted == 0 {
         return plan;
@@ -1150,7 +1196,8 @@ pub fn recycle_path_with(
     }
     let is_dir = attrs & FILE_ATTRIBUTE_DIRECTORY != 0;
     if !is_dir || (take_root_dir && !plan.preserved) {
-        return recycle_entry(path, &plan, trash);
+        found.push((path, plan));
+        return DeleteStats::default();
     }
 
     let mut stats = DeleteStats {
@@ -1164,36 +1211,19 @@ pub fn recycle_path_with(
                     break;
                 }
                 let whole = !limits.keeps(entry.ctime, entry.mtime);
-                stats.merge(recycle_path_with(
+                stats.merge(find_recyclable(
                     &entry.path,
                     whole,
                     &excludes,
                     blocklist,
-                    trash,
                     limits,
+                    found,
                 ));
             }
         }
         Err(err) => {
             stats.skipped_locked += u64::from(is_lock_or_perm_error(err));
             stats.push_error(format!("Cannot read dir {} (err={err})", path.display()));
-        }
-    }
-    stats
-}
-
-fn recycle_entry(path: PathBuf, plan: &DeleteStats, trash: &dyn Trash) -> DeleteStats {
-    let mut stats = DeleteStats::default();
-    match trash.take(&path, plan.length) {
-        Ok(to) => {
-            stats.bytes_recycled = plan.bytes_freed;
-            stats.files_recycled = plan.files_deleted;
-            stats.recycled.push(Recycled { from: path, to });
-        }
-        Err(e) => {
-            stats.preserved = true;
-            stats.skipped_locked += u64::from(e == Refusal::InUse);
-            stats.push_error(format!("Kept {}: {e}", path.display()));
         }
     }
     stats
