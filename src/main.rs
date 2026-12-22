@@ -15,6 +15,7 @@ use windows_gunk_decimator::core::rules::{
     add_project_folders, load_rules_layered_all, EMBEDDED_RULES_TOML,
 };
 use windows_gunk_decimator::core::system::UserState;
+use windows_gunk_decimator::core::update::UPDATED_BY_OPTION;
 use windows_gunk_decimator::ui;
 
 use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
@@ -106,6 +107,7 @@ fn main() {
     let mut audit_mode = false;
     let mut audit_path: Option<PathBuf> = None;
     let mut user_profile_override: Option<PathBuf> = None;
+    let mut updated_by: Option<u32> = None;
     let mut parse_error: Option<String> = None;
     let mut i = 0;
 
@@ -153,6 +155,11 @@ fn main() {
                 }
                 user_profile_override = Some(PathBuf::from(&args[i]));
             }
+            // Internal: the old version starts the new one with its process id.
+            UPDATED_BY_OPTION => {
+                i += 1;
+                updated_by = args.get(i).and_then(|pid| pid.parse().ok());
+            }
             other => {
                 cli_mode = true;
                 parse_error = Some(format!("Unknown option: {other}"));
@@ -168,7 +175,7 @@ fn main() {
         .and_then(|p| p.parent().map(PathBuf::from));
 
     if !cli_mode {
-        let code = ui::run_gui(ctx, exe_dir);
+        let code = ui::run_gui(ctx, exe_dir, updated_by);
         std::process::exit(code);
     }
 

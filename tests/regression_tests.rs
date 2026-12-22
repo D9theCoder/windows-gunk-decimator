@@ -397,6 +397,16 @@ fn settings_round_trip_and_survive_damage() {
     assert_eq!(UserState::load_settings(&fx.0), settings);
     std::fs::write(fx.0.join("wgd-settings.json"), "{").unwrap();
     assert_eq!(UserState::load_settings(&fx.0), UiSettings::default());
+
+    // A file of version 0.3 has no update settings. The visible check starts turned on.
+    std::fs::write(
+        fx.0.join("wgd-settings.json"),
+        r#"{"dark":true,"window_size":[900,700],"maximized":false,"show_empty":true}"#,
+    )
+    .unwrap();
+    let old = UserState::load_settings(&fx.0);
+    assert_eq!((old.dark, old.show_empty), (Some(true), true));
+    assert!(old.check_updates && old.last_update_check == 0);
 }
 
 #[test]

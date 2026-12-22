@@ -1,77 +1,305 @@
-//! Owner-drawn and custom-drawn pieces: ListView cells, drive gauges, status bar, dark checkbox.
+//! Custom drawing of standard controls: buttons, list rows, list header, and the filter hint. The
+//! controls stay real Win32 controls, so keyboard, focus, and screen readers work without more code.
 
 use std::ptr::{null, null_mut};
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreatePen, CreateSolidBrush,
-    DeleteDC, DeleteObject, DrawFocusRect, DrawTextW, EndPaint, FillRect, GetDC, InvalidateRect,
-    Polyline, ReleaseDC, SelectObject, SetBkMode, SetTextColor, DRAW_TEXT_FORMAT, DT_CALCRECT,
-    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HDC, HFONT,
-    PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
+    CreateCompatibleBitmap, CreateCompatibleDC, CreateSolidBrush, DeleteDC, DeleteObject,
+    DrawTextW, ExcludeClipRect, FillRect, GetDC, GetWindowDC, InvalidateRect, OffsetRect,
+    ReleaseDC, SelectObject, SetBkMode, SetTextColor, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
+    DT_SINGLELINE, DT_VCENTER, HFONT, TRANSPARENT,
 };
 use windows_sys::Win32::UI::Controls::{
     ImageList_AddMasked, ImageList_Create, ImageList_Destroy, BST_CHECKED, CDDS_ITEMPREPAINT,
-    CDDS_PREPAINT, CDDS_SUBITEM, CDIS_DISABLED, CDIS_FOCUS, CDIS_HOT, CDIS_SELECTED,
-    CDRF_DODEFAULT, CDRF_NEWFONT, CDRF_NOTIFYITEMDRAW, CDRF_NOTIFYSUBITEMDRAW, CDRF_SKIPDEFAULT,
-    DRAWITEMSTRUCT, EM_GETRECT, ILC_COLOR24, ILC_MASK, LVIR_BOUNDS, LVIS_SELECTED,
-    LVM_GETITEMSTATE, LVM_GETSUBITEMRECT, LVM_SETIMAGELIST, LVSIL_STATE, NMCUSTOMDRAW, NMHDR,
-    NMLVCUSTOMDRAW, NM_CUSTOMDRAW, SB_GETPARTS, SB_GETRECT, SB_GETTEXTLENGTHW, SB_GETTEXTW,
+    CDDS_POSTPAINT, CDDS_PREPAINT, CDIS_DISABLED, CDIS_FOCUS, CDIS_HOT, CDIS_SELECTED,
+    CDRF_DODEFAULT, CDRF_NOTIFYITEMDRAW, CDRF_NOTIFYPOSTPAINT, CDRF_SKIPDEFAULT, DRAWITEMSTRUCT,
+    EM_GETRECT, HDF_RIGHT, HDF_SORTDOWN, HDF_SORTUP, HDITEMW, HDI_FORMAT, HDI_TEXT,
+    HDM_GETITEMRECT, HDM_GETITEMW, ILC_COLOR24, ILC_MASK, LVIS_FOCUSED, LVIS_SELECTED,
+    LVM_GETCOLUMNWIDTH, LVM_GETHEADER, LVM_GETITEMCOUNT, LVM_GETITEMRECT, LVM_GETITEMSTATE,
+    LVM_SETIMAGELIST, LVSIL_SMALL, LVSIL_STATE, NMCUSTOMDRAW, NMHDR, NMLVCUSTOMDRAW, NM_CUSTOMDRAW,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus;
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetWindowTextLengthW, SendMessageW, BM_GETCHECK, WM_ERASEBKGND, WM_GETFONT, WM_NCDESTROY,
-    WM_NOTIFY, WM_PAINT,
+    GetClientRect, GetWindowRect, GetWindowTextLengthW, SendMessageW, BM_GETCHECK, HTCLIENT,
+    UISF_HIDEFOCUS, WM_ENABLE, WM_GETFONT, WM_KILLFOCUS, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST,
+    WM_NCPAINT, WM_NOTIFY, WM_PAINT, WM_QUERYUISTATE, WM_SETFOCUS,
 };
 
+use super::gfx::{faded, mix, Align, Graphics, Painter, Rect, Scale};
 use super::theme::{Palette, Theme};
 use super::win::{scale, window_dpi, window_text};
-use super::{UiRow, COL_SIZE, COL_TIER};
-use crate::core::diagnostics::DriveSpaceInfo;
+use super::{tree, UiRow, COLUMNS, COL_CATEGORY, COL_FILES, COL_NAME, COL_SIZE, COL_TIER};
 use crate::core::engine::format_bytes;
 
-const GAUGE_MIN_CELL_WIDTH: i32 = 210;
-const GAUGE_ROW_HEIGHT: i32 = 38;
-const GAUGE_BAR_HEIGHT: i32 = 10;
-const GAUGE_GAP: i32 = 16;
-const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+pub const ROW_HEIGHT: i32 = 32;
+const CHECK_CELL_WIDTH: i32 = 30;
+const CHECK_SIZE: f32 = 16.0;
+const RADIUS: f32 = 4.0;
+
+/// Code points of Segoe Fluent Icons and Segoe MDL2 Assets.
+pub mod icon {
+    pub const SEARCH: char = '\u{E721}';
+    pub const DELETE: char = '\u{E74D}';
+    pub const PREVIEW: char = '\u{E890}';
+    pub const STOP: char = '\u{E71A}';
+    pub const SHIELD: char = '\u{EA18}';
+    pub const LOCK: char = '\u{E72E}';
+    pub const CHECK: char = '\u{E73E}';
+    pub const UP: char = '\u{E74A}';
+    pub const REFRESH: char = '\u{E72C}';
+    pub const CHEVRON_DOWN: char = '\u{E70D}';
+    pub const CHEVRON_UP: char = '\u{E70E}';
+    pub const CHEVRON_RIGHT: char = '\u{E76C}';
+    pub const DOWNLOAD: char = '\u{E896}';
+}
 
 pub unsafe fn redraw(hwnd: HWND) {
     InvalidateRect(hwnd, null(), 0);
 }
 
-pub unsafe fn fill(hdc: HDC, rc: &RECT, color: u32) {
-    let brush = CreateSolidBrush(color);
-    FillRect(hdc, rc, brush);
-    DeleteObject(brush);
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ButtonKind {
+    /// The next step. Only one button on the screen has this look.
+    Primary,
+    Normal,
+    /// No frame until the pointer is on it.
+    Quiet,
+    /// Radio button that switches the view.
+    Tab,
+    /// Check box with the look of an on/off switch.
+    Switch,
+    CheckBox,
 }
 
-unsafe fn draw_text(hdc: HDC, text: &str, rc: &RECT, color: u32, format: DRAW_TEXT_FORMAT) {
-    let wide: Vec<u16> = text.encode_utf16().collect();
-    let mut rc = *rc;
-    SetBkMode(hdc, TRANSPARENT as i32);
-    SetTextColor(hdc, color);
-    DrawTextW(
-        hdc,
-        wide.as_ptr(),
-        wide.len() as i32,
-        &mut rc,
-        format | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
-    );
+#[derive(Debug, Clone, Copy)]
+pub struct ButtonLook {
+    pub kind: ButtonKind,
+    pub icon: Option<char>,
+    /// The button opens a menu.
+    pub menu: bool,
 }
 
-unsafe fn text_width(hdc: HDC, text: &str) -> i32 {
-    let wide: Vec<u16> = text.encode_utf16().collect();
-    let mut rc: RECT = std::mem::zeroed();
-    DrawTextW(
-        hdc,
-        wide.as_ptr(),
-        wide.len() as i32,
-        &mut rc,
-        DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
-    );
-    rc.right - rc.left
+pub const fn look(kind: ButtonKind, icon: Option<char>) -> ButtonLook {
+    ButtonLook {
+        kind,
+        icon,
+        menu: false,
+    }
+}
+
+/// `true` if the focus frame must be visible. Windows hides it while the user works with a mouse.
+pub unsafe fn shows_focus(hwnd: HWND) -> bool {
+    GetFocus() == hwnd
+        && SendMessageW(hwnd, WM_QUERYUISTATE, 0, 0) as usize & UISF_HIDEFOCUS as usize == 0
+}
+
+/// Handles `NM_CUSTOMDRAW` of a button. `background` is `None` on Mica.
+pub unsafe fn draw_button(
+    cd: &NMCUSTOMDRAW,
+    gfx: &Graphics,
+    theme: &Theme,
+    look: ButtonLook,
+    background: Option<u32>,
+) -> LRESULT {
+    if cd.dwDrawStage & CDDS_PREPAINT == 0 {
+        return CDRF_DODEFAULT as LRESULT;
+    }
+    let hwnd = cd.hdr.hwndFrom;
+    let state = ButtonState {
+        label: window_text(hwnd).replace('&', ""),
+        checked: SendMessageW(hwnd, BM_GETCHECK, 0, 0) == BST_CHECKED as LRESULT,
+        disabled: cd.uItemState & CDIS_DISABLED != 0,
+        hot: cd.uItemState & CDIS_HOT != 0,
+        pressed: cd.uItemState & CDIS_SELECTED != 0,
+        focused: cd.uItemState & CDIS_FOCUS != 0 && shows_focus(hwnd),
+    };
+    let scale = Scale::of(window_dpi(hwnd));
+    let palette = theme.palette();
+    let size = Rect::of(&cd.rc);
+    let bounds = Rect::new(0.0, 0.0, size.w, size.h);
+    gfx.paint(cd.hdc, &cd.rc, background, palette.window, &|p| {
+        paint_button(p, bounds, &state, look, &palette, scale)
+    });
+    CDRF_SKIPDEFAULT as LRESULT
+}
+
+struct ButtonState {
+    label: String,
+    checked: bool,
+    disabled: bool,
+    hot: bool,
+    pressed: bool,
+    focused: bool,
+}
+
+fn paint_button(
+    p: &Painter,
+    bounds: Rect,
+    state: &ButtonState,
+    look: ButtonLook,
+    palette: &Palette,
+    scale: Scale,
+) {
+    let radius = scale.px(RADIUS);
+    let enabled = !state.disabled;
+    let body = bounds.inset(scale.px(1.0), scale.px(1.0));
+    let mut text_color = if enabled {
+        faded(palette.text, 1.0)
+    } else {
+        faded(palette.muted, 0.6)
+    };
+    // Translucent steel looks right on Mica and on solid backgrounds.
+    let layer = |alpha: f32| faded(palette.steel, alpha);
+    match look.kind {
+        ButtonKind::Switch | ButtonKind::CheckBox => {
+            return paint_toggle(p, bounds, state, look.kind, palette, scale);
+        }
+        ButtonKind::Tab => {
+            if state.hot || state.pressed {
+                p.fill_round(body, radius, layer(0.18));
+            }
+            if state.checked {
+                let width = scale.px(20.0);
+                let mark = Rect::new(
+                    (bounds.w - width) / 2.0,
+                    bounds.h - scale.px(4.0),
+                    width,
+                    scale.px(3.0),
+                );
+                p.fill_round(mark, scale.px(1.5), palette.safe);
+            } else {
+                text_color = faded(palette.muted, 1.0);
+            }
+        }
+        ButtonKind::Primary if enabled => {
+            let shade = match (state.pressed, state.hot) {
+                (true, _) => mix(palette.safe, palette.text, 0.18),
+                (_, true) => mix(palette.safe, palette.text, 0.09),
+                _ => palette.safe,
+            };
+            p.fill_round(body, radius, shade);
+            text_color = faded(palette.on_safe, 1.0);
+        }
+        ButtonKind::Primary | ButtonKind::Normal => {
+            let alpha = match (enabled, state.pressed, state.hot) {
+                (false, ..) => 0.08,
+                (_, true, _) => 0.36,
+                (_, _, true) => 0.28,
+                _ => 0.16,
+            };
+            p.fill_round(body, radius, layer(alpha));
+            p.stroke_round(body, radius, 1.0, layer(if enabled { 0.45 } else { 0.2 }));
+        }
+        ButtonKind::Quiet => {
+            if enabled && (state.hot || state.pressed) {
+                p.fill_round(body, radius, layer(if state.pressed { 0.3 } else { 0.18 }));
+            }
+        }
+    }
+
+    let font = if state.checked || look.kind == ButtonKind::Primary {
+        scale.strong()
+    } else {
+        scale.body()
+    };
+    let icon_font = scale.icon(14.0);
+    let gap = scale.px(8.0);
+    let icon_w = if look.icon.is_some() {
+        scale.px(16.0)
+    } else {
+        0.0
+    };
+    let arrow_w = if look.menu { scale.px(12.0) } else { 0.0 };
+    let text_w = p.text_width(&state.label, font);
+    let gaps = [icon_w > 0.0 && text_w > 0.0, arrow_w > 0.0];
+    let gaps = gaps.iter().filter(|g| **g).count() as f32 * gap;
+    let content = (icon_w + arrow_w + text_w + gaps).min(bounds.w - scale.px(8.0));
+    let mut x = ((bounds.w - content) / 2.0).round();
+    let end = x + content;
+    if let Some(icon) = look.icon {
+        let cell = Rect::new(x, 0.0, icon_w, bounds.h);
+        p.text(
+            &icon.to_string(),
+            cell,
+            icon_font,
+            Align::Center,
+            text_color,
+        );
+        x += icon_w + gap;
+    }
+    let text_end = end - if look.menu { arrow_w + gap } else { 0.0 };
+    let label = Rect::new(x, 0.0, text_end - x, bounds.h);
+    p.text(&state.label, label, font, Align::Left, text_color);
+    if look.menu {
+        let cell = Rect::new(end - arrow_w, 0.0, arrow_w, bounds.h);
+        let arrow = icon::CHEVRON_DOWN.to_string();
+        p.text(&arrow, cell, scale.icon(9.0), Align::Center, text_color);
+    }
+    if state.focused {
+        focus_frame(p, bounds, radius, palette, scale);
+    }
+}
+
+pub fn focus_frame(p: &Painter, bounds: Rect, radius: f32, palette: &Palette, scale: Scale) {
+    p.stroke_round(bounds, radius, scale.px(2.0), palette.text);
+}
+
+fn paint_toggle(
+    p: &Painter,
+    bounds: Rect,
+    state: &ButtonState,
+    kind: ButtonKind,
+    palette: &Palette,
+    scale: Scale,
+) {
+    let strength = if state.disabled { 0.5 } else { 1.0 };
+    let left = scale.px(4.0);
+    let text_x = if kind == ButtonKind::Switch {
+        let (w, h) = (scale.px(36.0), scale.px(18.0));
+        let track = Rect::new(left, ((bounds.h - h) / 2.0).round(), w, h);
+        let knob = scale.px(if state.hot { 13.0 } else { 12.0 });
+        let margin = (h - knob) / 2.0;
+        let (knob_x, knob_ink) = if state.checked {
+            p.fill_round(track, h / 2.0, faded(palette.safe, strength));
+            (track.right() - margin - knob, palette.on_safe)
+        } else {
+            p.stroke_round(track, h / 2.0, 1.0, faded(palette.muted, strength));
+            (track.x + margin, palette.muted)
+        };
+        let knob = Rect::new(knob_x, track.y + margin, knob, knob);
+        p.fill_round(knob, knob.w / 2.0, faded(knob_ink, strength));
+        track.right() + scale.px(8.0)
+    } else {
+        let size = scale.px(CHECK_SIZE);
+        let outer = Rect::new(left, ((bounds.h - size) / 2.0).round(), size, size);
+        check_box(p, outer, state.checked, palette, scale);
+        outer.right() + scale.px(8.0)
+    };
+    let label = Rect::new(text_x, 0.0, bounds.w - text_x, bounds.h);
+    let ink = faded(palette.text, strength);
+    p.text(&state.label, label, scale.body(), Align::Left, ink);
+    if state.focused {
+        focus_frame(p, bounds, scale.px(RADIUS), palette, scale);
+    }
+}
+
+fn check_box(p: &Painter, outer: Rect, checked: bool, palette: &Palette, scale: Scale) {
+    let radius = scale.px(3.0);
+    if checked {
+        p.fill_round(outer, radius, palette.safe);
+        let mark = icon::CHECK.to_string();
+        p.text(
+            &mark,
+            outer,
+            scale.icon(11.0),
+            Align::Center,
+            palette.on_safe,
+        );
+    } else {
+        p.stroke_round(outer, radius, 1.0, palette.muted);
+    }
 }
 
 /// Largest visible row of each kind. Read-only rows (for example a 100 GB `.vhdx`) have their own
@@ -96,7 +324,7 @@ impl BarScale {
         result
     }
 
-    pub fn bar_width(&self, row: &UiRow, full_width: i32) -> i32 {
+    pub fn bar_width(&self, row: &UiRow, full_width: f32) -> f32 {
         let max = if row.read_only {
             self.read_only
         } else {
@@ -106,463 +334,395 @@ impl BarScale {
     }
 }
 
-/// Non-zero values always get at least 2 px, so they stay visible.
-fn proportional_width(value: u64, max: u64, full_width: i32) -> i32 {
-    if value == 0 || max == 0 || full_width <= 0 {
-        return 0;
+/// Values above zero always get at least 2 px, so they stay visible.
+pub fn proportional_width(value: u64, max: u64, full_width: f32) -> f32 {
+    if value == 0 || max == 0 || full_width <= 0.0 {
+        return 0.0;
     }
-    let width = (value as f64 / max as f64 * full_width as f64).round() as i32;
-    width.clamp(2.min(full_width), full_width)
+    let width = (value as f64 / max as f64 * f64::from(full_width)) as f32;
+    width.round().clamp(2f32.min(full_width), full_width)
 }
 
-/// Handles `NM_CUSTOMDRAW` of the results list: size bars and tier colors.
-pub unsafe fn draw_list_cell(
-    cd: &mut NMLVCUSTOMDRAW,
+pub fn tier_color(row: &UiRow, palette: &Palette) -> u32 {
+    if row.read_only {
+        palette.steel
+    } else if row.tier == 1 {
+        palette.safe
+    } else {
+        palette.review
+    }
+}
+
+/// The visual style of the list draws column lines below and beside the rows.
+unsafe fn clear_empty_area(cd: &NMLVCUSTOMDRAW, color: u32) {
+    let list = cd.nmcd.hdr.hwndFrom;
+    let mut client: RECT = std::mem::zeroed();
+    GetClientRect(list, &mut client);
+    let mut header: RECT = std::mem::zeroed();
+    GetClientRect(SendMessageW(list, LVM_GETHEADER, 0, 0) as HWND, &mut header);
+    // `left` selects the bounds of the full row.
+    let mut row: RECT = std::mem::zeroed();
+    let last = SendMessageW(list, LVM_GETITEMCOUNT, 0, 0) - 1;
+    let found = last >= 0
+        && SendMessageW(
+            list,
+            LVM_GETITEMRECT,
+            last as WPARAM,
+            &mut row as *mut _ as LPARAM,
+        ) != 0;
+    let (right, bottom) = if found {
+        (row.right, row.bottom.max(header.bottom))
+    } else {
+        (client.right, header.bottom)
+    };
+    let brush = CreateSolidBrush(color);
+    for area in [
+        RECT {
+            top: bottom,
+            ..client
+        },
+        RECT {
+            left: right,
+            top: header.bottom,
+            ..client
+        },
+    ] {
+        if area.left < area.right && area.top < area.bottom {
+            FillRect(cd.nmcd.hdc, &area, brush);
+        }
+    }
+    DeleteObject(brush);
+}
+
+/// Handles `NM_CUSTOMDRAW` of the results list. Draws each row completely, with its check box.
+pub unsafe fn draw_list_row(
+    cd: &NMLVCUSTOMDRAW,
     row: Option<&UiRow>,
     bars: BarScale,
-    palette: &Palette,
-    dpi: u32,
+    elevated: bool,
+    gfx: &Graphics,
+    theme: &Theme,
 ) -> LRESULT {
-    const SUBITEM_PREPAINT: u32 = CDDS_ITEMPREPAINT | CDDS_SUBITEM;
-    match cd.nmcd.dwDrawStage {
-        CDDS_PREPAINT => CDRF_NOTIFYITEMDRAW as LRESULT,
-        CDDS_ITEMPREPAINT => {
-            if let Some(color) = selected_background(cd, palette) {
-                fill(cd.nmcd.hdc, &cd.nmcd.rc, color);
-                cd.nmcd.uItemState &= !CDIS_SELECTED;
-            }
-            CDRF_NOTIFYSUBITEMDRAW as LRESULT
+    match (cd.nmcd.dwDrawStage, row) {
+        (CDDS_PREPAINT, _) => return (CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT) as LRESULT,
+        (CDDS_POSTPAINT, _) => {
+            clear_empty_area(cd, theme.palette().surface);
+            return CDRF_DODEFAULT as LRESULT;
         }
-        SUBITEM_PREPAINT => {
-            let Some(row) = row else {
-                return CDRF_DODEFAULT as LRESULT;
-            };
-            let background = selected_background(cd, palette);
-            if cd.iSubItem == COL_SIZE as i32 {
-                draw_size_cell(cd, row, bars, palette, background, dpi);
-                return CDRF_SKIPDEFAULT as LRESULT;
-            }
-            // The color sticks for the following cells, so set it for every column.
-            cd.clrText = if cd.iSubItem == COL_TIER as i32 {
-                tier_color(row, palette)
-            } else {
-                palette.text
-            };
-            cd.clrTextBk = background.unwrap_or(palette.surface);
-            CDRF_NEWFONT as LRESULT
-        }
-        _ => CDRF_DODEFAULT as LRESULT,
+        (CDDS_ITEMPREPAINT, Some(_)) => {}
+        _ => return CDRF_DODEFAULT as LRESULT,
     }
-}
-
-/// Own background of a selected row. The dark visual style barely marks one, and it ignores
-/// `clrTextBk`, so the caller must also clear the selected state of the item.
-unsafe fn selected_background(cd: &NMLVCUSTOMDRAW, palette: &Palette) -> Option<u32> {
+    let Some(row) = row else {
+        return CDRF_DODEFAULT as LRESULT;
+    };
     let list = cd.nmcd.hdr.hwndFrom;
-    let (focused, unfocused) = palette.selection?;
-    // `uItemState` is not reliable for lists with LVS_SHOWSELALWAYS.
-    let selected = SendMessageW(
+    let state = SendMessageW(
         list,
         LVM_GETITEMSTATE,
         cd.nmcd.dwItemSpec,
-        LVIS_SELECTED as LPARAM,
-    ) != 0;
-    selected.then(|| {
-        if GetFocus() == list {
-            focused
-        } else {
-            unfocused
-        }
-    })
+        (LVIS_SELECTED | LVIS_FOCUSED) as LPARAM,
+    ) as u32;
+    let list_focused = GetFocus() == list;
+    let selected = state & LVIS_SELECTED != 0;
+    let focus_ring = state & LVIS_FOCUSED != 0 && shows_focus(list);
+    let hot = cd.nmcd.uItemState & CDIS_HOT != 0;
+
+    let mut x = 0.0;
+    let columns: [Rect; COLUMNS.len()] = std::array::from_fn(|index| {
+        let width = SendMessageW(list, LVM_GETCOLUMNWIDTH, index, 0) as f32;
+        let cell = Rect::new(x, 0.0, width, (cd.nmcd.rc.bottom - cd.nmcd.rc.top) as f32);
+        x += width;
+        cell
+    });
+    let scale = Scale::of(window_dpi(list));
+    let palette = theme.palette();
+    let (background, text) = match (selected, list_focused) {
+        (true, true) => (palette.selection.0, palette.selection_text),
+        (true, false) => (palette.selection.1, palette.selection_text),
+        _ if hot => (palette.hover, palette.text),
+        _ => (palette.surface, palette.text),
+    };
+    gfx.paint(
+        cd.nmcd.hdc,
+        &cd.nmcd.rc,
+        Some(background),
+        background,
+        &|p| {
+            let ink = RowInk {
+                text,
+                muted: if selected && theme.is_high_contrast() {
+                    text
+                } else {
+                    palette.muted
+                },
+            };
+            paint_row(p, row, &columns, bars, elevated, ink, &palette, scale);
+            if focus_ring {
+                let width = (cd.nmcd.rc.right - cd.nmcd.rc.left) as f32;
+                let bounds = Rect::new(0.0, 0.0, width, columns[0].h);
+                focus_frame(p, bounds, scale.px(RADIUS), &palette, scale);
+            }
+        },
+    );
+    CDRF_SKIPDEFAULT as LRESULT
 }
 
-fn tier_color(row: &UiRow, palette: &Palette) -> u32 {
-    if row.read_only {
-        palette.read_only
-    } else if row.tier == 1 {
-        palette.tier1
-    } else {
-        palette.tier2
-    }
+struct RowInk {
+    text: u32,
+    muted: u32,
 }
 
-unsafe fn draw_size_cell(
-    cd: &NMLVCUSTOMDRAW,
+#[allow(clippy::too_many_arguments)]
+fn paint_row(
+    p: &Painter,
     row: &UiRow,
+    columns: &[Rect],
     bars: BarScale,
+    elevated: bool,
+    ink: RowInk,
     palette: &Palette,
-    background: Option<u32>,
-    dpi: u32,
+    scale: Scale,
 ) {
-    // LVM_GETSUBITEMRECT takes the sub-item in `top` and the rectangle kind in `left`.
-    let mut cell = RECT {
-        left: LVIR_BOUNDS as i32,
-        top: cd.iSubItem,
-        right: 0,
-        bottom: 0,
-    };
-    let list = cd.nmcd.hdr.hwndFrom;
-    let item = cd.nmcd.dwItemSpec as WPARAM;
-    if SendMessageW(
-        list,
-        LVM_GETSUBITEMRECT,
-        item,
-        &mut cell as *mut _ as LPARAM,
-    ) == 0
-    {
-        return;
+    let height = columns[COL_NAME].h;
+    let check = scale.px(CHECK_SIZE);
+    let outer = Rect::new(
+        scale.px(8.0),
+        ((height - check) / 2.0).round(),
+        check,
+        check,
+    );
+    if row.read_only {
+        let mark = icon::LOCK.to_string();
+        p.text(&mark, outer, scale.icon(12.0), Align::Center, ink.muted);
+    } else {
+        check_box(p, outer, row.checked, palette, scale);
     }
-    if let Some(color) = background {
-        fill(cd.nmcd.hdc, &cell, color);
+
+    let cell = |index: usize| columns[index].inset(scale.px(6.0), 0.0);
+    let body = scale.body();
+    let name_x = scale.px(CHECK_CELL_WIDTH as f32 + 4.0);
+    let mut name = Rect::new(
+        name_x,
+        0.0,
+        columns[COL_NAME].right() - name_x - scale.px(6.0),
+        height,
+    );
+    let shield = scale.px(18.0);
+    let needs_admin = row.requires_admin && !elevated;
+    if needs_admin {
+        name.w -= shield;
     }
-    let inset = scale(2, dpi);
-    let track = RECT {
-        left: cell.left + inset,
-        top: cell.top + inset,
-        right: cell.right - inset,
-        bottom: cell.bottom - inset,
-    };
-    let bar = RECT {
-        right: track.left + bars.bar_width(row, track.right - track.left),
+    let end = p.run(&row.name, name, body, ink.text);
+    if needs_admin {
+        let mark = Rect::new(end + scale.px(4.0), 0.0, shield, height);
+        let shield = icon::SHIELD.to_string();
+        p.text(&shield, mark, scale.icon(12.0), Align::Left, ink.muted);
+    }
+
+    let tier = cell(COL_TIER);
+    let key = scale.px(8.0);
+    let square = Rect::new(tier.x, ((height - key) / 2.0).round(), key, key);
+    if tier.w > 0.0 {
+        p.fill_round(square, scale.px(2.0), tier_color(row, palette));
+        let label = Rect::new(
+            square.right() + scale.px(6.0),
+            0.0,
+            tier.right() - square.right() - scale.px(6.0),
+            height,
+        );
+        p.text(&row.tier_label, label, body, Align::Left, ink.text);
+    }
+    p.text(
+        &row.category,
+        cell(COL_CATEGORY),
+        body,
+        Align::Left,
+        ink.muted,
+    );
+
+    let size = cell(COL_SIZE);
+    let figures = scale.figures(14.0, 400);
+    let number_w = scale.px(68.0);
+    p.text(
+        &format_bytes(row.bytes),
+        size,
+        figures,
+        Align::Right,
+        ink.text,
+    );
+    let bar_h = scale.px(6.0);
+    let track = Rect::new(
+        size.x,
+        ((height - bar_h) / 2.0).round(),
+        size.w - number_w,
+        bar_h,
+    );
+    let bar = Rect {
+        w: bars.bar_width(row, track.w),
         ..track
     };
-    let color = if row.read_only {
-        palette.bar_read_only
-    } else {
-        palette.bar_cleanable
-    };
-    fill(cd.nmcd.hdc, &bar, color);
-    let text_rc = RECT {
-        right: cell.right - scale(6, dpi),
-        ..cell
-    };
-    draw_text(
-        cd.nmcd.hdc,
-        &format_bytes(row.bytes),
-        &text_rc,
-        palette.text,
-        DT_RIGHT,
+    p.fill_round(bar, scale.px(1.0), tier_color(row, palette));
+
+    let files = tree::group_digits(row.files);
+    p.text(&files, cell(COL_FILES), figures, Align::Right, ink.muted);
+    p.text(
+        &row.status,
+        cell(columns.len() - 1),
+        body,
+        Align::Left,
+        ink.muted,
     );
 }
 
-/// One drive plus the bytes that the checked rows would free on it.
-pub struct DriveGauge {
-    pub drive: DriveSpaceInfo,
-    pub reclaimable: u64,
-}
-
-/// Number of gauges per line that keeps each one at or above the minimum width.
-fn gauge_columns(count: usize, width: i32, dpi: u32) -> usize {
-    let fit = (width / scale(GAUGE_MIN_CELL_WIDTH, dpi)).max(1) as usize;
-    count.clamp(1, fit)
-}
-
-pub fn gauge_strip_height(count: usize, width: i32, dpi: u32) -> i32 {
-    let columns = gauge_columns(count, width, dpi);
-    count.max(1).div_ceil(columns) as i32 * scale(GAUGE_ROW_HEIGHT, dpi)
-}
-
-/// Splits a gauge bar into `(used that stays, reclaimable)` pixel widths.
-fn gauge_segments(gauge: &DriveGauge, width: i32) -> (i32, i32) {
-    let drive = &gauge.drive;
-    let reclaimable = gauge.reclaimable.min(drive.used_bytes);
-    let used = proportional_width(drive.used_bytes, drive.total_bytes, width);
-    let reclaim = proportional_width(reclaimable, drive.total_bytes, width).min(used);
-    (used - reclaim, reclaim)
-}
-
-fn capacity_label(bytes: u64) -> String {
-    let gb = bytes as f64 / GB;
-    if gb >= 1024.0 {
-        format!("{:.2} TB", gb / 1024.0)
-    } else if gb >= 100.0 {
-        format!("{gb:.0} GB")
-    } else {
-        format!("{gb:.1} GB")
-    }
-}
-
-/// `+X.XX GB`, or a smaller unit if the amount would round to zero.
-fn reclaim_label(bytes: u64) -> String {
-    let gb = bytes as f64 / GB;
-    if gb >= 0.01 {
-        format!("+{gb:.2} GB")
-    } else {
-        format!("+{}", format_bytes(bytes))
-    }
-}
-
-/// Paints the strip through a memory bitmap, so that frequent updates do not flicker.
-/// `gauges` is `None` until the first drive query returns.
-pub unsafe fn draw_gauge_strip(
-    dis: &DRAWITEMSTRUCT,
-    gauges: Option<&[DriveGauge]>,
-    theme: &Theme,
-    font: HFONT,
-    dpi: u32,
-) {
-    let area = RECT {
-        left: 0,
-        top: 0,
-        right: dis.rcItem.right - dis.rcItem.left,
-        bottom: dis.rcItem.bottom - dis.rcItem.top,
-    };
-    let mem_dc = CreateCompatibleDC(dis.hDC);
-    let bitmap = CreateCompatibleBitmap(dis.hDC, area.right, area.bottom);
-    if !mem_dc.is_null() && !bitmap.is_null() {
-        let old_bitmap = SelectObject(mem_dc, bitmap);
-        let old_font = SelectObject(mem_dc, font);
-        fill(mem_dc, &area, theme.window_color());
-        let muted = theme.palette().muted;
-        match gauges {
-            None => draw_text(mem_dc, "Reading drive space...", &area, muted, DT_LEFT),
-            Some([]) => draw_text(mem_dc, "No fixed drives found.", &area, muted, DT_LEFT),
-            Some(list) => draw_gauges(mem_dc, &area, list, theme.palette(), dpi),
+/// Empty images: the small image sets the row height, and the state image reserves the space where
+/// a click changes the check. `draw_list_row` draws the visible box.
+pub unsafe fn install_row_images(listview: HWND, dpi: u32) {
+    let height = scale(ROW_HEIGHT, dpi);
+    for (kind, width, count) in [
+        (LVSIL_SMALL, 1, 1),
+        (LVSIL_STATE, scale(CHECK_CELL_WIDTH, dpi), 2),
+    ] {
+        const KEY: u32 = 0x00FF_00FF;
+        let images = ImageList_Create(width, height, ILC_COLOR24 | ILC_MASK, count, 0);
+        if images == 0 {
+            return;
         }
-        BitBlt(
-            dis.hDC,
-            dis.rcItem.left,
-            dis.rcItem.top,
-            area.right,
-            area.bottom,
-            mem_dc,
-            0,
-            0,
-            SRCCOPY,
-        );
-        SelectObject(mem_dc, old_font);
-        SelectObject(mem_dc, old_bitmap);
-    }
-    if !bitmap.is_null() {
+        let screen = GetDC(null_mut());
+        let dc = CreateCompatibleDC(screen);
+        let bitmap = CreateCompatibleBitmap(screen, width * count, height);
+        let old = SelectObject(dc, bitmap);
+        let brush = CreateSolidBrush(KEY);
+        let all = RECT {
+            left: 0,
+            top: 0,
+            right: width * count,
+            bottom: height,
+        };
+        FillRect(dc, &all, brush);
+        DeleteObject(brush);
+        SelectObject(dc, old);
+        ImageList_AddMasked(images, bitmap, KEY);
         DeleteObject(bitmap);
-    }
-    if !mem_dc.is_null() {
-        DeleteDC(mem_dc);
-    }
-}
-
-unsafe fn draw_gauges(hdc: HDC, area: &RECT, gauges: &[DriveGauge], palette: &Palette, dpi: u32) {
-    let columns = gauge_columns(gauges.len(), area.right, dpi) as i32;
-    let gap = scale(GAUGE_GAP, dpi);
-    let cell_w = (area.right - gap * (columns - 1)) / columns;
-    let row_h = scale(GAUGE_ROW_HEIGHT, dpi);
-    let bar_h = scale(GAUGE_BAR_HEIGHT, dpi);
-
-    for (index, gauge) in gauges.iter().enumerate() {
-        let index = index as i32;
-        let left = index % columns * (cell_w + gap);
-        let top = index / columns * row_h;
-        let bar_top = top + row_h - bar_h - scale(4, dpi);
-
-        let mut label = RECT {
-            left,
-            top,
-            right: left + cell_w,
-            bottom: bar_top - scale(2, dpi),
-        };
-        if gauge.reclaimable > 0 {
-            let gain = reclaim_label(gauge.reclaimable);
-            draw_text(hdc, &gain, &label, palette.tier1, DT_RIGHT);
-            label.right -= text_width(hdc, &gain) + scale(6, dpi);
-        }
-        let caption = format!(
-            "{} {} free / {}",
-            gauge.drive.root.trim_end_matches('\\'),
-            capacity_label(gauge.drive.free_bytes),
-            capacity_label(gauge.drive.total_bytes)
-        );
-        draw_text(
-            hdc,
-            &caption,
-            &label,
-            palette.text,
-            DT_LEFT | DT_END_ELLIPSIS,
-        );
-
-        let (used, reclaim) = gauge_segments(gauge, cell_w);
-        let segments = [
-            (0, cell_w, palette.gauge_free),
-            (0, used, palette.gauge_used),
-            (used, used + reclaim, palette.gauge_reclaim),
-        ];
-        for (from, to, color) in segments {
-            let rc = RECT {
-                left: left + from,
-                top: bar_top,
-                right: left + to,
-                bottom: bar_top + bar_h,
-            };
-            fill(hdc, &rc, color);
+        DeleteDC(dc);
+        ReleaseDC(null_mut(), screen);
+        let previous = SendMessageW(listview, LVM_SETIMAGELIST, kind as WPARAM, images as LPARAM);
+        if previous != 0 {
+            ImageList_Destroy(previous);
         }
     }
 }
 
-unsafe fn draw_check_box(
-    hdc: HDC,
-    outer: &RECT,
-    checked: bool,
-    border: u32,
-    palette: &Palette,
-    dpi: u32,
-) {
-    let size = outer.right - outer.left;
-    fill(hdc, outer, border);
-    if checked {
-        let pen = CreatePen(PS_SOLID, scale(2, dpi), palette.surface);
-        let old_pen = SelectObject(hdc, pen);
-        let at = |x: i32, y: i32| POINT {
-            x: outer.left + size * x / 13,
-            y: outer.top + size * y / 13,
-        };
-        let mark = [at(3, 6), at(5, 9), at(10, 3)];
-        Polyline(hdc, mark.as_ptr(), mark.len() as i32);
-        SelectObject(hdc, old_pen);
-        DeleteObject(pen);
-    } else {
-        let inner = RECT {
-            left: outer.left + 1,
-            top: outer.top + 1,
-            right: outer.right - 1,
-            bottom: outer.bottom - 1,
-        };
-        fill(hdc, &inner, palette.surface);
-    }
+const FILTER_HINT: &str = "Filter by name, category, or path";
+
+/// Gives the filter box a frame, an icon, and a hint. The standard cue banner is almost unreadable
+/// in dark mode, and an EDIT control always writes at the top of its client area.
+pub unsafe fn install_filter_style(edit: HWND, style: HeaderStyle) {
+    let data = Box::into_raw(Box::new(style)) as usize;
+    SetWindowSubclass(edit, Some(filter_subclass), 1, data);
 }
 
-/// Replaces the check boxes of the ListView, which stay bright white in dark mode. A theme change
-/// restores the default images, so call this after every change.
-pub unsafe fn install_check_images(listview: HWND, palette: &Palette, dpi: u32) {
-    const TRANSPARENT_KEY: u32 = 0x00FF_00FF;
-    let cell = scale(16, dpi);
-    let size = scale(13, dpi);
-    let images = ImageList_Create(cell, cell, ILC_COLOR24 | ILC_MASK, 2, 0);
-    if images == 0 {
-        return;
-    }
-    let screen = GetDC(null_mut());
-    let dc = CreateCompatibleDC(screen);
-    let bitmap = CreateCompatibleBitmap(screen, cell * 2, cell);
-    let old_bitmap = SelectObject(dc, bitmap);
-    let strip = RECT {
-        left: 0,
-        top: 0,
-        right: cell * 2,
-        bottom: cell,
-    };
-    fill(dc, &strip, TRANSPARENT_KEY);
-    for (index, checked) in [false, true].into_iter().enumerate() {
-        let left = index as i32 * cell + (cell - size) / 2;
-        let top = (cell - size) / 2;
-        let outer = RECT {
-            left,
-            top,
-            right: left + size,
-            bottom: top + size,
-        };
-        let border = if checked {
-            palette.accent
+/// Space around the text line of the filter box.
+unsafe fn filter_text_rect(edit: HWND, rc: &mut RECT) {
+    let scale = Scale::of(window_dpi(edit));
+    let line = scale.px(19.0) as i32;
+    rc.top += ((rc.bottom - rc.top - line) / 2).max(1);
+    rc.bottom = (rc.top + line).min(rc.bottom);
+    rc.left += scale.px(32.0) as i32;
+    rc.right -= scale.px(6.0) as i32;
+}
+
+unsafe fn draw_filter_frame(edit: HWND, gfx: &Graphics, theme: &Theme) {
+    let mut window: RECT = std::mem::zeroed();
+    GetWindowRect(edit, &mut window);
+    let mut text = window;
+    filter_text_rect(edit, &mut text);
+    let (dx, dy) = (-window.left, -window.top);
+    OffsetRect(&mut window, dx, dy);
+    OffsetRect(&mut text, dx, dy);
+    let hdc = GetWindowDC(edit);
+    ExcludeClipRect(hdc, text.left, text.top, text.right, text.bottom);
+    let palette = theme.palette();
+    let scale = Scale::of(window_dpi(edit));
+    let focused = GetFocus() == edit;
+    let surface = palette.surface;
+    gfx.paint(hdc, &window, Some(surface), surface, &|p| {
+        let half = scale.px(0.5);
+        let frame = Rect::of(&window).inset(half, half);
+        let (width, color) = if focused {
+            (scale.px(2.0), palette.safe)
         } else {
-            palette.muted
+            (scale.px(1.0), mix(palette.line, palette.muted, 0.5))
         };
-        draw_check_box(dc, &outer, checked, border, palette, dpi);
-    }
-    SelectObject(dc, old_bitmap);
-    ImageList_AddMasked(images, bitmap, TRANSPARENT_KEY);
-    DeleteObject(bitmap);
-    DeleteDC(dc);
-    ReleaseDC(null_mut(), screen);
-
-    let previous = SendMessageW(
-        listview,
-        LVM_SETIMAGELIST,
-        LVSIL_STATE as WPARAM,
-        images as LPARAM,
-    );
-    if previous != 0 {
-        ImageList_Destroy(previous);
-    }
+        p.stroke_round(frame.inset(half, half), scale.px(4.0), width, color);
+        let cell = Rect::new(scale.px(4.0), 0.0, scale.px(26.0), frame.bottom());
+        let search = icon::SEARCH.to_string();
+        p.text(
+            &search,
+            cell,
+            scale.icon(13.0),
+            Align::Center,
+            palette.muted,
+        );
+    });
+    ReleaseDC(edit, hdc);
 }
 
-const FILTER_HINT: &str = "Name, category, or path (Ctrl+F)";
-
-/// The standard cue banner is almost unreadable in dark mode. `theme` must outlive the window.
-pub unsafe fn install_filter_hint(edit: HWND, theme: *const Theme) {
-    SetWindowSubclass(edit, Some(filter_hint_subclass), 1, theme as usize);
-}
-
-unsafe extern "system" fn filter_hint_subclass(
+unsafe extern "system" fn filter_subclass(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
     id: usize,
-    theme: usize,
+    data: usize,
 ) -> LRESULT {
+    let style = data as *mut HeaderStyle;
+    let (gfx, theme) = (&*(*style).gfx, &*(*style).theme);
+    match msg {
+        // Both forms of `lparam` start with the window rectangle.
+        WM_NCCALCSIZE => {
+            filter_text_rect(hwnd, &mut *(lparam as *mut RECT));
+            return 0;
+        }
+        WM_NCPAINT => {
+            draw_filter_frame(hwnd, gfx, theme);
+            return 0;
+        }
+        WM_NCHITTEST => return HTCLIENT as LRESULT,
+        _ => {}
+    }
     let result = DefSubclassProc(hwnd, msg, wparam, lparam);
+    if matches!(msg, WM_SETFOCUS | WM_KILLFOCUS | WM_ENABLE) {
+        draw_filter_frame(hwnd, gfx, theme);
+    }
     if msg == WM_PAINT && GetWindowTextLengthW(hwnd) == 0 {
-        let theme = &*(theme as *const Theme);
         let mut rc: RECT = std::mem::zeroed();
         SendMessageW(hwnd, EM_GETRECT, 0, &mut rc as *mut _ as LPARAM);
         let hdc = GetDC(hwnd);
         let old_font = SelectObject(hdc, SendMessageW(hwnd, WM_GETFONT, 0, 0) as HFONT);
-        let format = DT_LEFT | DT_END_ELLIPSIS;
-        draw_text(hdc, FILTER_HINT, &rc, theme.palette().muted, format);
+        let hint: Vec<u16> = FILTER_HINT.encode_utf16().collect();
+        SetBkMode(hdc, TRANSPARENT as i32);
+        SetTextColor(hdc, theme.palette().muted);
+        let format = DT_LEFT | DT_END_ELLIPSIS | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX;
+        DrawTextW(hdc, hint.as_ptr(), hint.len() as i32, &mut rc, format);
         SelectObject(hdc, old_font);
         ReleaseDC(hwnd, hdc);
     } else if msg == WM_NCDESTROY {
-        RemoveWindowSubclass(hwnd, Some(filter_hint_subclass), id);
+        RemoveWindowSubclass(hwnd, Some(filter_subclass), id);
+        drop(Box::from_raw(style));
     }
     result
 }
 
-/// Themed checkboxes always use black text, which is unreadable on a dark window.
-pub unsafe fn draw_dark_checkbox(cd: &NMCUSTOMDRAW, theme: &Theme, dpi: u32) -> LRESULT {
-    if !theme.is_dark() || cd.dwDrawStage != CDDS_PREPAINT {
-        return CDRF_DODEFAULT as LRESULT;
-    }
-    let palette = theme.palette();
-    let button = cd.hdr.hwndFrom;
-    let hdc = cd.hdc;
-    let disabled = cd.uItemState & CDIS_DISABLED != 0;
-    let hot = cd.uItemState & CDIS_HOT != 0;
-    let checked = SendMessageW(button, BM_GETCHECK, 0, 0) == BST_CHECKED as LRESULT;
-
-    fill(hdc, &cd.rc, palette.bg);
-    let size = scale(13, dpi);
-    let top = cd.rc.top + (cd.rc.bottom - cd.rc.top - size) / 2;
-    let outer = RECT {
-        left: cd.rc.left,
-        top,
-        right: cd.rc.left + size,
-        bottom: top + size,
-    };
-    let border = if !disabled && (checked || hot) {
-        palette.accent
-    } else {
-        palette.muted
-    };
-    draw_check_box(hdc, &outer, checked, border, palette, dpi);
-
-    let text_rc = RECT {
-        left: outer.right + scale(5, dpi),
-        ..cd.rc
-    };
-    let text_color = if disabled {
-        palette.muted
-    } else {
-        palette.text
-    };
-    draw_text(hdc, &window_text(button), &text_rc, text_color, DT_LEFT);
-    if cd.uItemState & CDIS_FOCUS != 0 {
-        DrawFocusRect(hdc, &text_rc);
-    }
-    CDRF_SKIPDEFAULT as LRESULT
+/// What the header subclass needs. Both values must outlive the window.
+pub struct HeaderStyle {
+    pub gfx: *const Graphics,
+    pub theme: *const Theme,
 }
 
-/// The header control reports to the ListView, not to the main window, so its text color can only
-/// be changed from a ListView subclass. `theme` must outlive the window.
-pub unsafe fn install_header_colors(listview: HWND, theme: *const Theme) {
-    SetWindowSubclass(listview, Some(listview_subclass), 1, theme as usize);
+/// The header control reports to the ListView, not to the main window.
+pub unsafe fn install_header_style(listview: HWND, style: HeaderStyle) {
+    let data = Box::into_raw(Box::new(style)) as usize;
+    SetWindowSubclass(listview, Some(listview_subclass), 1, data);
 }
 
 unsafe extern "system" fn listview_subclass(
@@ -571,119 +731,147 @@ unsafe extern "system" fn listview_subclass(
     wparam: WPARAM,
     lparam: LPARAM,
     id: usize,
-    theme: usize,
+    data: usize,
 ) -> LRESULT {
+    let style = data as *mut HeaderStyle;
     if msg == WM_NOTIFY && (*(lparam as *const NMHDR)).code == NM_CUSTOMDRAW {
-        let theme = &*(theme as *const Theme);
+        let (gfx, theme) = (&*(*style).gfx, &*(*style).theme);
         let cd = &*(lparam as *const NMCUSTOMDRAW);
-        if theme.is_dark() {
-            if cd.dwDrawStage == CDDS_PREPAINT {
-                return CDRF_NOTIFYITEMDRAW as LRESULT;
-            }
-            if cd.dwDrawStage == CDDS_ITEMPREPAINT {
-                SetTextColor(cd.hdc, theme.palette().text);
+        match cd.dwDrawStage {
+            CDDS_PREPAINT => return (CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT) as LRESULT,
+            CDDS_POSTPAINT => {
+                draw_header_end(cd, gfx, theme);
                 return CDRF_DODEFAULT as LRESULT;
             }
+            CDDS_ITEMPREPAINT => {
+                draw_header_item(cd, gfx, theme);
+                return CDRF_SKIPDEFAULT as LRESULT;
+            }
+            _ => {}
         }
     }
     if msg == WM_NCDESTROY {
         RemoveWindowSubclass(hwnd, Some(listview_subclass), id);
+        drop(Box::from_raw(style));
     }
     DefSubclassProc(hwnd, msg, wparam, lparam)
 }
 
-/// The status bar has no dark visual style and no text color setting, so dark mode paints all of
-/// it, including the area of the size grip. `theme` must outlive the window.
-pub unsafe fn install_status_bar_colors(statusbar: HWND, theme: *const Theme) {
-    SetWindowSubclass(statusbar, Some(status_bar_subclass), 1, theme as usize);
+/// The visual style has another color for the area after the last column.
+unsafe fn draw_header_end(cd: &NMCUSTOMDRAW, gfx: &Graphics, theme: &Theme) {
+    let header = cd.hdr.hwndFrom;
+    let mut last: RECT = std::mem::zeroed();
+    SendMessageW(
+        header,
+        HDM_GETITEMRECT,
+        COLUMNS.len() - 1,
+        &mut last as *mut _ as LPARAM,
+    );
+    let mut area: RECT = std::mem::zeroed();
+    GetClientRect(header, &mut area);
+    area.left = last.right;
+    if area.left < area.right {
+        let surface = theme.palette().surface;
+        gfx.paint(cd.hdc, &area, Some(surface), surface, &|_| {});
+    }
 }
 
-unsafe extern "system" fn status_bar_subclass(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-    id: usize,
-    theme: usize,
-) -> LRESULT {
-    let theme = &*(theme as *const Theme);
-    match msg {
-        WM_PAINT if theme.is_dark() => {
-            paint_dark_status_bar(hwnd, theme);
-            return 0;
+unsafe fn draw_header_item(cd: &NMCUSTOMDRAW, gfx: &Graphics, theme: &Theme) {
+    let mut buffer = [0u16; 64];
+    let mut item: HDITEMW = std::mem::zeroed();
+    item.mask = HDI_TEXT | HDI_FORMAT;
+    item.pszText = buffer.as_mut_ptr();
+    item.cchTextMax = buffer.len() as i32;
+    let header = cd.hdr.hwndFrom;
+    SendMessageW(
+        header,
+        HDM_GETITEMW,
+        cd.dwItemSpec,
+        &mut item as *mut _ as LPARAM,
+    );
+    let len = buffer.iter().position(|&c| c == 0).unwrap_or(0);
+    let title = String::from_utf16_lossy(&buffer[..len]);
+    let arrow = if item.fmt & HDF_SORTUP != 0 {
+        Some(icon::CHEVRON_UP)
+    } else if item.fmt & HDF_SORTDOWN != 0 {
+        Some(icon::CHEVRON_DOWN)
+    } else {
+        None
+    };
+    let hot = cd.uItemState & (CDIS_HOT | CDIS_SELECTED) != 0;
+    let scale = Scale::of(window_dpi(header));
+    let palette = theme.palette();
+    let background = if hot { palette.hover } else { palette.surface };
+    gfx.paint(cd.hdc, &cd.rc, Some(background), background, &|p| {
+        let size = Rect::of(&cd.rc);
+        let bounds = Rect::new(0.0, 0.0, size.w, size.h);
+        let mut cell = bounds.inset(scale.px(6.0), 0.0);
+        if cd.dwItemSpec == COL_NAME {
+            let indent = scale.px(CHECK_CELL_WIDTH as f32 - 2.0);
+            cell = Rect::new(cell.x + indent, 0.0, cell.w - indent, cell.h);
         }
-        WM_ERASEBKGND if theme.is_dark() => return 1,
-        WM_NCDESTROY => {
-            RemoveWindowSubclass(hwnd, Some(status_bar_subclass), id);
+        let color = if arrow.is_some() {
+            palette.text
+        } else {
+            palette.muted
+        };
+        let right = item.fmt & HDF_RIGHT != 0;
+        let arrow_w = if arrow.is_some() { scale.px(14.0) } else { 0.0 };
+        let font = scale.small();
+        let label = Rect {
+            w: cell.w - arrow_w,
+            ..cell
+        };
+        let align = if right { Align::Right } else { Align::Left };
+        p.text(&title, label, font, align, color);
+        if let Some(arrow) = arrow {
+            let x = if right {
+                label.right()
+            } else {
+                label.x + p.text_width(&title, font).min(label.w)
+            };
+            let place = Rect::new(x, 0.0, arrow_w, cell.h);
+            p.text(
+                &arrow.to_string(),
+                place,
+                scale.icon(8.0),
+                Align::Right,
+                color,
+            );
         }
-        _ => {}
-    }
-    DefSubclassProc(hwnd, msg, wparam, lparam)
+        let line = Rect::new(0.0, bounds.h - 1.0, bounds.w, 1.0);
+        p.fill_rect(line, palette.line);
+    });
 }
 
-unsafe fn paint_dark_status_bar(hwnd: HWND, theme: &Theme) {
-    let mut paint: PAINTSTRUCT = std::mem::zeroed();
-    let hdc = BeginPaint(hwnd, &mut paint);
-    theme.erase_background(hwnd, hdc);
-    let font = SendMessageW(hwnd, WM_GETFONT, 0, 0) as HFONT;
-    let old_font = SelectObject(hdc, font);
-    let parts = SendMessageW(hwnd, SB_GETPARTS, 0, 0).max(0) as usize;
-    for part in 0..parts {
-        let mut rc: RECT = std::mem::zeroed();
-        SendMessageW(hwnd, SB_GETRECT, part, &mut rc as *mut _ as LPARAM);
-        // The low word is the length without the terminator.
-        let len = SendMessageW(hwnd, SB_GETTEXTLENGTHW, part, 0) as usize & 0xFFFF;
-        let mut text = vec![0u16; len + 1];
-        SendMessageW(hwnd, SB_GETTEXTW, part, text.as_mut_ptr() as LPARAM);
-        rc.left += scale(4, window_dpi(hwnd));
-        draw_text(
-            hdc,
-            &String::from_utf16_lossy(&text[..len]),
-            &rc,
-            theme.palette().text,
-            DT_LEFT | DT_END_ELLIPSIS,
-        );
-    }
-    SelectObject(hdc, old_font);
-    EndPaint(hwnd, &paint);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn gauge(used: u64, total: u64, reclaimable: u64) -> DriveGauge {
-        DriveGauge {
-            drive: DriveSpaceInfo {
-                root: r"C:\".into(),
-                total_bytes: total,
-                free_bytes: total - used,
-                used_bytes: used,
-            },
-            reclaimable,
-        }
-    }
-
-    #[test]
-    fn gauge_segments_never_exceed_used_space() {
-        assert_eq!(gauge_segments(&gauge(50, 100, 0), 200), (100, 0));
-        assert_eq!(gauge_segments(&gauge(50, 100, 10), 200), (80, 20));
-        assert_eq!(gauge_segments(&gauge(50, 100, 999), 200), (0, 100));
-        // A tiny gain stays visible.
-        assert_eq!(gauge_segments(&gauge(500_000, 1_000_000, 1), 200), (98, 2));
-        assert_eq!(gauge_segments(&gauge(0, 0, 0), 200), (0, 0));
-    }
-
-    #[test]
-    fn gauge_labels_and_wrapping() {
-        let gb = GB as u64;
-        assert_eq!(capacity_label(476 * gb), "476 GB");
-        assert_eq!(capacity_label(42 * gb + gb / 10), "42.1 GB");
-        assert_eq!(capacity_label(2048 * gb), "2.00 TB");
-        assert_eq!(reclaim_label(3 * gb + gb / 4), "+3.25 GB");
-        assert_eq!(reclaim_label(2048), "+2.0 KB");
-        assert_eq!(gauge_strip_height(2, 900, 96), GAUGE_ROW_HEIGHT);
-        assert_eq!(gauge_strip_height(5, 900, 96), 2 * GAUGE_ROW_HEIGHT);
-        assert_eq!(gauge_strip_height(0, 900, 96), GAUGE_ROW_HEIGHT);
-    }
+/// Draws the text of an owner-drawn STATIC control in the content area.
+pub unsafe fn draw_label(
+    dis: &DRAWITEMSTRUCT,
+    gfx: &Graphics,
+    theme: &Theme,
+    icon: Option<char>,
+    align: Align,
+) {
+    let text = window_text(dis.hwndItem);
+    let scale = Scale::of(window_dpi(dis.hwndItem));
+    let palette = theme.palette();
+    let size = Rect::of(&dis.rcItem);
+    gfx.paint(
+        dis.hDC,
+        &dis.rcItem,
+        Some(palette.surface),
+        palette.surface,
+        &|p| {
+            let mut rect = Rect::new(0.0, 0.0, size.w, size.h);
+            if let Some(icon) = icon {
+                let width = p.text_width(&text, scale.small());
+                let x = (size.w - width - scale.px(20.0)).max(0.0);
+                let cell = Rect::new(x, 0.0, scale.px(14.0), size.h);
+                let font = scale.icon(12.0);
+                p.text(&icon.to_string(), cell, font, Align::Center, palette.muted);
+                rect = Rect::new(x + scale.px(20.0), 0.0, width, size.h);
+            }
+            p.text(&text, rect, scale.small(), align, palette.muted);
+        },
+    );
 }

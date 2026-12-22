@@ -3,7 +3,7 @@
 
 use std::os::windows::ffi::OsStrExt;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, GetDC, GetDIBits, RedrawWindow,
@@ -14,12 +14,13 @@ use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetGuiResources, 
 use windows_sys::Win32::UI::HiDpi::{
     SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{IsWindowEnabled, VK_BACK, VK_RETURN};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     FindWindowExW, GetDlgItem, IsWindow, IsWindowVisible, PeekMessageW, SetWindowTextW, PM_REMOVE,
     SWP_NOMOVE, SWP_NOSIZE, SW_SHOWNOACTIVATE,
 };
 
+use super::summary::SummaryData;
 use super::*;
 
 fn row(uid: u64, name: &str, tier: u8, bytes: u64) -> UiRow {
@@ -28,7 +29,7 @@ fn row(uid: u64, name: &str, tier: u8, bytes: u64) -> UiRow {
         checked: false,
         rule_id: format!("rule-{uid}"),
         name: name.to_string(),
-        tier_label: format!("T{tier}"),
+        tier_label: format!("Tier {tier}"),
         tier,
         category: "Dev".to_string(),
         bytes,
@@ -61,7 +62,7 @@ fn filter(text: &str, kind: RowKind) -> RowFilter {
     RowFilter {
         text: text.to_string(),
         kind,
-        show_empty: false,
+        ..Default::default()
     }
 }
 
@@ -77,6 +78,14 @@ fn filters_select_the_expected_rows() {
     assert_eq!(visible("cache", RowKind::All), [0, 1, 3]);
     assert_eq!(visible(r"synthetic\old", RowKind::All), [2]);
     assert!(visible("no such row", RowKind::All).is_empty());
+
+    let mut rows = sample_rows();
+    rows[1].category = "Browser".to_string();
+    let browser = RowFilter {
+        category: Some("Browser".to_string()),
+        ..Default::default()
+    };
+    assert_eq!(compute_visible(&rows, &browser, None), [1]);
 }
 
 #[test]
@@ -112,10 +121,11 @@ fn size_bars_scale_read_only_rows_separately() {
     let rows = sample_rows();
     let bars = BarScale::of(rows.iter());
     assert_eq!((bars.cleanable, bars.read_only), (300, 9_000));
-    assert_eq!(bars.bar_width(&rows[0], 90), 90);
-    assert_eq!(bars.bar_width(&rows[1], 90), 30);
-    assert_eq!(bars.bar_width(&rows[4], 90), 90);
-    assert_eq!(bars.bar_width(&row(9, "empty", 1, 0), 90), 0);
+    assert_eq!(bars.bar_width(&rows[0], 90.0), 90.0);
+    assert_eq!(bars.bar_width(&rows[1], 90.0), 30.0);
+    assert_eq!(bars.bar_width(&rows[4], 90.0), 90.0);
+    assert_eq!(bars.bar_width(&row(9, "empty", 1, 0), 90.0), 0.0);
+    assert_eq!(bars.bar_width(&row(9, "tiny", 1, 1), 90.0), 2.0);
 }
 
 #[test]
@@ -130,9 +140,14 @@ fn projected_gain_goes_to_the_drive_of_each_target() {
         free_bytes: 500,
         used_bytes: 500,
     };
-    let gauges = drive_gauges(&[drive(r"C:\"), drive(r"D:\"), drive(r"E:\")], &rows);
-    let gains: Vec<u64> = gauges.iter().map(|g| g.reclaimable).collect();
-    assert_eq!(gains, [200, 200, 0]);
+    let drives = [drive(r"C:\"), drive(r"D:\"), drive(r"E:\")];
+    let data = SummaryData::of(&rows, &[], Some(&drives), true);
+    let bars = data.drives.unwrap();
+    let checked: Vec<u64> = bars.iter().map(|b| b.checked).collect();
+    assert_eq!(checked, [200, 200, 0]);
+    // 200 and 50 of the rows that are not checked, but no read-only row.
+    let cleanable: Vec<u64> = bars.iter().map(|b| b.cleanable).collect();
+    assert_eq!(cleanable, [450, 200, 0]);
 
     rows[0].set_bytes(150);
     assert_eq!(rows[0].drive_bytes, [('C', 50), ('D', 100)]);
@@ -143,17 +158,16 @@ fn projected_gain_goes_to_the_drive_of_each_target() {
     assert_eq!(drive_split(&mixed, &[3, 4]), [('C', 3), ('D', 4)]);
 }
 
-#[test]
-fn personal_data_gets_its_own_warning() {
-    let item = |kind: Option<OptInKind>, labels: usize| ScanItem {
+fn scan_item(tier: u8, targets: &[(&str, u64)]) -> ScanItem {
+    ScanItem {
         rule_id: "x".into(),
         name: "x".into(),
-        tier: 2,
+        tier,
         category: String::new(),
         resolver: ResolverKind::GlobPath,
-        paths: Vec::new(),
+        paths: targets.iter().map(|t| PathBuf::from(t.0)).collect(),
         excludes: Vec::new(),
-        bytes: 1,
+        bytes: targets.iter().map(|t| t.1).sum(),
         files: 1,
         dirs: 1,
         requires_admin: false,
@@ -166,10 +180,58 @@ fn personal_data_gets_its_own_warning() {
         notes: String::new(),
         skipped_blocked: 0,
         delete_root_dirs: true,
-        path_bytes: Vec::new(),
+        path_bytes: targets.iter().map(|t| t.1).collect(),
         min_age_hours: 0,
+        opt_in: None,
+        opt_in_labels: Vec::new(),
+    }
+}
+
+/// A row whose totals can overlap with other rows.
+fn target_row(uid: u64, tier: u8, checked: bool, targets: &[(&str, u64)]) -> UiRow {
+    let item = scan_item(tier, targets);
+    UiRow {
+        checked,
+        paths: item.paths.clone(),
+        drive_bytes: drive_split(&item.paths, &item.path_bytes),
+        scan_item: Some(item.clone()),
+        ..row(uid, "overlap", tier, item.bytes)
+    }
+}
+
+#[test]
+fn shared_files_count_once_and_for_the_safer_tier() {
+    let mut rows = vec![
+        target_row(1, 2, false, &[(r"C:\app", 100)]),
+        target_row(2, 1, true, &[(r"C:\app\cache", 40), (r"D:\other", 5)]),
+    ];
+    let of = |rows: &[UiRow]| SummaryData::of(rows, &[], None, true);
+    let data = of(&rows);
+    assert_eq!((data.total.safe, data.total.review), (45, 60));
+    assert_eq!((data.total.safe_on, data.total.review_on), (45, 0));
+    assert_eq!(data.selected.bytes, 45);
+
+    // The checked part is never larger than the part that rules can clean.
+    rows[0].checked = true;
+    let data = of(&rows);
+    assert_eq!((data.total.safe_on, data.total.review_on), (45, 60));
+    assert_eq!(data.selected.bytes, 105);
+
+    // The same target in two rules of one tier.
+    rows[0] = target_row(1, 1, true, &[(r"c:\APP\cache", 40)]);
+    assert_eq!(of(&rows).total.safe, 45);
+
+    let spoken = of(&rows).spoken(None);
+    assert!(spoken.starts_with("45 B is safe to clean, 0 B needs a review first."));
+    assert!(spoken.contains("Categories: Dev 45 B."));
+}
+
+#[test]
+fn personal_data_gets_its_own_warning() {
+    let item = |kind: Option<OptInKind>, labels: usize| ScanItem {
         opt_in: kind,
         opt_in_labels: (0..labels).map(|n| format!("entry-{n}")).collect(),
+        ..scan_item(2, &[])
     };
     assert_eq!(personal_data_warning(&[item(None, 0)]), None);
 
@@ -400,6 +462,62 @@ unsafe fn exercise_dialog(
     assert_ne!(IsWindowEnabled(owner as HWND), 0, "{name}: owner disabled");
 }
 
+/// Measures the fixture profile, opens a folder, and goes back, all with the keyboard.
+unsafe fn explore_the_map(state: &WindowState, fixture: &Fixture) {
+    let c = state.controls();
+    let press = |key: u16| SendMessageW(c.map, WM_KEYDOWN, key as WPARAM, 0);
+    state.show_view(View::Map);
+    assert_ne!(IsWindowVisible(c.map), 0);
+    assert_eq!(IsWindowVisible(c.listview), 0);
+    set_text(c.cmb_radar, &fixture.0.join("profile").to_string_lossy());
+    state.start_map();
+    assert!(state.busy.get());
+    pump_until("disk map", || !state.busy.get());
+    assert!(window_text(c.map).ends_with(r"profile, 391.6 KB"));
+    assert_eq!(IsWindowEnabled(c.btn_map_up), 0);
+    press(VK_RETURN);
+    assert!(window_text(c.map).starts_with("Disk Map of Cache,"));
+    assert_ne!(IsWindowEnabled(c.btn_map_up), 0);
+    snapshot(state.hwnd.get(), "map-light");
+    press(VK_BACK);
+    assert!(window_text(c.map).ends_with(r"profile, 391.6 KB"));
+    assert_eq!(state.rows.borrow().len(), sample_rows().len());
+    state.show_view(View::Clean);
+}
+
+/// Visible child windows must not cover each other. A combo box reports its closed size.
+unsafe fn controls_do_not_overlap(state: &WindowState, what: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetDlgCtrlID, GetWindow, GW_CHILD, GW_HWNDNEXT,
+    };
+    let mut client: RECT = std::mem::zeroed();
+    GetWindowRect(state.hwnd.get(), &mut client);
+    let mut seen: Vec<(i32, RECT)> = Vec::new();
+    let mut child = GetWindow(state.hwnd.get(), GW_CHILD);
+    while !child.is_null() {
+        let mut rc: RECT = std::mem::zeroed();
+        GetWindowRect(child, &mut rc);
+        let empty = rc.right <= rc.left || rc.bottom <= rc.top;
+        if IsWindowVisible(child) != 0 && !empty {
+            let id = GetDlgCtrlID(child);
+            assert!(
+                rc.left >= client.left && rc.right <= client.right && rc.bottom <= client.bottom,
+                "{what}: control {id} is outside of the window"
+            );
+            for (other, o) in &seen {
+                let apart = rc.right <= o.left
+                    || o.right <= rc.left
+                    || rc.bottom <= o.top
+                    || o.bottom <= rc.top;
+                assert!(apart, "{what}: controls {id} and {other} overlap");
+            }
+            seen.push((id, rc));
+        }
+        child = GetWindow(child, GW_HWNDNEXT);
+    }
+    assert!(seen.len() > 8, "{what}: only {} controls", seen.len());
+}
+
 #[test]
 fn main_window_filters_sorts_inspects_and_opens_dialogs() {
     unsafe {
@@ -471,7 +589,7 @@ fn main_window_filters_sorts_inspects_and_opens_dialogs() {
         set_item_state(list, 1, flags, flags);
         assert!(state.tree_activity.borrow().is_some());
         pump_until("tree result", || state.tree_activity.borrow().is_none());
-        assert!(window_text(state.tree.header()).contains("Cargo Cache"));
+        assert!(window_text(state.tree.header()) == "Folders: Cargo Cache");
         let labels = state.tree.labels();
         assert!(
             labels[0].starts_with("Cache (391.6 KB, 2 files)"),
@@ -491,13 +609,14 @@ fn main_window_filters_sorts_inspects_and_opens_dialogs() {
         state.sort_by_column(0);
         assert_eq!(state.selected_uid(), selected);
 
-        state.toggle_theme();
+        state.choose_theme(Some(false));
         state.finish_operation();
         snapshot(hwnd, "main-light");
         state.show_tree(false);
         assert!(!state.tree.is_visible());
         snapshot(hwnd, "main-light-no-tree");
-        state.toggle_theme();
+        explore_the_map(&state, &fixture);
+        state.choose_theme(Some(true));
 
         state
             .ignore_list
@@ -534,12 +653,19 @@ fn main_window_filters_sorts_inspects_and_opens_dialogs() {
             SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
         );
         snapshot(hwnd, "main-min-size");
+        controls_do_not_overlap(&state, "smallest window");
+        state.show_view(View::Map);
+        controls_do_not_overlap(&state, "smallest window with the map");
+        state.show_view(View::Clean);
+        state.toggle_log(true);
+        controls_do_not_overlap(&state, "smallest window with the log");
         let bounds = RECT {
             left: -20_000,
             top: -20_000,
             right: -20_000 + 1680,
             bottom: -20_000 + 1110,
         };
+        win::TEST_DPI.set(144);
         SendMessageW(
             hwnd,
             WM_DPICHANGED,
@@ -547,25 +673,46 @@ fn main_window_filters_sorts_inspects_and_opens_dialogs() {
             &bounds as *const _ as LPARAM,
         );
         assert_eq!(state.dpi.get(), 144);
+        controls_do_not_overlap(&state, "150 percent");
+        theme::TEST_HIGH_CONTRAST.set(true);
+        state.follow_windows_theme();
+        assert!(state.theme.is_high_contrast());
+        snapshot(hwnd, "main-high-contrast");
+        state.show_view(View::Map);
+        snapshot(hwnd, "map-high-contrast");
+        state.show_view(View::Clean);
+        theme::TEST_HIGH_CONTRAST.set(false);
+        state.follow_windows_theme();
+        assert!(!state.theme.is_high_contrast());
         snapshot(hwnd, "main-150-percent");
 
         let gdi_objects = || GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
         let churn = |rounds: usize| {
-            for _ in 0..rounds {
-                state.toggle_theme();
+            for round in 0..rounds {
+                state.choose_theme(Some(round % 2 == 0));
                 state.sort_by_column(COL_SIZE);
+                let map_view = round % 4 < 2;
+                state.show_view(if map_view { View::Map } else { View::Clean });
                 let flags = RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW;
                 RedrawWindow(hwnd, null(), null_mut(), flags);
             }
         };
-        churn(4);
-        let before = gdi_objects();
-        churn(40);
-        let after = gdi_objects();
-        assert!(
-            after <= before + 10,
-            "GDI objects leaked: {before} -> {after}"
-        );
+        // The second round paints without Direct2D, as in a remote session without a GPU driver.
+        for name in ["Direct2D", "GDI"] {
+            churn(4);
+            let before = gdi_objects();
+            churn(40);
+            let after = gdi_objects();
+            assert!(
+                after <= before + 10,
+                "{name}: GDI objects leaked: {before} -> {after}"
+            );
+            state.gfx.drop_direct2d();
+        }
+        assert!(!state.gfx.has_direct2d());
+        state.show_view(View::Map);
+        state.apply_theme();
+        snapshot(hwnd, "map-150-percent-gdi");
 
         DestroyWindow(hwnd);
         assert_eq!(IsWindow(hwnd), 0);

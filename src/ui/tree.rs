@@ -14,10 +14,10 @@ use windows_sys::Win32::System::SystemServices::{SS_CENTERIMAGE, SS_ENDELLIPSIS,
 use windows_sys::Win32::UI::Controls::{
     HTREEITEM, NMTREEVIEWW, TVE_EXPAND, TVGN_CHILD, TVIF_CHILDREN, TVIF_PARAM, TVIF_TEXT,
     TVINSERTSTRUCTW, TVI_LAST, TVI_ROOT, TVM_DELETEITEM, TVM_EXPAND, TVM_GETNEXTITEM,
-    TVM_INSERTITEMW, TVS_HASBUTTONS, TVS_HASLINES, TVS_LINESATROOT, TVS_SHOWSELALWAYS,
+    TVM_INSERTITEMW, TVS_HASBUTTONS, TVS_LINESATROOT, TVS_SHOWSELALWAYS,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    SendMessageW, ShowWindow, SW_HIDE, SW_SHOWNA, WM_SETREDRAW, WS_BORDER, WS_CHILD, WS_TABSTOP,
+    SendMessageW, ShowWindow, SW_HIDE, SW_SHOWNA, WM_SETREDRAW, WS_CHILD, WS_TABSTOP,
 };
 
 use super::custom_draw::redraw;
@@ -56,6 +56,8 @@ pub struct TreePanel {
     /// `None` follows the window width; the View menu sets an explicit choice.
     preference: Cell<Option<bool>>,
     visible: Cell<bool>,
+    /// Shown in the view that has the panel.
+    wanted: Cell<bool>,
     /// Monotonic id of the newest request. Workers and results with another id are stale.
     tree_req_id: Arc<AtomicU64>,
     nodes: RefCell<Vec<FlatNode>>,
@@ -68,6 +70,7 @@ impl TreePanel {
             tree: Cell::new(null_mut()),
             preference: Cell::new(None),
             visible: Cell::new(false),
+            wanted: Cell::new(false),
             tree_req_id: Arc::new(AtomicU64::new(0)),
             nodes: RefCell::new(Vec::new()),
         }
@@ -85,13 +88,7 @@ impl TreePanel {
         self.tree.set(create_control(
             "SysTreeView32",
             "",
-            WS_CHILD
-                | WS_BORDER
-                | WS_TABSTOP
-                | TVS_HASBUTTONS
-                | TVS_HASLINES
-                | TVS_LINESATROOT
-                | TVS_SHOWSELALWAYS,
+            WS_CHILD | WS_TABSTOP | TVS_HASBUTTONS | TVS_LINESATROOT | TVS_SHOWSELALWAYS,
             parent,
             IDC_TREE,
             font,
@@ -111,13 +108,19 @@ impl TreePanel {
         self.visible.get()
     }
 
+    pub fn is_wanted(&self) -> bool {
+        self.wanted.get()
+    }
+
     pub fn set_preference(&self, show: bool) {
         self.preference.set(Some(show));
     }
 
     /// Shows or hides the panel for the current window width and returns the result.
-    pub unsafe fn update_visibility(&self, wide_window: bool) -> bool {
-        let show = self.preference.get().unwrap_or(wide_window);
+    pub unsafe fn update_visibility(&self, wide_window: bool, in_view: bool) -> bool {
+        self.wanted
+            .set(self.preference.get().unwrap_or(wide_window));
+        let show = in_view && self.wanted.get();
         if show != self.visible.replace(show) {
             let cmd = if show { SW_SHOWNA } else { SW_HIDE };
             ShowWindow(self.header.get(), cmd);
@@ -130,7 +133,7 @@ impl TreePanel {
     pub unsafe fn clear(&self, hint: &str) {
         self.tree_req_id.fetch_add(1, Ordering::Relaxed);
         self.set_nodes(Vec::new(), 0);
-        set_text(self.header.get(), &format!("Directory Inspector: {hint}"));
+        set_text(self.header.get(), &format!("Folders: {hint}"));
     }
 
     /// Starts a background inspection. With `opt_in`, the personal data that a cleanup of this row
@@ -199,7 +202,7 @@ impl TreePanel {
         };
         set_text(
             self.header.get(),
-            &format!("Directory Inspector: {}{suffix}", result.title),
+            &format!("Folders: {}{suffix}", result.title),
         );
         if result.roots.is_empty() {
             self.set_nodes(vec![leaf("(target no longer exists)".to_string())], 1);

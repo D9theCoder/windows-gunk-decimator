@@ -17,7 +17,7 @@ use windows_sys::Win32::UI::Controls::Dialogs::{
     OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST,
     OPENFILENAMEW,
 };
-use windows_sys::Win32::UI::Controls::EM_SETLIMITTEXT;
+use windows_sys::Win32::UI::Controls::{EM_SETLIMITTEXT, NMCUSTOMDRAW, NMHDR, NM_CUSTOMDRAW};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
 use windows_sys::Win32::UI::Shell::{
     SHBrowseForFolderW, SHGetPathFromIDListW, BIF_NEWDIALOGSTYLE, BIF_NONEWFOLDERBUTTON,
@@ -27,18 +27,20 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     GetClientRect, GetDlgItem, GetMessageW, GetWindowLongPtrW, GetWindowRect, IsDialogMessageW,
     LoadCursorW, PostQuitMessage, RegisterClassExW, SendMessageW, SetWindowLongPtrW, ShowWindow,
-    TranslateMessage, CBN_SELCHANGE, CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL,
-    CREATESTRUCTW, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, GWLP_USERDATA, IDCANCEL, IDC_ARROW,
-    IDYES, LBS_EXTENDEDSEL, LBS_NOINTEGRALHEIGHT, LB_ADDSTRING, LB_GETSELCOUNT, LB_GETSELITEMS,
-    LB_RESETCONTENT, LB_SETHORIZONTALEXTENT, MB_DEFBUTTON2, MB_ICONINFORMATION, MB_ICONWARNING,
-    MB_OK, MB_YESNO, MINMAXINFO, MSG, SW_SHOW, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN,
-    WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_ERASEBKGND, WM_GETMINMAXINFO,
-    WM_NCDESTROY, WM_SIZE, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
-    WS_EX_DLGMODALFRAME, WS_HSCROLL, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_THICKFRAME, WS_VISIBLE,
-    WS_VSCROLL,
+    TranslateMessage, BM_SETCHECK, BS_AUTOCHECKBOX, CBN_SELCHANGE, CBS_DROPDOWNLIST, CB_ADDSTRING,
+    CB_GETCURSEL, CB_SETCURSEL, CREATESTRUCTW, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY,
+    GWLP_USERDATA, IDCANCEL, IDC_ARROW, IDYES, LBS_EXTENDEDSEL, LBS_NOINTEGRALHEIGHT, LB_ADDSTRING,
+    LB_GETSELCOUNT, LB_GETSELITEMS, LB_RESETCONTENT, LB_SETHORIZONTALEXTENT, MB_DEFBUTTON2,
+    MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNO, MINMAXINFO, MSG, SW_SHOW, WM_CLOSE,
+    WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC,
+    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_NCDESTROY, WM_NOTIFY, WM_SIZE, WNDCLASSEXW, WS_BORDER,
+    WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_DLGMODALFRAME, WS_HSCROLL, WS_POPUP, WS_SYSMENU,
+    WS_TABSTOP, WS_THICKFRAME, WS_VISIBLE, WS_VSCROLL,
 };
 
+use super::custom_draw::{self, look, ButtonKind};
 use super::tree::group_digits;
+use super::updater::IDD_UPDATE;
 use super::win::{
     copy_to_clipboard, create_control, fit_into, instance, load_system_dll, message_box,
     open_folder, place, scale, set_text, to_wide, work_area, RawProc,
@@ -75,6 +77,9 @@ const IDD_SAVE_RULE: usize = 3017;
 const IDD_SHRINK: usize = 3018;
 const IDD_CLOSE: usize = IDCANCEL as usize;
 
+/// Buttons that do what the dialog was opened for.
+const PRIMARY_BUTTONS: [usize; 4] = [IDD_INSTALL, IDD_SAVE_RULE, IDD_SHRINK, IDD_UPDATE];
+
 const MIN_DIALOG_WIDTH: i32 = 560;
 const MIN_DIALOG_HEIGHT: i32 = 320;
 const MAX_RULE_PACK_BYTES: u64 = 1024 * 1024;
@@ -82,52 +87,59 @@ const MAX_HISTORY_ENTRIES: usize = 200;
 const MAX_TEXT_LENGTH: WPARAM = 0x7FFF_FFFE;
 
 #[derive(Clone, Copy, PartialEq)]
-enum Body {
+pub(super) enum Body {
     Text,
     List,
 }
 
-struct Button {
+pub(super) struct Button {
     id: usize,
     label: &'static str,
     width: i32,
 }
 
-const fn button(id: usize, label: &'static str, width: i32) -> Button {
+pub(super) const fn button(id: usize, label: &'static str, width: i32) -> Button {
     Button { id, label, width }
 }
 
 #[allow(clippy::type_complexity)]
-/// Every dialog is a header text, an optional combo box, one large body, and a button row.
-struct Dialog<'a> {
-    state: &'a WindowState,
-    title: String,
-    size: (i32, i32),
-    header_lines: i32,
-    has_combo: bool,
-    body: Body,
-    buttons: Vec<Button>,
+/// Every dialog is a header text, an optional combo box, one large body, an optional check box, and
+/// a button row.
+pub(super) struct Dialog<'a> {
+    pub state: &'a WindowState,
+    pub title: String,
+    pub size: (i32, i32),
+    pub header_lines: i32,
+    pub has_combo: bool,
+    /// Control id, label, and first state.
+    pub check_box: Option<(usize, &'static str, bool)>,
+    pub body: Body,
+    pub buttons: Vec<Button>,
     /// Runs once after the controls exist and before the dialog is visible.
-    on_init: Box<dyn Fn(&Dialog) + 'a>,
+    pub on_init: Box<dyn Fn(&Dialog) + 'a>,
     /// Receives control ids. Combo boxes report only a changed selection.
-    on_command: Box<dyn Fn(&Dialog, usize) + 'a>,
-    hwnd: Cell<HWND>,
+    pub on_command: Box<dyn Fn(&Dialog, usize) + 'a>,
+    pub hwnd: Cell<HWND>,
 }
 
 impl Dialog<'_> {
+    pub fn window(&self) -> HWND {
+        self.hwnd.get()
+    }
+
     unsafe fn item(&self, id: usize) -> HWND {
         GetDlgItem(self.hwnd.get(), id as i32)
     }
 
-    unsafe fn enable(&self, id: usize, enabled: bool) {
+    pub unsafe fn enable(&self, id: usize, enabled: bool) {
         EnableWindow(self.item(id), i32::from(enabled));
     }
 
-    unsafe fn set_header(&self, text: &str) {
+    pub unsafe fn set_header(&self, text: &str) {
         set_text(self.item(IDD_HEADER), &edit_lines(text));
     }
 
-    unsafe fn set_body(&self, text: &str) {
+    pub unsafe fn set_body(&self, text: &str) {
         set_text(self.item(IDD_BODY), &edit_lines(text));
     }
 
@@ -208,6 +220,11 @@ impl Dialog<'_> {
                 create_control("LISTBOX", "", body_base | style, hwnd, IDD_BODY, font);
             }
         }
+        if let Some((id, label, on)) = self.check_box {
+            let style = base | WS_TABSTOP | BS_AUTOCHECKBOX as u32;
+            let check = create_control("BUTTON", label, style, hwnd, id, font);
+            SendMessageW(check, BM_SETCHECK, usize::from(on), 0);
+        }
         for b in &self.buttons {
             create_control("BUTTON", b.label, base | WS_TABSTOP, hwnd, b.id, font);
         }
@@ -218,11 +235,11 @@ impl Dialog<'_> {
         let mut rc: RECT = std::mem::zeroed();
         GetClientRect(self.hwnd.get(), &mut rc);
         let px = |v: i32| scale(v, self.state.dpi.get());
-        let (margin, gap) = (px(12), px(8));
+        let (margin, gap) = (px(16), px(8));
         let inner_w = rc.right - 2 * margin;
 
         let mut y = margin;
-        let header_h = px(17) * self.header_lines;
+        let header_h = px(18) * self.header_lines;
         place(self.item(IDD_HEADER), margin, y, inner_w, header_h);
         y += header_h + gap;
         if self.has_combo {
@@ -230,14 +247,26 @@ impl Dialog<'_> {
             y += px(26) + gap;
         }
 
-        let button_h = px(28);
+        let button_h = px(32);
         let button_y = rc.bottom - margin - button_h;
+        let mut body_end = button_y - px(12);
+        if let Some((id, ..)) = self.check_box {
+            body_end -= button_h;
+            place(
+                self.item(id),
+                margin - px(4),
+                body_end + px(4),
+                inner_w,
+                button_h,
+            );
+            body_end -= px(4);
+        }
         place(
             self.item(IDD_BODY),
             margin,
             y,
             inner_w,
-            (button_y - gap - y).max(px(40)),
+            (body_end - y).max(px(40)),
         );
         let mut x = margin;
         for b in &self.buttons {
@@ -256,7 +285,7 @@ impl Dialog<'_> {
 
     /// Shows the dialog and returns after it is closed. The owner is disabled meanwhile, but its
     /// worker events are still processed by the nested message loop.
-    unsafe fn run(self) {
+    pub unsafe fn run(self) {
         register_class();
         let owner = self.state.hwnd.get();
         let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_CLIPCHILDREN;
@@ -310,9 +339,25 @@ impl Dialog<'_> {
         }
     }
 
+    unsafe fn draw_button(&self, cd: &NMCUSTOMDRAW) -> LRESULT {
+        let id = cd.hdr.idFrom;
+        let kind = if self.check_box.is_some_and(|c| c.0 == id) {
+            ButtonKind::CheckBox
+        } else if PRIMARY_BUTTONS.contains(&id) {
+            ButtonKind::Primary
+        } else if id == IDD_CLOSE || self.buttons.iter().any(|b| b.id == id) {
+            ButtonKind::Normal
+        } else {
+            return 0;
+        };
+        let (gfx, theme) = (&self.state.gfx, &self.state.theme);
+        let background = Some(theme.palette().window);
+        custom_draw::draw_button(cd, gfx, theme, look(kind, None), background)
+    }
+
     /// Enables the owner before the dialog disappears; otherwise Windows would activate another
     /// application.
-    unsafe fn close(&self) {
+    pub unsafe fn close(&self) {
         EnableWindow(self.state.hwnd.get(), 1);
         DestroyWindow(self.hwnd.get());
     }
@@ -386,7 +431,9 @@ unsafe extern "system" fn dialog_proc(
             if id == IDD_CLOSE {
                 dialog.close();
             } else if (id == IDD_COMBO && code == CBN_SELCHANGE)
-                || (code == 0 && dialog.buttons.iter().any(|b| b.id == id))
+                || (code == 0
+                    && (dialog.buttons.iter().any(|b| b.id == id)
+                        || dialog.check_box.is_some_and(|c| c.0 == id)))
             {
                 (dialog.on_command)(dialog, id);
             }
@@ -397,14 +444,16 @@ unsafe extern "system" fn dialog_proc(
             0
         }
         WM_ERASEBKGND => {
-            dialog.state.theme.erase_background(hwnd, wparam as HDC);
+            dialog.state.theme.erase_window(hwnd, wparam as HDC);
             1
         }
         WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORBTN | WM_CTLCOLORLISTBOX => dialog
             .state
             .theme
-            .control_color(msg, wparam as HDC, lparam as HWND)
-            .unwrap_or_else(|| DefWindowProcW(hwnd, msg, wparam, lparam)),
+            .control_color(msg, wparam as HDC, lparam as HWND, false),
+        WM_NOTIFY if (*(lparam as *const NMHDR)).code == NM_CUSTOMDRAW => {
+            dialog.draw_button(&*(lparam as *const NMCUSTOMDRAW))
+        }
         WM_NCDESTROY => {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             dialog.hwnd.set(null_mut());
@@ -544,6 +593,7 @@ pub unsafe fn create_personal_rule(state: &WindowState, folder: &Path) {
         size: (720, 500),
         header_lines: 3,
         has_combo: false,
+        check_box: None,
         body: Body::Text,
         buttons: vec![button(IDD_SAVE_RULE, "Save Rule", 110)],
         on_init: Box::new(move |d| {
@@ -655,6 +705,7 @@ pub(super) unsafe fn show_audit(
         size: (760, 480),
         header_lines: 3,
         has_combo: false,
+        check_box: None,
         body: Body::Text,
         buttons,
         on_init: Box::new(move |d| {
@@ -735,6 +786,7 @@ pub unsafe fn manage_ignore_list(state: &WindowState) {
         size: (760, 460),
         header_lines: 3,
         has_combo: false,
+        check_box: None,
         body: Body::List,
         buttons: vec![
             button(IDD_REMOVE, "Remove Selected", 120),
@@ -809,6 +861,7 @@ pub unsafe fn manage_project_folders(state: &WindowState) {
         size: (680, 380),
         header_lines: 3,
         has_combo: false,
+        check_box: None,
         body: Body::List,
         buttons: vec![
             button(IDD_ADD_FOLDER, "Add Folder...", 110),
@@ -948,6 +1001,7 @@ pub unsafe fn show_history(state: &WindowState) {
         size: (760, 500),
         header_lines: 2,
         has_combo: false,
+        check_box: None,
         body: Body::Text,
         buttons: vec![button(IDD_OPEN_FOLDER, "Open Logs Folder", 130)],
         on_init: Box::new(move |d| {
@@ -1078,6 +1132,7 @@ pub unsafe fn show_wsl_assistant(state: &WindowState) {
         size: (780, 560),
         header_lines: 3,
         has_combo: true,
+        check_box: None,
         body: Body::Text,
         buttons: vec![
             button(IDD_SHRINK, "Shrink Disk...", 120),

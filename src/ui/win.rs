@@ -5,12 +5,12 @@ use std::path::Path;
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{
-    GetLastError, GlobalFree, HINSTANCE, HMODULE, HWND, RECT, WPARAM,
+    GetLastError, GlobalFree, HINSTANCE, HMODULE, HWND, POINT, RECT, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateFontW, GetMonitorInfoW, MonitorFromWindow, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
-    DEFAULT_CHARSET, DEFAULT_PITCH, FF_DONTCARE, FW_NORMAL, HFONT, MONITORINFO,
-    MONITOR_DEFAULTTONULL, OUT_DEFAULT_PRECIS,
+    CreateFontW, GetMonitorInfoW, MonitorFromWindow, ScreenToClient, CLEARTYPE_QUALITY,
+    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, FF_DONTCARE, FW_NORMAL, HFONT,
+    MONITORINFO, MONITOR_DEFAULTTONULL, OUT_DEFAULT_PRECIS,
 };
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
@@ -22,8 +22,9 @@ use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, 
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, GetClassNameW, GetWindowTextLengthW, GetWindowTextW, MessageBoxW, MoveWindow,
-    SendMessageW, SetWindowTextW, SW_SHOWNORMAL, WM_SETFONT,
+    CreateWindowExW, GetClassNameW, GetCursorPos, GetWindowRect, GetWindowTextLengthW,
+    GetWindowTextW, MessageBoxW, MoveWindow, SendMessageW, SetWindowTextW, SW_SHOWNORMAL,
+    WM_SETFONT,
 };
 
 const CF_UNICODETEXT: u32 = 13;
@@ -53,7 +54,17 @@ pub fn load_system_dll(name: &str) -> HMODULE {
     unsafe { LoadLibraryExW(wide.as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Simulates a monitor with another scaling, which `GetDpiForWindow` does not know.
+    pub static TEST_DPI: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 pub unsafe fn window_dpi(hwnd: HWND) -> u32 {
+    #[cfg(test)]
+    if TEST_DPI.get() != 0 {
+        return TEST_DPI.get();
+    }
     match GetDpiForWindow(hwnd) {
         0 => 96,
         dpi => dpi,
@@ -85,9 +96,9 @@ pub fn fit_into(area: Option<RECT>, left: i32, top: i32, width: i32, height: i32
     }
 }
 
-pub unsafe fn create_ui_font(dpi: u32) -> HFONT {
-    let height = -((9 * dpi as i32 + 36) / 72);
-    let face = to_wide("Segoe UI");
+pub unsafe fn create_ui_font(face: &str, dpi: u32) -> HFONT {
+    let height = -scale(13, dpi);
+    let face = to_wide(face);
     CreateFontW(
         height,
         0,
@@ -182,6 +193,35 @@ pub unsafe fn open_folder(owner: HWND, dir: &Path) {
         null(),
         SW_SHOWNORMAL,
     );
+}
+
+/// Opens a web page in the standard browser. Only for fixed addresses.
+pub unsafe fn open_url(owner: HWND, url: &'static str) {
+    let verb = to_wide("open");
+    let url = to_wide(url);
+    ShellExecuteW(
+        owner,
+        verb.as_ptr(),
+        url.as_ptr(),
+        null(),
+        null(),
+        SW_SHOWNORMAL,
+    );
+}
+
+/// Position of the pointer in client coordinates of `hwnd`.
+pub unsafe fn cursor_in(hwnd: HWND, at: &mut POINT) {
+    GetCursorPos(at);
+    ScreenToClient(hwnd, at);
+}
+
+/// Centers a combo box in a row. Its closed height comes from its font, and the height argument of
+/// the control includes the open list.
+pub unsafe fn place_combo(hwnd: HWND, x: i32, y: i32, w: i32, row_h: i32, list_h: i32) {
+    let mut rc: RECT = std::mem::zeroed();
+    GetWindowRect(hwnd, &mut rc);
+    let closed = (rc.bottom - rc.top).clamp(0, row_h);
+    place(hwnd, x, y + (row_h - closed) / 2, w, list_h);
 }
 
 pub unsafe fn copy_to_clipboard(owner: HWND, text: &str) -> Result<(), String> {

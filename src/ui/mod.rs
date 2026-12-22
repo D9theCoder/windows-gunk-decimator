@@ -1,14 +1,20 @@
 //! Main window: menu bar, layout, filterable master-row model, worker queue, and actions.
 
+mod access;
 mod custom_draw;
 mod dialogs;
+mod gfx;
+mod map;
+mod summary;
 #[cfg(test)]
 mod tests;
 mod theme;
 mod tree;
+mod treemap;
+mod updater;
 mod win;
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashSet, VecDeque};
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
@@ -17,27 +23,24 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
-use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{DeleteObject, UpdateWindow, HDC, HFONT};
-use windows_sys::Win32::System::SystemServices::{
-    SS_CENTERIMAGE, SS_ENDELLIPSIS, SS_NOPREFIX, SS_OWNERDRAW,
-};
+use windows_sys::Win32::Graphics::Gdi::{DeleteObject, InvalidateRect, UpdateWindow, HDC, HFONT};
+use windows_sys::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+use windows_sys::Win32::System::SystemServices::{SS_NOTIFY, SS_OWNERDRAW};
 use windows_sys::Win32::UI::Controls::{
-    InitCommonControlsEx, BCM_SETSHIELD, BST_CHECKED, DRAWITEMSTRUCT, EM_REPLACESEL,
+    InitCommonControlsEx, BST_CHECKED, DRAWITEMSTRUCT, EM_REPLACESEL, EM_SCROLLCARET,
     EM_SETLIMITTEXT, EM_SETSEL, HDF_SORTDOWN, HDF_SORTUP, HDITEMW, HDI_FORMAT, HDM_GETITEMW,
-    HDM_SETITEMW, ICC_BAR_CLASSES, ICC_LISTVIEW_CLASSES, ICC_PROGRESS_CLASS, ICC_STANDARD_CLASSES,
-    ICC_TREEVIEW_CLASSES, INITCOMMONCONTROLSEX, LVCFMT_LEFT, LVCFMT_RIGHT, LVCF_FMT, LVCF_TEXT,
-    LVCF_WIDTH, LVCOLUMNW, LVIF_STATE, LVIF_TEXT, LVIS_FOCUSED, LVIS_SELECTED, LVIS_STATEIMAGEMASK,
-    LVITEMW, LVM_DELETEALLITEMS, LVM_ENSUREVISIBLE, LVM_GETHEADER, LVM_GETNEXTITEM,
-    LVM_GETTOOLTIPS, LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETCOLUMNWIDTH,
-    LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMSTATE, LVM_SETITEMTEXTW, LVNI_SELECTED,
-    LVN_COLUMNCLICK, LVN_GETINFOTIPW, LVN_ITEMCHANGED, LVS_EX_CHECKBOXES, LVS_EX_DOUBLEBUFFER,
-    LVS_EX_FULLROWSELECT, LVS_EX_INFOTIP, LVS_REPORT, LVS_SHOWSELALWAYS, NMCUSTOMDRAW, NMHDR,
-    NMITEMACTIVATE, NMLISTVIEW, NMLVCUSTOMDRAW, NMLVGETINFOTIPW, NMTREEVIEWW, NM_CUSTOMDRAW,
-    NM_DBLCLK, NM_RCLICK, PBM_SETPOS, PBM_SETRANGE32, SBARS_SIZEGRIP, SB_SETPARTS, SB_SETTEXTW,
-    TTM_SETMAXTIPWIDTH, TVN_ITEMEXPANDINGW,
+    HDM_SETITEMW, ICC_LISTVIEW_CLASSES, ICC_STANDARD_CLASSES, ICC_TREEVIEW_CLASSES,
+    INITCOMMONCONTROLSEX, LVCFMT_LEFT, LVCFMT_RIGHT, LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCOLUMNW,
+    LVIF_STATE, LVIF_TEXT, LVIS_FOCUSED, LVIS_SELECTED, LVIS_STATEIMAGEMASK, LVITEMW,
+    LVM_DELETEALLITEMS, LVM_ENSUREVISIBLE, LVM_GETHEADER, LVM_GETNEXTITEM, LVM_GETTOOLTIPS,
+    LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE,
+    LVM_SETITEMSTATE, LVM_SETITEMTEXTW, LVNI_SELECTED, LVN_COLUMNCLICK, LVN_GETINFOTIPW,
+    LVN_ITEMCHANGED, LVS_EX_CHECKBOXES, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_EX_INFOTIP,
+    LVS_REPORT, LVS_SHOWSELALWAYS, NMCUSTOMDRAW, NMHDR, NMITEMACTIVATE, NMLISTVIEW, NMLVCUSTOMDRAW,
+    NMLVGETINFOTIPW, NMTREEVIEWW, NM_CUSTOMDRAW, NM_DBLCLK, NM_RCLICK, TTM_SETMAXTIPWIDTH,
+    TVN_ITEMEXPANDINGW,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, GetFocus, GetKeyState, IsWindowEnabled, SetFocus, VK_CONTROL, VK_ESCAPE, VK_F5,
@@ -47,47 +50,52 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CheckMenuItem, CreateMenu, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, EnableMenuItem, EnumChildWindows,
     GetClientRect, GetCursorPos, GetMenu, GetMessageW, GetWindowLongPtrW, GetWindowPlacement,
-    GetWindowRect, IsDialogMessageW, LoadCursorW, LoadImageW, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SendMessageW, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu,
-    TranslateMessage, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, CBN_SELCHANGE, CBS_AUTOHSCROLL,
-    CBS_DROPDOWN, CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CB_SETEDITSEL,
-    CREATESTRUCTW, CW_USEDEFAULT, EN_CHANGE, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE,
-    ES_READONLY, GWLP_USERDATA, HICON, HMENU, ICON_BIG, ICON_SMALL, IDCANCEL, IDC_ARROW, IDYES,
-    IMAGE_ICON, LR_DEFAULTCOLOR, MB_DEFBUTTON2, MB_ICONINFORMATION, MB_ICONQUESTION,
-    MB_ICONWARNING, MB_OK, MB_YESNO, MF_CHECKED, MF_ENABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR,
-    MF_STRING, MF_UNCHECKED, MINMAXINFO, MSG, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOWMAXIMIZED,
-    SW_SHOWNORMAL, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOWPLACEMENT, WM_APP, WM_CLOSE, WM_COMMAND,
-    WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY,
+    GetWindowRect, IsDialogMessageW, IsWindowVisible, KillTimer, LoadCursorW, LoadImageW,
+    PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, BM_GETCHECK,
+    BM_SETCHECK, BS_AUTOCHECKBOX, BS_AUTORADIOBUTTON, CBN_SELCHANGE, CBS_AUTOHSCROLL, CBS_DROPDOWN,
+    CBS_DROPDOWNLIST, CB_ADDSTRING, CB_FINDSTRINGEXACT, CB_GETCURSEL, CB_RESETCONTENT,
+    CB_SETCURSEL, CB_SETEDITSEL, CREATESTRUCTW, CW_USEDEFAULT, EN_CHANGE, ES_AUTOHSCROLL,
+    ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, GWLP_USERDATA, GWL_STYLE, HICON, HMENU, ICON_BIG,
+    ICON_SMALL, IDCANCEL, IDC_ARROW, IDC_HAND, IDYES, IMAGE_ICON, LR_DEFAULTCOLOR, MB_DEFBUTTON2,
+    MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_YESNO, MF_CHECKED, MF_ENABLED,
+    MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MINMAXINFO, MSG, SWP_NOACTIVATE,
+    SWP_NOZORDER, SW_HIDE, SW_SHOWMAXIMIZED, SW_SHOWNA, SW_SHOWNORMAL, TPM_RETURNCMD,
+    TPM_RIGHTALIGN, TPM_RIGHTBUTTON, WINDOWPLACEMENT, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE,
+    WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY,
     WM_DPICHANGED, WM_DRAWITEM, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_NCACTIVATE,
-    WM_NCDESTROY, WM_NCPAINT, WM_NOTIFY, WM_SETFONT, WM_SETICON, WM_SETREDRAW, WM_SIZE,
-    WNDCLASSEXW, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE,
-    WS_VSCROLL,
+    WM_NCDESTROY, WM_NCPAINT, WM_NOTIFY, WM_SETCURSOR, WM_SETFONT, WM_SETICON, WM_SETREDRAW,
+    WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN,
+    WS_GROUP, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 use crate::core::blocklist::{normalize_for_match, HardBlocklist};
 use crate::core::context::UserContext;
 use crate::core::diagnostics::{query_fixed_drives, DriveSpaceInfo};
+use crate::core::disk_map::{measure_disk_map, radar_entries, DiskMap, LiveMap};
 use crate::core::engine::{
     apply_ignore_list, clean_selected_with, counted_twice, format_bytes, running_hits,
     scan_all_with, CleanupReport, ScanItem, ScanReport,
 };
 use crate::core::fs_win32::{canonicalize_drive_root, read_dir_nt, strip_extended_prefix};
 use crate::core::opt_in::OptInKind;
-use crate::core::resolvers::{
-    scan_large_folder_radar_ex, RadarReport, WslDiskReport, DEFAULT_RADAR_THRESHOLD_BYTES,
-};
+use crate::core::resolvers::{WslDiskReport, DEFAULT_RADAR_THRESHOLD_BYTES};
 use crate::core::rules::{add_project_folders, load_rules_layered_all, ResolverKind};
 use crate::core::system::{list_running_processes, UiSettings, UserState, Win32ServiceController};
+use crate::core::update::{self, Update};
 use crate::core::wsl::{
     build_wsl_commands, execute_wsl_cleanup, RealWslExecutor, WslCleanupOptions, WslCleanupSummary,
 };
 use crate::core::wsl_disk::{shrink_wsl_disk, trim_step, ShrinkReport, WslDistro};
-use custom_draw::{BarScale, DriveGauge};
+use custom_draw::{icon, look, BarScale, ButtonKind, ButtonLook};
+use gfx::{Align, Graphics, Rect, Scale};
+use map::DiskMapView;
+use summary::{DriveBar, Outcome, Summary, SummaryData};
 use theme::Theme;
 use tree::{TreePanel, TreeResult};
 use win::{
-    create_control, fit_into, message_box, open_folder, place, scale, set_text, to_wide,
-    window_dpi, window_text, work_area,
+    create_control, fit_into, message_box, open_folder, place, place_combo, scale, set_text,
+    to_wide, window_dpi, window_text, work_area,
 };
 
 const WINDOW_CLASS: &str = "WgdMainWindowClass";
@@ -101,22 +109,27 @@ const IDC_BTN_ADMIN: usize = 1005;
 const IDC_BTN_SEL_T1: usize = 1006;
 const IDC_BTN_SEL_NONE: usize = 1007;
 const IDC_BTN_IGNORE: usize = 1008;
-const IDC_LBL_RADAR: usize = 1009;
 const IDC_CMB_RADAR: usize = 1010;
 const IDC_LISTVIEW: usize = 1011;
 const IDC_PROGRESS: usize = 1012;
 const IDC_LOG: usize = 1013;
-const IDC_STATUSBAR: usize = 1014;
+const IDC_BLOCKLIST: usize = 1014;
 const IDC_BTN_WSL: usize = 1015;
 const IDC_BTN_THEME: usize = 1016;
-const IDC_GAUGES: usize = 1017;
-const IDC_LBL_FILTER: usize = 1018;
+const IDC_SUMMARY: usize = 1017;
 const IDC_EDT_FILTER: usize = 1019;
 const IDC_CMB_FILTER: usize = 1020;
 const IDC_ACTIVITY: usize = 1021;
 const IDC_TREE: usize = 1022;
 const IDC_TREE_HEADER: usize = 1023;
 const IDC_BTN_CANCEL: usize = 1024;
+const IDC_VIEW_CLEAN: usize = 1025;
+const IDC_VIEW_MAP: usize = 1026;
+const IDC_BTN_SELECT: usize = 1027;
+const IDC_BTN_MAP_UP: usize = 1028;
+const IDC_MAP: usize = 1029;
+const IDC_BTN_LOG: usize = 1030;
+const IDC_BTN_UPDATE: usize = 1031;
 const IDC_ESCAPE: usize = IDCANCEL as usize;
 
 const IDM_CTX_OPEN_EXPLORER: usize = 2001;
@@ -125,6 +138,7 @@ const IDM_CTX_INSPECT_LOG: usize = 2003;
 const IDM_CTX_IGNORE: usize = 2004;
 const IDM_CTX_INSPECT_TREE: usize = 2005;
 const IDM_CTX_PERSONAL_RULE: usize = 2006;
+const IDM_CTX_OPEN_LEVEL: usize = 2007;
 
 const IDM_IMPORT_RULES: usize = 2101;
 const IDM_EXIT: usize = 2102;
@@ -138,28 +152,57 @@ const IDM_ABOUT: usize = 2109;
 const IDM_TOGGLE_EMPTY: usize = 2110;
 const IDM_PROJECT_FOLDERS: usize = 2111;
 const IDM_PERSONAL_RULE: usize = 2112;
+const IDM_THEME_SYSTEM: usize = 2113;
+const IDM_THEME_LIGHT: usize = 2114;
+const IDM_THEME_DARK: usize = 2115;
+const IDM_CHECK_UPDATES: usize = 2116;
+const IDM_AUTO_UPDATES: usize = 2117;
 
-const MIN_WINDOW_WIDTH: i32 = 900;
-const MIN_WINDOW_HEIGHT: i32 = 600;
-const DEFAULT_WINDOW_WIDTH: i32 = 1120;
-const DEFAULT_WINDOW_HEIGHT: i32 = 740;
+const TIMER_ANIMATION: usize = 1;
+const ANIMATION_INTERVAL_MS: u32 = 10;
+
+const MIN_WINDOW_WIDTH: i32 = 660;
+const MIN_WINDOW_HEIGHT: i32 = 480;
+const DEFAULT_WINDOW_WIDTH: i32 = 1180;
+const DEFAULT_WINDOW_HEIGHT: i32 = 780;
+/// Below this height the header shows only the drives.
+const FULL_HEADER_MIN_HEIGHT: i32 = 540;
 /// The Directory Inspector is shown by default from this window width.
 const TREE_MIN_WINDOW_WIDTH: i32 = 980;
 
+const COL_NAME: usize = 0;
 const COL_TIER: usize = 1;
+const COL_CATEGORY: usize = 2;
 const COL_SIZE: usize = 3;
 const COL_FILES: usize = 4;
 const COL_STATUS: usize = 5;
 /// Title, width at 96 DPI, and alignment. Layout stretches the last column.
 const COLUMNS: [(&str, i32, i32); 6] = [
-    ("Name", 236, LVCFMT_LEFT),
-    ("Tier", 52, LVCFMT_LEFT),
-    ("Category", 80, LVCFMT_LEFT),
-    ("Size", 96, LVCFMT_RIGHT),
-    ("Files", 62, LVCFMT_RIGHT),
-    ("Status / Notes", 180, LVCFMT_LEFT),
+    ("Name", 280, LVCFMT_LEFT),
+    ("Tier", 72, LVCFMT_LEFT),
+    ("Category", 84, LVCFMT_LEFT),
+    ("Size", 156, LVCFMT_RIGHT),
+    ("Files", 76, LVCFMT_RIGHT),
+    ("Status and notes", 180, LVCFMT_LEFT),
 ];
-const STATUS_PARTS: usize = 3;
+const MIN_STATUS_WIDTH: i32 = 170;
+/// Columns that a narrow list hides, in this order.
+const OPTIONAL_COLUMNS: [usize; 3] = [COL_FILES, COL_CATEGORY, COL_STATUS];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum View {
+    Clean,
+    Map,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Progress {
+    Idle,
+    /// From 0 to 1.
+    Part(f32),
+    /// The end is not known.
+    Unknown,
+}
 
 enum UiEvent {
     Progress {
@@ -169,10 +212,12 @@ enum UiEvent {
     },
     ScanComplete(ScanReport),
     CleanComplete(CleanupReport),
-    RadarComplete {
-        root: PathBuf,
-        report: RadarReport,
+    MapComplete(DiskMap),
+    UpdateChecked {
+        manual: bool,
+        result: Result<Option<Update>, String>,
     },
+    UpdateFinished(Result<(), String>),
     TreeReady(TreeResult),
     Drives(Vec<DriveSpaceInfo>),
     LogLine(String),
@@ -239,8 +284,11 @@ impl UiRow {
     }
 
     fn set_bytes(&mut self, bytes: u64) {
-        for (_, part) in &mut self.drive_bytes {
-            *part = (*part as f64 * bytes as f64 / self.bytes.max(1) as f64) as u64;
+        let change = bytes as f64 / self.bytes.max(1) as f64;
+        let scale = |part: &mut u64| *part = (*part as f64 * change) as u64;
+        self.drive_bytes.iter_mut().for_each(|(_, b)| scale(b));
+        if let Some(item) = &mut self.scan_item {
+            item.path_bytes.iter_mut().for_each(scale);
         }
         self.bytes = bytes;
     }
@@ -258,10 +306,10 @@ enum RowKind {
 
 const ROW_KINDS: [(&str, RowKind); 5] = [
     ("All", RowKind::All),
-    ("Tier 1 (Safe)", RowKind::Tier1),
-    ("Tier 2 (Review)", RowKind::Tier2),
-    ("Admin Required", RowKind::AdminRequired),
-    ("Read-Only / Radar", RowKind::ReadOnly),
+    ("Tier 1 (safe)", RowKind::Tier1),
+    ("Tier 2 (review first)", RowKind::Tier2),
+    ("Administrator required", RowKind::AdminRequired),
+    ("Read-only and Radar", RowKind::ReadOnly),
 ];
 
 #[derive(Debug, Clone, Default)]
@@ -269,6 +317,8 @@ struct RowFilter {
     /// Lowercase; matches name, category, status, rule id, and target paths.
     text: String,
     kind: RowKind,
+    /// Exact name of a category.
+    category: Option<String>,
     show_empty: bool,
 }
 
@@ -283,6 +333,7 @@ impl RowFilter {
         };
         let contains = |s: &str| s.to_lowercase().contains(&self.text);
         kind_matches
+            && self.category.as_ref().is_none_or(|c| *c == row.category)
             && (self.show_empty || !row.empty)
             && (self.text.is_empty()
                 || contains(&row.name)
@@ -325,12 +376,23 @@ fn compute_visible(rows: &[UiRow], filter: &RowFilter, sort: Option<SortOrder>) 
     visible
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct SelectionTotals {
     bytes: u64,
     count: usize,
     /// Checked rows that the current filter does not show.
     hidden: usize,
+}
+
+impl SelectionTotals {
+    fn sentence(&self) -> String {
+        let items = if self.count == 1 { "item" } else { "items" };
+        let mut text = format!("{} in {} {items}", format_bytes(self.bytes), self.count);
+        if self.hidden > 0 {
+            text.push_str(&format!(", {} hidden by the filter", self.hidden));
+        }
+        text
+    }
 }
 
 fn checked_items(rows: &[UiRow]) -> impl Iterator<Item = &ScanItem> + Clone {
@@ -419,55 +481,30 @@ fn drive_split(paths: &[PathBuf], path_bytes: &[u64]) -> Vec<(char, u64)> {
     split
 }
 
-fn drive_gauges(drives: &[DriveSpaceInfo], rows: &[UiRow]) -> Vec<DriveGauge> {
-    let twice = counted_twice(checked_items(rows));
-    drives
-        .iter()
-        .map(|drive| {
-            let letter = drive_letter(Path::new(&drive.root));
-            let reclaimable = rows
-                .iter()
-                .filter(|r| r.checked)
-                .flat_map(|r| &r.drive_bytes)
-                .filter(|(l, _)| Some(*l) == letter)
-                .fold(0u64, |acc, (_, bytes)| acc.saturating_add(*bytes));
-            let twice_here: u64 = twice
-                .iter()
-                .filter(|(path, ..)| drive_letter(path) == letter)
-                .map(|t| t.1)
-                .sum();
-            DriveGauge {
-                drive: drive.clone(),
-                reclaimable: reclaimable.saturating_sub(twice_here),
-            }
-        })
-        .collect()
-}
-
 #[derive(Clone, Copy)]
 struct WindowControls {
-    btn_scan: HWND,
-    btn_clean: HWND,
-    btn_radar: HWND,
-    btn_cancel: HWND,
+    view_clean: HWND,
+    view_map: HWND,
     chk_dry_run: HWND,
-    btn_admin: HWND,
-    btn_sel_t1: HWND,
-    btn_sel_none: HWND,
-    btn_ignore: HWND,
-    btn_wsl: HWND,
-    btn_theme: HWND,
-    lbl_radar: HWND,
-    cmb_radar: HWND,
-    gauges: HWND,
-    lbl_filter: HWND,
+    btn_scan: HWND,
+    btn_cancel: HWND,
+    btn_clean: HWND,
+    summary: HWND,
+    progress: HWND,
     edt_filter: HWND,
     cmb_filter: HWND,
+    btn_select: HWND,
     listview: HWND,
+    btn_map_up: HWND,
+    cmb_radar: HWND,
+    btn_radar: HWND,
+    map: HWND,
+    btn_log: HWND,
     activity: HWND,
-    progress: HWND,
+    btn_update: HWND,
+    btn_admin: HWND,
+    blocklist: HWND,
     log: HWND,
-    statusbar: HWND,
 }
 
 /// Window procedures are re-entered while a Win32 call is active (notifications, nested message
@@ -478,12 +515,31 @@ struct WindowState {
     exe_dir: Option<PathBuf>,
     state_dir: PathBuf,
     ignore_dirs: Vec<PathBuf>,
-    settings: UiSettings,
     project_folders: RefCell<Vec<PathBuf>>,
     /// Set after the user picks a theme; otherwise the system theme is used at every start.
     theme_choice: Cell<Option<bool>>,
     enumeration_engine: &'static str,
+    gfx: Graphics,
     theme: Theme,
+    /// Height of the area above the content, in pixels.
+    header_height: Cell<i32>,
+    view: Cell<View>,
+    show_log: Cell<bool>,
+    summary: Summary,
+    map: DiskMapView,
+    blocklist: OnceCell<HardBlocklist>,
+    /// Category entries of the filter list, after the fixed ones.
+    filter_categories: RefCell<Vec<String>>,
+    has_scan: Cell<bool>,
+    progress: Cell<Progress>,
+    /// Visible end of the progress line. It follows `progress` smoothly.
+    progress_shown: Cell<f32>,
+    /// The drives before a live cleanup, until the new sizes are known.
+    drives_before: RefCell<Option<Vec<DriveBar>>>,
+    check_updates: Cell<bool>,
+    last_update_check: Cell<u64>,
+    checking_updates: Cell<bool>,
+    update: RefCell<Option<Update>>,
     icon_big: HICON,
     icon_small: HICON,
     hwnd: Cell<HWND>,
@@ -529,12 +585,14 @@ impl Drop for WindowState {
     }
 }
 
-pub fn run_gui(ctx: UserContext, exe_dir: Option<PathBuf>) -> i32 {
+/// `updated_by` is the process id of the old version after an update.
+pub fn run_gui(ctx: UserContext, exe_dir: Option<PathBuf>, updated_by: Option<u32>) -> i32 {
     unsafe {
+        // UI Automation and the shell dialogs need COM on this thread.
+        CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
         let state_dir = UserState::resolve_state_dir(exe_dir.as_deref(), &ctx);
-        let dark = UserState::load_settings(&state_dir)
-            .dark
-            .unwrap_or_else(theme::detect_system_dark_mode);
+        let settings = UserState::load_settings(&state_dir);
+        let dark = settings.dark.unwrap_or_else(theme::detect_system_dark_mode);
         let state = match create_main_window(ctx, exe_dir, dark) {
             Ok(state) => state,
             Err(text) => {
@@ -543,13 +601,20 @@ pub fn run_gui(ctx: UserContext, exe_dir: Option<PathBuf>) -> i32 {
             }
         };
         let hwnd = state.hwnd.get();
-        let show = if state.settings.maximized {
+        let show = if settings.maximized {
             SW_SHOWMAXIMIZED
         } else {
             SW_SHOWNORMAL
         };
         ShowWindow(hwnd, show);
         UpdateWindow(hwnd);
+        if let Ok(exe) = std::env::current_exe() {
+            update::confirm_started(&exe, updated_by);
+        }
+        if updated_by.is_some() {
+            state.log(&format!("Updated to wgd {}.", env!("CARGO_PKG_VERSION")));
+        }
+        updater::start_daily_check(&state);
 
         let mut msg: MSG = std::mem::zeroed();
         loop {
@@ -579,11 +644,7 @@ unsafe fn create_main_window(
 ) -> Result<Rc<WindowState>, String> {
     let icc = INITCOMMONCONTROLSEX {
         dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
-        dwICC: ICC_LISTVIEW_CLASSES
-            | ICC_TREEVIEW_CLASSES
-            | ICC_PROGRESS_CLASS
-            | ICC_BAR_CLASSES
-            | ICC_STANDARD_CLASSES,
+        dwICC: ICC_LISTVIEW_CLASSES | ICC_TREEVIEW_CLASSES | ICC_STANDARD_CLASSES,
     };
     InitCommonControlsEx(&icc);
 
@@ -597,6 +658,7 @@ unsafe fn create_main_window(
     wc.lpszClassName = class_name.as_ptr();
     // A failure here also makes CreateWindowExW fail, which is reported below.
     RegisterClassExW(&wc);
+    map::register_class();
 
     let load_icon = |size| {
         LoadImageW(
@@ -629,14 +691,14 @@ unsafe fn create_main_window(
         "FindFirstFileExW"
     };
     let title = to_wide(&format!(
-        "windows-gunk-decimator (wgd) v{} [{} | Profile: {}]",
+        "wgd {} - {}{}",
         env!("CARGO_PKG_VERSION"),
+        ctx.profile_display_name(),
         if ctx.is_elevated {
-            "Administrator"
+            " (Administrator)"
         } else {
-            "Standard"
-        },
-        ctx.profile_display_name()
+            ""
+        }
     ));
 
     let state = Rc::new(WindowState {
@@ -649,8 +711,23 @@ unsafe fn create_main_window(
             show_empty: settings.show_empty,
             ..Default::default()
         }),
-        project_folders: RefCell::new(settings.project_folders.clone()),
-        settings,
+        project_folders: RefCell::new(settings.project_folders),
+        gfx: Graphics::new(),
+        header_height: Cell::new(0),
+        view: Cell::new(View::Clean),
+        show_log: Cell::new(settings.show_log),
+        summary: Summary::new(),
+        map: DiskMapView::new(),
+        blocklist: OnceCell::new(),
+        filter_categories: RefCell::default(),
+        has_scan: Cell::new(false),
+        progress: Cell::new(Progress::Idle),
+        progress_shown: Cell::new(0.0),
+        drives_before: RefCell::default(),
+        check_updates: Cell::new(settings.check_updates),
+        last_update_check: Cell::new(settings.last_update_check),
+        checking_updates: Cell::new(false),
+        update: RefCell::default(),
         enumeration_engine,
         theme: Theme::new(dark),
         icon_big: load_icon(32),
@@ -748,14 +825,18 @@ unsafe fn create_menu_bar() -> HMENU {
         "&File",
         &[
             (IDC_BTN_SCAN, "&Scan\tF5"),
-            (IDC_BTN_RADAR, "Run Large Folder &Radar"),
+            (IDC_BTN_CLEAN, "&Clean Selected..."),
+            (IDC_BTN_RADAR, "Measure Disk Map (&Radar)"),
             (IDC_BTN_CANCEL, "S&top Current Operation\tEsc"),
+            (0, ""),
             (IDM_IMPORT_RULES, "&Import && Audit Rule Pack..."),
             (IDM_PERSONAL_RULE, "Create &Personal Rule..."),
             (0, ""),
+            (IDC_BTN_ADMIN, "Restart as &Admin"),
             (IDM_EXIT, "E&xit"),
         ],
     );
+    append_submenu(bar, "&Select", &SELECT_MENU);
     append_submenu(
         bar,
         "&Tools",
@@ -771,22 +852,40 @@ unsafe fn create_menu_bar() -> HMENU {
         bar,
         "&View",
         &[
-            (IDM_TOGGLE_TREE, "Toggle &Directory Tree Panel"),
+            (IDC_VIEW_CLEAN, "&Clean Up\tCtrl+1"),
+            (IDC_VIEW_MAP, "Disk &Map\tCtrl+2"),
+            (0, ""),
+            (IDM_TOGGLE_TREE, "F&older Panel"),
+            (IDC_BTN_LOG, "&Log\tCtrl+L"),
             (IDM_TOGGLE_EMPTY, "Show &Empty Items"),
-            (IDC_BTN_THEME, "Toggle Dark/Light &Theme"),
-            (IDM_REFRESH_DRIVES, "&Refresh Drive Gauges"),
+            (0, ""),
+            (IDM_THEME_SYSTEM, "Theme of &Windows"),
+            (IDM_THEME_LIGHT, "L&ight Theme"),
+            (IDM_THEME_DARK, "Dar&k Theme"),
+            (0, ""),
+            (IDM_REFRESH_DRIVES, "&Refresh Drives"),
         ],
     );
     append_submenu(
         bar,
         "&Help",
         &[
+            (IDM_CHECK_UPDATES, "&Check for Updates..."),
+            (IDM_AUTO_UPDATES, "Check &Automatically Each Day"),
+            (0, ""),
             (IDM_AUDIT_EMBEDDED, "Audit &Embedded Rules"),
-            (IDM_ABOUT, "&About wgd"),
+            (IDM_ABOUT, "A&bout wgd"),
         ],
     );
     bar
 }
+
+const SELECT_MENU: [(usize, &str); 4] = [
+    (IDC_BTN_SEL_T1, "All &Tier 1 Items"),
+    (IDC_BTN_SEL_NONE, "&Nothing"),
+    (0, ""),
+    (IDC_BTN_IGNORE, "&Ignore the Current Row"),
+];
 
 /// Returns a counted reference, so the state outlives the window if a nested message loop
 /// destroys it.
@@ -853,10 +952,13 @@ impl WindowState {
                 self.on_dpi_changed((wparam & 0xFFFF) as u32, &*(lparam as *const RECT));
                 0
             }
+            // Controls already send messages while the others are still being created.
+            WM_COMMAND | WM_NOTIFY | WM_DRAWITEM if self.controls.get().is_none() => 0,
             WM_COMMAND => {
                 let id = wparam & 0xFFFF;
                 let code = ((wparam >> 16) & 0xFFFF) as u32;
                 match (id, code) {
+                    (IDC_SUMMARY, 0) => self.on_summary_click(),
                     (IDC_EDT_FILTER, EN_CHANGE) | (IDC_CMB_FILTER, CBN_SELCHANGE) => {
                         self.on_filter_changed()
                     }
@@ -880,15 +982,29 @@ impl WindowState {
                 0
             }
             WM_ERASEBKGND => {
-                self.theme.erase_background(hwnd, wparam as HDC);
+                let header = self.header_height.get();
+                self.theme.erase_main(hwnd, wparam as HDC, header);
                 1
             }
             WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORBTN | WM_CTLCOLORLISTBOX => self
                 .theme
-                .control_color(msg, wparam as HDC, lparam as HWND)
-                .unwrap_or_else(|| DefWindowProcW(hwnd, msg, wparam, lparam)),
+                .control_color(msg, wparam as HDC, lparam as HWND, true),
+            WM_TIMER if wparam == TIMER_ANIMATION => {
+                self.on_animation_timer();
+                0
+            }
+            WM_SETCURSOR if self.is_summary(wparam as HWND) => {
+                let on_category = self.category_at_cursor().is_some();
+                let shape = if on_category { IDC_HAND } else { IDC_ARROW };
+                SetCursor(LoadCursorW(null_mut(), shape));
+                1
+            }
+            WM_SETTINGCHANGE | WM_SYSCOLORCHANGE => {
+                self.follow_windows_theme();
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
             theme::WM_UAHDRAWMENU | theme::WM_UAHDRAWMENUITEM => {
-                if theme::paint_menu_bar(&self.theme, hwnd, msg, lparam) {
+                if theme::paint_menu_bar(&self.theme, &self.gfx, hwnd, msg, lparam) {
                     0
                 } else {
                     DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -914,6 +1030,10 @@ impl WindowState {
         }
     }
 
+    fn is_summary(&self, hwnd: HWND) -> bool {
+        self.controls.get().is_some_and(|c| c.summary == hwnd)
+    }
+
     fn controls(&self) -> WindowControls {
         self.controls.get().expect("controls exist after WM_CREATE")
     }
@@ -929,7 +1049,7 @@ impl WindowState {
         let hwnd = self.hwnd.get();
         if self.busy.get() {
             let text = if self.deleting.get() {
-                "A cleanup or disk shrink is running.\n\nStop it and exit? wgd closes after the current step has ended and paused services run again."
+                "A cleanup, disk shrink, or update is running.\n\nStop it and exit? wgd closes after the current step has ended and paused services run again."
             } else {
                 "An operation is currently running in the background.\n\nExit anyway?"
             };
@@ -948,28 +1068,27 @@ impl WindowState {
         DestroyWindow(hwnd);
     }
 
-    unsafe fn save_settings(&self) {
-        let hwnd = self.hwnd.get();
+    unsafe fn current_settings(&self) -> UiSettings {
+        let mut settings = UserState::load_settings(&self.state_dir);
         let mut placement: WINDOWPLACEMENT = std::mem::zeroed();
         placement.length = size_of::<WINDOWPLACEMENT>() as u32;
-        if GetWindowPlacement(hwnd, &mut placement) == 0 {
-            return;
+        if GetWindowPlacement(self.hwnd.get(), &mut placement) != 0 {
+            let rc = placement.rcNormalPosition;
+            let unscale = |v: i32| (v as f64 * 96.0 / self.dpi.get() as f64).round() as i32;
+            settings.window_size = Some((unscale(rc.right - rc.left), unscale(rc.bottom - rc.top)));
+            settings.maximized = placement.showCmd == SW_SHOWMAXIMIZED as u32;
         }
-        let rc = placement.rcNormalPosition;
-        let unscale = |v: i32| (v as f64 * 96.0 / self.dpi.get() as f64).round() as i32;
         let sort = self.sort.get();
-        let settings = UiSettings {
+        UiSettings {
             dark: self.theme_choice.get(),
-            window_size: Some((unscale(rc.right - rc.left), unscale(rc.bottom - rc.top))),
-            maximized: placement.showCmd == SW_SHOWMAXIMIZED as u32,
             sort_column: sort.map(|s| s.column),
             sort_ascending: sort.is_some_and(|s| s.ascending),
             show_empty: self.filter.borrow().show_empty,
             project_folders: self.project_folders.borrow().clone(),
-        };
-        if settings != self.settings {
-            // The window is closing, so there is no place left to show an error.
-            let _ = UserState::save_settings(&self.state_dir, &settings);
+            show_log: self.show_log.get(),
+            check_updates: self.check_updates.get(),
+            last_update_check: self.last_update_check.get(),
+            ..settings
         }
     }
 
@@ -981,7 +1100,14 @@ impl WindowState {
         let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
         if msg.wParam == VK_F5 as WPARAM {
             self.start_scan();
+        } else if ctrl && msg.wParam == b'1' as WPARAM {
+            self.show_view(View::Clean);
+        } else if ctrl && msg.wParam == b'2' as WPARAM {
+            self.show_view(View::Map);
+        } else if ctrl && msg.wParam == b'L' as WPARAM {
+            self.toggle_log(!self.show_log.get());
         } else if ctrl && msg.wParam == b'F' as WPARAM {
+            self.show_view(View::Clean);
             let edit = self.controls().edt_filter;
             SetFocus(edit);
             SendMessageW(edit, EM_SETSEL, 0, -1);
@@ -1032,7 +1158,8 @@ impl WindowState {
     unsafe fn on_create(&self, hwnd: HWND) {
         self.hwnd.set(hwnd);
         self.dpi.set(window_dpi(hwnd));
-        self.font.set(win::create_ui_font(self.dpi.get()));
+        self.font
+            .set(win::create_ui_font(self.gfx.text_family(), self.dpi.get()));
         SendMessageW(
             hwnd,
             WM_SETICON,
@@ -1048,13 +1175,13 @@ impl WindowState {
 
         self.controls.set(Some(self.create_controls(hwnd)));
         self.init_controls();
-        self.layout();
-        self.theme.apply(hwnd);
-        self.install_check_images();
-        self.enable_cancel(false);
-        self.sync_empty_check();
-        self.sync_theme_label();
+        self.sync_dry_run();
+        self.set_busy(false);
+        self.sync_map_buttons();
         self.update_totals();
+        self.layout();
+        self.apply_theme();
+        self.sync_menu_checks();
         self.update_activity();
         self.refresh_drives();
         self.log_welcome();
@@ -1074,94 +1201,100 @@ impl WindowState {
         };
         let push = |text: &str, id: usize| make("BUTTON", text, WS_TABSTOP, id);
         let combo_style = WS_TABSTOP | WS_VSCROLL;
+        let owner_drawn = |id: usize| make("STATIC", "", SS_OWNERDRAW, id);
         let admin_label = if self.ctx.is_elevated {
-            "Admin Active"
+            "Administrator"
         } else {
             "Restart as Admin"
         };
+        let tab = |text: &str, id: usize, style: u32| {
+            make("BUTTON", text, BS_AUTORADIOBUTTON as u32 | style, id)
+        };
 
-        let btn_scan = push("Scan", IDC_BTN_SCAN);
-        let btn_clean = push("Clean Selected", IDC_BTN_CLEAN);
-        let btn_radar = push("Large Folder Radar", IDC_BTN_RADAR);
-        let btn_cancel = push("Stop", IDC_BTN_CANCEL);
+        let view_clean = tab("Clean up", IDC_VIEW_CLEAN, WS_GROUP | WS_TABSTOP);
+        let view_map = tab("Disk map", IDC_VIEW_MAP, 0);
         let chk_dry_run = make(
             "BUTTON",
-            "Dry Run (Preview)",
-            WS_TABSTOP | BS_AUTOCHECKBOX as u32,
+            "Dry run",
+            WS_GROUP | WS_TABSTOP | BS_AUTOCHECKBOX as u32,
             IDC_CHK_DRY_RUN,
         );
-        let btn_admin = push(admin_label, IDC_BTN_ADMIN);
-        let btn_sel_t1 = push("Select Tier 1", IDC_BTN_SEL_T1);
-        let btn_sel_none = push("Select None", IDC_BTN_SEL_NONE);
-        let btn_ignore = push("Ignore Selected", IDC_BTN_IGNORE);
-        let btn_wsl = push("WSL Cleanup...", IDC_BTN_WSL);
-        let btn_theme = push("", IDC_BTN_THEME);
-        let lbl_radar = make("STATIC", "Radar Root:", SS_CENTERIMAGE, IDC_LBL_RADAR);
-        let cmb_radar = make(
-            "COMBOBOX",
-            "",
-            combo_style | (CBS_DROPDOWN | CBS_AUTOHSCROLL) as u32,
-            IDC_CMB_RADAR,
-        );
-        let gauges = make("STATIC", "", SS_OWNERDRAW, IDC_GAUGES);
-        let lbl_filter = make("STATIC", "Filter:", SS_CENTERIMAGE, IDC_LBL_FILTER);
+        let btn_scan = push("Scan", IDC_BTN_SCAN);
+        let btn_cancel = push("Stop", IDC_BTN_CANCEL);
+        let btn_clean = push("", IDC_BTN_CLEAN);
+        let summary = make("STATIC", "", SS_OWNERDRAW | SS_NOTIFY, IDC_SUMMARY);
+        let progress = owner_drawn(IDC_PROGRESS);
+        // The name of an EDIT or COMBOBOX control is the text of the STATIC control before it.
+        create_name(hwnd, "Filter");
         let edt_filter = make(
             "EDIT",
             "",
-            WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32,
+            WS_TABSTOP | ES_AUTOHSCROLL as u32,
             IDC_EDT_FILTER,
         );
+        create_name(hwnd, "Type or category");
         let cmb_filter = make(
             "COMBOBOX",
             "",
             combo_style | CBS_DROPDOWNLIST as u32,
             IDC_CMB_FILTER,
         );
+        let btn_select = push("Select", IDC_BTN_SELECT);
         let listview = make(
             "SysListView32",
-            "",
-            WS_BORDER | WS_TABSTOP | LVS_REPORT | LVS_SHOWSELALWAYS,
+            "Items to clean",
+            WS_TABSTOP | LVS_REPORT | LVS_SHOWSELALWAYS,
             IDC_LISTVIEW,
         );
         self.tree.create(hwnd, self.font.get());
-        let activity = make(
-            "STATIC",
+        let btn_map_up = push("Up", IDC_BTN_MAP_UP);
+        create_name(hwnd, "Drive or folder to measure");
+        let cmb_radar = make(
+            "COMBOBOX",
             "",
-            SS_CENTERIMAGE | SS_ENDELLIPSIS | SS_NOPREFIX,
-            IDC_ACTIVITY,
+            combo_style | (CBS_DROPDOWN | CBS_AUTOHSCROLL) as u32,
+            IDC_CMB_RADAR,
         );
-        let progress = make("msctls_progress32", "", 0, IDC_PROGRESS);
+        let btn_radar = push("Measure", IDC_BTN_RADAR);
+        let map = make(map::MAP_CLASS, "Disk Map", WS_TABSTOP, IDC_MAP);
+        self.map.set_window(map);
+        let btn_log = push("Log", IDC_BTN_LOG);
+        let activity = owner_drawn(IDC_ACTIVITY);
+        let btn_update = push("", IDC_BTN_UPDATE);
+        ShowWindow(btn_update, SW_HIDE);
+        let btn_admin = push(admin_label, IDC_BTN_ADMIN);
+        let blocklist = owner_drawn(IDC_BLOCKLIST);
+        set_text(blocklist, "Hard Blocklist active");
         let log = make(
             "EDIT",
             "",
-            WS_BORDER | WS_VSCROLL | (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32,
+            WS_VSCROLL | (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32,
             IDC_LOG,
         );
-        let statusbar = make("msctls_statusbar32", "", SBARS_SIZEGRIP, IDC_STATUSBAR);
 
         WindowControls {
-            btn_scan,
-            btn_clean,
-            btn_radar,
-            btn_cancel,
+            view_clean,
+            view_map,
             chk_dry_run,
-            btn_admin,
-            btn_sel_t1,
-            btn_sel_none,
-            btn_ignore,
-            btn_wsl,
-            btn_theme,
-            lbl_radar,
-            cmb_radar,
-            gauges,
-            lbl_filter,
+            btn_scan,
+            btn_cancel,
+            btn_clean,
+            summary,
+            progress,
             edt_filter,
             cmb_filter,
+            btn_select,
             listview,
+            btn_map_up,
+            cmb_radar,
+            btn_radar,
+            map,
+            btn_log,
             activity,
-            progress,
+            btn_update,
+            btn_admin,
+            blocklist,
             log,
-            statusbar,
         }
     }
 
@@ -1169,22 +1302,24 @@ impl WindowState {
         let c = self.controls();
         // Dry Run is checked by default for safety.
         SendMessageW(c.chk_dry_run, BM_SETCHECK, BST_CHECKED as WPARAM, 0);
+        SendMessageW(c.view_clean, BM_SETCHECK, BST_CHECKED as WPARAM, 0);
         if self.ctx.is_elevated {
             EnableWindow(c.btn_admin, 0);
-        } else {
-            SendMessageW(c.btn_admin, BCM_SETSHIELD, 0, 1);
         }
 
-        let mut roots = vec![
+        let roots = [
             self.ctx.user_profile.to_string_lossy().into_owned(),
             r"C:\".to_string(),
         ];
-        if Path::new(r"D:\").exists() {
-            roots.push(r"D:\".to_string());
-        }
         fill_combo(c.cmb_radar, roots.iter().map(String::as_str));
-        fill_combo(c.cmb_filter, ROW_KINDS.iter().map(|(label, _)| *label));
-        custom_draw::install_filter_hint(c.edt_filter, &self.theme);
+        self.fill_filter_list();
+        custom_draw::install_filter_style(
+            c.edt_filter,
+            custom_draw::HeaderStyle {
+                gfx: &self.gfx,
+                theme: &self.theme,
+            },
+        );
 
         let ex_style =
             LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_INFOTIP;
@@ -1217,32 +1352,74 @@ impl WindowState {
                 &column as *const _ as LPARAM,
             );
         }
-        custom_draw::install_header_colors(c.listview, &self.theme);
-        custom_draw::install_status_bar_colors(c.statusbar, &self.theme);
-
-        SendMessageW(c.progress, PBM_SETRANGE32, 0, 100);
+        custom_draw::install_row_images(c.listview, self.dpi.get());
+        custom_draw::install_header_style(
+            c.listview,
+            custom_draw::HeaderStyle {
+                gfx: &self.gfx,
+                theme: &self.theme,
+            },
+        );
         // The default limit of 32 KB also applies to appended log lines.
         SendMessageW(c.log, EM_SETLIMITTEXT, 0x7FFF_FFFE, 0);
     }
 
-    unsafe fn install_check_images(&self) {
-        custom_draw::install_check_images(
-            self.controls().listview,
-            self.theme.palette(),
-            self.dpi.get(),
-        );
+    /// Fixed kinds first, then the categories of the last scan. Keeps the current choice.
+    unsafe fn fill_filter_list(&self) {
+        let combo = self.controls().cmb_filter;
+        let current = self.filter.borrow().category.clone();
+        let index = SendMessageW(combo, CB_GETCURSEL, 0, 0).max(0) as usize;
+        let mut categories: Vec<String> = {
+            let rows = self.rows.borrow();
+            let names: HashSet<&String> = rows.iter().map(|r| &r.category).collect();
+            names.into_iter().cloned().collect()
+        };
+        categories.sort();
+        SendMessageW(combo, CB_RESETCONTENT, 0, 0);
+        let labels: Vec<String> = ROW_KINDS
+            .iter()
+            .map(|(label, _)| label.to_string())
+            .chain(categories.iter().map(|c| format!("Category: {c}")))
+            .collect();
+        fill_combo(combo, labels.iter().map(String::as_str));
+        let choice = match &current {
+            None => index.min(ROW_KINDS.len() - 1),
+            Some(name) => categories
+                .iter()
+                .position(|c| c == name)
+                .map_or(0, |i| i + ROW_KINDS.len()),
+        };
+        SendMessageW(combo, CB_SETCURSEL, choice, 0);
+        self.filter_categories.replace(categories);
+        if choice == 0 && current.is_some() {
+            self.filter.borrow_mut().category = None;
+        }
     }
 
-    unsafe fn sync_empty_check(&self) {
-        let show = self.filter.borrow().show_empty;
-        let check = if show { MF_CHECKED } else { MF_UNCHECKED };
-        CheckMenuItem(GetMenu(self.hwnd.get()), IDM_TOGGLE_EMPTY as u32, check);
+    unsafe fn sync_menu_checks(&self) {
+        let theme = self.theme_choice.get();
+        let checks = [
+            (IDM_TOGGLE_EMPTY, self.filter.borrow().show_empty),
+            (IDM_TOGGLE_TREE, self.tree.is_wanted()),
+            (IDC_BTN_LOG, self.show_log.get()),
+            (IDC_VIEW_CLEAN, self.view.get() == View::Clean),
+            (IDC_VIEW_MAP, self.view.get() == View::Map),
+            (IDM_THEME_SYSTEM, theme.is_none()),
+            (IDM_THEME_LIGHT, theme == Some(false)),
+            (IDM_THEME_DARK, theme == Some(true)),
+            (IDM_AUTO_UPDATES, self.check_updates.get()),
+        ];
+        let menu = GetMenu(self.hwnd.get());
+        for (id, on) in checks {
+            let check = if on { MF_CHECKED } else { MF_UNCHECKED };
+            CheckMenuItem(menu, id as u32, check);
+        }
     }
 
     unsafe fn toggle_empty_rows(&self) {
         let show = !self.filter.borrow().show_empty;
         self.filter.borrow_mut().show_empty = show;
-        self.sync_empty_check();
+        self.sync_menu_checks();
         self.rebuild_list(self.selected_uid());
     }
 
@@ -1255,10 +1432,10 @@ impl WindowState {
             self.theme.label()
         ));
         self.log(
-            "Safety active: Hard Blocklist enforced. Dry Run (Preview) is checked by default. Nothing is deleted automatically.",
+            "The Hard Blocklist is active. Dry run is on by default. Nothing is deleted automatically.",
         );
         self.log(&format!(
-            "State dir: {} ({} ignored path(s) loaded). Click [Scan] to inspect reclaimable space.",
+            "State dir: {} ({} ignored path(s) loaded). Click [Scan] to see what can be cleaned.",
             self.state_dir.display(),
             self.ignore_list.borrow().len()
         ));
@@ -1278,12 +1455,14 @@ impl WindowState {
     }
 
     unsafe fn on_dpi_changed(&self, dpi: u32, bounds: &RECT) {
-        let old_font = self.font.replace(win::create_ui_font(dpi));
+        let old_font = self
+            .font
+            .replace(win::create_ui_font(self.gfx.text_family(), dpi));
         self.dpi.set(dpi);
         let hwnd = self.hwnd.get();
         EnumChildWindows(hwnd, Some(apply_font), self.font.get() as LPARAM);
         DeleteObject(old_font);
-        self.install_check_images();
+        custom_draw::install_row_images(self.controls().listview, dpi);
         for (index, (_, width, _)) in COLUMNS.iter().enumerate() {
             SendMessageW(
                 self.controls().listview,
@@ -1316,137 +1495,420 @@ impl WindowState {
         }
         let dpi = self.dpi.get();
         let px = |v: i32| scale(v, dpi);
-        let (margin, gap, row_h) = (px(10), px(6), px(28));
+        let (margin, gap) = (px(16), px(8));
         let inner_w = (width - 2 * margin).max(px(100));
 
-        // The status bar positions itself; its height is needed for the rows above it.
-        SendMessageW(c.statusbar, WM_SIZE, 0, 0);
-        let mut status_rc: RECT = std::mem::zeroed();
-        GetWindowRect(c.statusbar, &mut status_rc);
-        let status_h = status_rc.bottom - status_rc.top;
-        let parts: [i32; STATUS_PARTS] = [width * 28 / 100, width * 78 / 100, -1];
-        SendMessageW(
-            c.statusbar,
-            SB_SETPARTS,
-            STATUS_PARTS,
-            parts.as_ptr() as LPARAM,
-        );
+        let top = px(4);
+        let bar_h = px(32);
+        let mut x = margin - px(8);
+        for (control, w) in [(c.view_clean, 86), (c.view_map, 88)] {
+            place(control, x, top, px(w), bar_h);
+            x += px(w);
+        }
+        let clean_w = px(148);
+        let scan_w = px(92);
+        let dry_w = px(104);
+        let clean_x = width - margin - clean_w;
+        let scan_x = clean_x - gap - scan_w;
+        place(c.btn_clean, clean_x, top, clean_w, bar_h);
+        place(c.btn_scan, scan_x, top, scan_w, bar_h);
+        place(c.btn_cancel, scan_x, top, scan_w, bar_h);
+        let dry_x = (scan_x - gap - dry_w).max(x);
+        place(c.chk_dry_run, dry_x, top, dry_w, bar_h);
 
-        let place_row = |y: i32, items: &[(HWND, i32)]| {
-            let mut x = margin;
-            for &(control, w) in items {
-                place(control, x, y, px(w), row_h);
-                x += px(w) + gap;
-            }
-            x
+        let summary_y = top + bar_h + px(12);
+        let summary_h =
+            self.summary
+                .height(inner_w as f32, self.has_small_header(), Scale::of(dpi)) as i32;
+        place(c.summary, margin, summary_y, inner_w, summary_h);
+        custom_draw::redraw(c.summary);
+        let header_h = summary_y + summary_h + px(12);
+        if self.header_height.replace(header_h) != header_h {
+            let direct2d = self.gfx.has_direct2d();
+            self.theme
+                .apply_backdrop(self.hwnd.get(), header_h, direct2d);
+            InvalidateRect(self.hwnd.get(), null(), 1);
+        }
+        place(c.progress, 0, header_h, width, px(3));
+
+        let row_h = px(28);
+        let tools_y = header_h + px(3) + gap;
+        let content_y = tools_y + row_h + gap;
+        let status_h = px(30);
+        let log_h = if self.show_log.get() {
+            px(116).min((height - content_y - status_h) / 2).max(0)
+        } else {
+            0
         };
+        ShowWindow(c.log, if log_h > 0 { SW_SHOWNA } else { SW_HIDE });
+        place(c.log, margin, height - log_h - px(6), inner_w, log_h);
+        let status_y = height - log_h - status_h - px(6);
+        let content_h = (status_y - px(4) - content_y).max(px(40));
 
-        let mut y = margin;
-        let row1_end = place_row(
-            y,
-            &[
-                (c.btn_scan, 88),
-                (c.btn_clean, 120),
-                (c.btn_radar, 142),
-                (c.btn_cancel, 64),
-                (c.chk_dry_run, 144),
-            ],
-        );
-        let admin_w = px(146);
-        let admin_x = (width - margin - admin_w).max(row1_end);
-        place(c.btn_admin, admin_x, y, admin_w, row_h);
-
-        y += row_h + gap;
-        let radar_x = place_row(
-            y,
-            &[
-                (c.btn_sel_t1, 86),
-                (c.btn_sel_none, 80),
-                (c.btn_ignore, 100),
-                (c.btn_wsl, 104),
-                (c.btn_theme, 92),
-                (c.lbl_radar, 68),
-            ],
-        );
-        let radar_w = (width - margin - radar_x).max(px(120));
-        // The height of a combo box includes its open drop-down list.
-        place(c.cmb_radar, radar_x, y + px(2), radar_w, px(180));
-        // Resizing an editable combo box selects its whole text.
-        SendMessageW(c.cmb_radar, CB_SETEDITSEL, 0, 0);
-
-        y += row_h + gap;
-        let drive_count = self.drives.borrow().as_ref().map_or(1, Vec::len);
-        let gauges_h = custom_draw::gauge_strip_height(drive_count, inner_w, dpi);
-        place(c.gauges, margin, y, inner_w, gauges_h);
-        custom_draw::redraw(c.gauges);
-        y += gauges_h + gap;
+        self.layout_status(&c, status_y, status_h, inner_w);
+        let clean_view = self.view.get() == View::Clean;
+        let show = |visible: bool| if visible { SW_SHOWNA } else { SW_HIDE };
+        for control in [c.edt_filter, c.cmb_filter, c.btn_select, c.listview] {
+            ShowWindow(control, show(clean_view));
+        }
+        for control in [c.btn_map_up, c.cmb_radar, c.btn_radar, c.map] {
+            ShowWindow(control, show(!clean_view));
+        }
 
         let mut window_rc: RECT = std::mem::zeroed();
         GetWindowRect(self.hwnd.get(), &mut window_rc);
         let wide_window = window_rc.right - window_rc.left >= px(TREE_MIN_WINDOW_WIDTH);
-        let show_tree = self.tree.update_visibility(wide_window);
+        let show_tree = self.tree.update_visibility(wide_window, clean_view);
+        if !clean_view {
+            let up_w = px(68);
+            let measure_w = px(104);
+            place(c.btn_map_up, margin, tools_y, up_w, row_h);
+            let combo_x = margin + up_w + gap;
+            let combo_w = (inner_w - up_w - measure_w - 2 * gap).clamp(px(120), px(460));
+            place_combo(c.cmb_radar, combo_x, tools_y, combo_w, row_h, px(180));
+            // Resizing an editable combo box selects its whole text.
+            SendMessageW(c.cmb_radar, CB_SETEDITSEL, 0, 0);
+            let measure_x = combo_x + combo_w + gap;
+            place(c.btn_radar, measure_x, tools_y, measure_w, row_h);
+            place(c.map, margin, content_y - px(4), inner_w, content_h + px(4));
+            return;
+        }
+
         let tree_w = if show_tree {
-            (inner_w * 32 / 100).max(px(260))
+            (inner_w * 28 / 100).max(px(250))
         } else {
             0
         };
+        let tree_gap = px(16);
         let list_w = if show_tree {
-            inner_w - tree_w - gap
+            inner_w - tree_w - tree_gap
         } else {
             inner_w
         };
-        let tree_x = margin + list_w + gap;
-        let check = if show_tree { MF_CHECKED } else { MF_UNCHECKED };
-        CheckMenuItem(GetMenu(self.hwnd.get()), IDM_TOGGLE_TREE as u32, check);
+        let tree_x = margin + list_w + tree_gap;
+        let select_w = px(96);
+        let filter_w = (list_w - select_w - 2 * gap).max(0);
+        let kind_w = px(170).min(filter_w / 2);
+        let edit_w = (filter_w - kind_w).min(px(360));
+        place(c.edt_filter, margin, tools_y, edit_w, row_h);
+        let kind_x = margin + edit_w + gap;
+        place_combo(c.cmb_filter, kind_x, tools_y, kind_w, row_h, px(420));
+        let select_x = margin + list_w - select_w;
+        place(c.btn_select, select_x, tools_y, select_w, row_h);
+        place(c.listview, margin, content_y, list_w, content_h);
+        place(self.tree.header(), tree_x, tools_y, tree_w, row_h);
+        place(self.tree.tree(), tree_x, content_y, tree_w, content_h);
+        self.layout_columns(list_w);
+    }
 
-        let filter_h = px(24);
-        let label_w = px(40);
-        let kind_w = px(150);
-        place(c.lbl_filter, margin, y, label_w, filter_h);
-        let edit_x = margin + label_w;
-        let edit_w = (list_w - label_w - kind_w - gap).clamp(px(80), px(360));
-        place(c.edt_filter, edit_x, y, edit_w, filter_h);
-        place(c.cmb_filter, edit_x + edit_w + gap, y, kind_w, px(200));
-        place(self.tree.header(), tree_x, y, tree_w, filter_h);
-        y += filter_h + gap;
+    /// A narrow list hides the less important columns, so that names and sizes stay readable.
+    unsafe fn layout_columns(&self, list_w: i32) {
+        let px = |v: i32| scale(v, self.dpi.get());
+        let mut widths = COLUMNS.map(|(_, w, _)| px(w));
+        let available = list_w - px(20);
+        widths[COL_STATUS] = px(MIN_STATUS_WIDTH);
+        for column in OPTIONAL_COLUMNS {
+            if widths.iter().sum::<i32>() > available {
+                widths[column] = 0;
+            }
+        }
+        let used: i32 = widths.iter().sum();
+        let stretched = if widths[COL_STATUS] > 0 {
+            COL_STATUS
+        } else {
+            COL_NAME
+        };
+        widths[stretched] = (widths[stretched] + available - used).max(px(90));
+        for (column, w) in widths.into_iter().enumerate() {
+            let list = self.controls().listview;
+            SendMessageW(list, LVM_SETCOLUMNWIDTH, column, w as LPARAM);
+        }
+    }
 
-        let log_h = px(108);
-        let progress_h = px(12);
-        let activity_h = px(20);
-        let log_y = height - status_h - gap - log_h;
-        let progress_y = log_y - gap - progress_h;
-        let activity_y = progress_y - px(2) - activity_h;
-        place(c.log, margin, log_y, inner_w, log_h);
-        place(c.progress, margin, progress_y, inner_w, progress_h);
-        place(c.activity, margin, activity_y, inner_w, activity_h);
+    unsafe fn layout_status(&self, c: &WindowControls, y: i32, h: i32, inner_w: i32) {
+        let px = |v: i32| scale(v, self.dpi.get());
+        let (margin, gap) = (px(16), px(8));
+        let log_w = px(72);
+        place(c.btn_log, margin - px(8), y, log_w, h);
+        let mut right = margin + inner_w;
+        let shield_w = if inner_w >= px(860) { px(150) } else { 0 };
+        right -= shield_w;
+        place(c.blocklist, right, y, shield_w, h);
+        let admin_w = px(150);
+        right -= admin_w + if shield_w > 0 { gap } else { 0 };
+        place(c.btn_admin, right, y, admin_w, h);
+        if self.update_notice_visible() {
+            let update_w = px(150);
+            right -= update_w + gap;
+            place(c.btn_update, right, y, update_w, h);
+        }
+        let x = margin + log_w;
+        place(c.activity, x, y, (right - gap - x).max(0), h);
+        custom_draw::redraw(c.activity);
+    }
 
-        let content_h = (activity_y - px(2) - y).max(px(80));
-        place(c.listview, margin, y, list_w, content_h);
-        place(self.tree.tree(), tree_x, y, tree_w, content_h);
+    unsafe fn update_notice_visible(&self) -> bool {
+        let style = GetWindowLongPtrW(self.controls().btn_update, GWL_STYLE) as u32;
+        style & WS_VISIBLE != 0
+    }
 
-        let fixed: i32 = COLUMNS[..COL_STATUS].iter().map(|(_, w, _)| px(*w)).sum();
-        let status_w = (list_w - fixed - px(24)).max(px(150));
-        SendMessageW(
-            c.listview,
-            LVM_SETCOLUMNWIDTH,
-            COL_STATUS,
-            status_w as LPARAM,
+    unsafe fn show_update_notice(&self) {
+        let Some(version) = self.update.borrow().as_ref().map(|u| u.version) else {
+            return;
+        };
+        let button = self.controls().btn_update;
+        set_text(button, &format!("Update to {version}"));
+        ShowWindow(button, SW_SHOWNA);
+        self.layout();
+    }
+
+    fn has_small_header(&self) -> bool {
+        let mut client: RECT = unsafe { std::mem::zeroed() };
+        unsafe {
+            GetClientRect(self.hwnd.get(), &mut client);
+        }
+        self.view.get() == View::Map
+            || client.bottom < scale(FULL_HEADER_MIN_HEIGHT, self.dpi.get())
+    }
+
+    unsafe fn show_view(&self, view: View) {
+        let c = self.controls();
+        if self.view.replace(view) != view {
+            let check = |on: bool| if on { BST_CHECKED as WPARAM } else { 0 };
+            SendMessageW(c.view_clean, BM_SETCHECK, check(view == View::Clean), 0);
+            SendMessageW(c.view_map, BM_SETCHECK, check(view == View::Map), 0);
+            self.layout();
+            self.sync_menu_checks();
+            custom_draw::redraw(c.btn_scan);
+            custom_draw::redraw(c.btn_clean);
+            custom_draw::redraw(c.btn_radar);
+            self.update_activity();
+        }
+        // The focus must not stay in a control that is now hidden.
+        let focus = GetFocus();
+        if !focus.is_null() && IsWindowVisible(focus) == 0 {
+            SetFocus(match view {
+                View::Clean => c.listview,
+                View::Map => c.map,
+            });
+        }
+    }
+
+    unsafe fn toggle_log(&self, show: bool) {
+        if self.show_log.replace(show) == show {
+            return;
+        }
+        if !show && GetFocus() == self.controls().log {
+            SetFocus(self.controls().btn_log);
+        }
+        self.layout();
+        self.sync_menu_checks();
+        custom_draw::redraw(self.controls().btn_log);
+        // The end of the log is the newest part.
+        SendMessageW(self.controls().log, EM_SCROLLCARET, 0, 0);
+    }
+
+    /// The button says what a click does in the current mode.
+    unsafe fn sync_dry_run(&self) {
+        let label = if self.is_dry_run() {
+            "Preview cleanup"
+        } else {
+            "Clean selected"
+        };
+        let button = self.controls().btn_clean;
+        set_text(button, label);
+        custom_draw::redraw(button);
+    }
+
+    /// Look of a button, and `true` if it is in the header.
+    unsafe fn button_look(&self, id: usize) -> Option<(ButtonLook, bool)> {
+        let clean_view = self.view.get() == View::Clean;
+        let primary = |on: bool| {
+            if on {
+                ButtonKind::Primary
+            } else {
+                ButtonKind::Normal
+            }
+        };
+        let scanned = self.has_scan.get();
+        let clean_icon = if self.is_dry_run() {
+            icon::PREVIEW
+        } else {
+            icon::DELETE
+        };
+        let log_icon = if self.show_log.get() {
+            icon::CHEVRON_DOWN
+        } else {
+            icon::CHEVRON_UP
+        };
+        Some(match id {
+            IDC_VIEW_CLEAN | IDC_VIEW_MAP => (look(ButtonKind::Tab, None), true),
+            IDC_CHK_DRY_RUN => (look(ButtonKind::Switch, None), true),
+            IDC_BTN_SCAN => {
+                let kind = primary(clean_view && !scanned);
+                (look(kind, Some(icon::SEARCH)), true)
+            }
+            IDC_BTN_CANCEL => (look(ButtonKind::Normal, Some(icon::STOP)), true),
+            IDC_BTN_CLEAN => (look(primary(clean_view && scanned), Some(clean_icon)), true),
+            IDC_BTN_SELECT => {
+                let select = ButtonLook {
+                    kind: ButtonKind::Normal,
+                    icon: None,
+                    menu: true,
+                };
+                (select, false)
+            }
+            IDC_BTN_MAP_UP => (look(ButtonKind::Normal, Some(icon::UP)), false),
+            IDC_BTN_RADAR => (look(ButtonKind::Primary, Some(icon::REFRESH)), false),
+            IDC_BTN_LOG => (look(ButtonKind::Quiet, Some(log_icon)), false),
+            IDC_BTN_UPDATE => (look(ButtonKind::Quiet, Some(icon::DOWNLOAD)), false),
+            IDC_BTN_ADMIN => (look(ButtonKind::Quiet, Some(icon::SHIELD)), false),
+            _ => return None,
+        })
+    }
+
+    unsafe fn show_select_menu(&self) {
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return;
+        }
+        for (id, label) in SELECT_MENU {
+            if id == 0 {
+                AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            } else {
+                append_menu_item(menu, id, label);
+            }
+        }
+        let mut rc: RECT = std::mem::zeroed();
+        GetWindowRect(self.controls().btn_select, &mut rc);
+        let command = TrackPopupMenu(
+            menu,
+            TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_RIGHTALIGN,
+            rc.right,
+            rc.bottom,
+            0,
+            self.hwnd.get(),
+            null(),
+        );
+        DestroyMenu(menu);
+        // The menu pumps messages, so an operation could have started.
+        if command != 0 && !self.busy.get() {
+            self.on_command(command as usize);
+        }
+    }
+
+    unsafe fn category_at_cursor(&self) -> Option<String> {
+        let mut at = POINT { x: 0, y: 0 };
+        win::cursor_in(self.controls().summary, &mut at);
+        self.summary.category_at(at.x as f32, at.y as f32)
+    }
+
+    /// Shows only the clicked category, or all rows after a second click.
+    unsafe fn on_summary_click(&self) {
+        let Some(name) = self.category_at_cursor() else {
+            return;
+        };
+        let index = {
+            let categories = self.filter_categories.borrow();
+            let same = self.filter.borrow().category.as_ref() == Some(&name);
+            let found = categories.iter().position(|c| *c == name);
+            found.filter(|_| !same).map_or(0, |i| i + ROW_KINDS.len())
+        };
+        SendMessageW(self.controls().cmb_filter, CB_SETCURSEL, index, 0);
+        self.on_filter_changed();
+    }
+
+    unsafe fn start_animation(&self) {
+        SetTimer(
+            self.hwnd.get(),
+            TIMER_ANIMATION,
+            ANIMATION_INTERVAL_MS,
+            None,
+        );
+    }
+
+    unsafe fn set_progress(&self, progress: Progress) {
+        self.progress.set(progress);
+        if progress == Progress::Idle || !theme::animations_enabled() {
+            if let Progress::Part(part) = progress {
+                self.progress_shown.set(part);
+            }
+            custom_draw::redraw(self.controls().progress);
+        } else {
+            self.start_animation();
+        }
+    }
+
+    /// The timer runs only while something moves.
+    unsafe fn on_animation_timer(&self) {
+        let c = self.controls();
+        let mut moving = false;
+        if self.summary.is_animating() {
+            moving = true;
+        }
+        custom_draw::redraw(c.summary);
+        match self.progress.get() {
+            Progress::Idle => {}
+            Progress::Part(target) => {
+                let shown = self.progress_shown.get();
+                let next = shown + (target - shown) * 0.2;
+                let done = (target - next).abs() < 0.002;
+                self.progress_shown.set(if done { target } else { next });
+                moving |= !done;
+                custom_draw::redraw(c.progress);
+            }
+            Progress::Unknown => {
+                self.progress_shown
+                    .set((self.progress_shown.get() + 0.008) % 1.0);
+                moving = true;
+                custom_draw::redraw(c.progress);
+            }
+        }
+        if !moving {
+            KillTimer(self.hwnd.get(), TIMER_ANIMATION);
+        }
+    }
+
+    unsafe fn draw_progress(&self, dis: &DRAWITEMSTRUCT) {
+        let palette = self.theme.palette();
+        let size = Rect::of(&dis.rcItem);
+        self.gfx.paint(
+            dis.hDC,
+            &dis.rcItem,
+            Some(palette.surface),
+            palette.surface,
+            &|p| {
+                let line = Rect::new(0.0, 0.0, size.w, 1.0);
+                p.fill_rect(line, palette.line);
+                let shown = self.progress_shown.get();
+                match self.progress.get() {
+                    Progress::Idle => {}
+                    Progress::Part(_) => {
+                        p.fill_rect(Rect::new(0.0, 0.0, size.w * shown, size.h), palette.safe);
+                    }
+                    Progress::Unknown => {
+                        let w = size.w * 0.25;
+                        let x = shown * (size.w + w) - w;
+                        p.fill_rect(Rect::new(x, 0.0, w, size.h), palette.safe);
+                    }
+                }
+            },
         );
     }
 
     unsafe fn on_draw_item(&self, dis: &DRAWITEMSTRUCT) {
-        if dis.CtlID as usize == IDC_GAUGES {
-            let drives = self.drives.borrow();
-            let gauges = drives
-                .as_ref()
-                .map(|list| drive_gauges(list, &self.rows.borrow()));
-            custom_draw::draw_gauge_strip(
-                dis,
-                gauges.as_deref(),
-                &self.theme,
-                self.font.get(),
-                self.dpi.get(),
-            );
+        let label = |icon, align| {
+            custom_draw::draw_label(dis, &self.gfx, &self.theme, icon, align);
+        };
+        match dis.CtlID as usize {
+            IDC_SUMMARY => {
+                let compact = self.has_small_header();
+                self.summary.draw(dis, &self.gfx, &self.theme, compact);
+            }
+            IDC_PROGRESS => self.draw_progress(dis),
+            IDC_ACTIVITY => label(None, Align::Left),
+            IDC_BLOCKLIST => label(Some(icon::LOCK), Align::Left),
+            _ => {}
         }
     }
 
@@ -1460,47 +1922,18 @@ impl WindowState {
         SendMessageW(log, EM_REPLACESEL, 0, line.as_ptr() as LPARAM);
     }
 
-    unsafe fn set_status_part(&self, part: usize, text: &str) {
-        let text = to_wide(text);
-        SendMessageW(
-            self.controls().statusbar,
-            SB_SETTEXTW,
-            part,
-            text.as_ptr() as LPARAM,
-        );
-    }
-
     /// Recomputes everything that depends on the checked rows.
     unsafe fn update_totals(&self) {
-        let (totals, shown, total) = {
-            let rows = self.rows.borrow();
-            let visible = self.visible_indices.borrow();
-            (selection_totals(&rows, &visible), visible.len(), rows.len())
-        };
-        let mut text = format!(
-            "Selected: {} ({} item{}",
-            format_bytes(totals.bytes),
-            totals.count,
-            if totals.count == 1 { "" } else { "s" }
+        let data = SummaryData::of(
+            &self.rows.borrow(),
+            &self.visible_indices.borrow(),
+            self.drives.borrow().as_deref(),
+            self.has_scan.get(),
         );
-        if totals.hidden > 0 {
-            text.push_str(&format!(", {} hidden by filter", totals.hidden));
-        }
-        text.push(')');
-        if shown < total {
-            text.push_str(&format!("   Showing {shown} of {total} rows"));
-        }
-        self.set_status_part(
-            0,
-            &format!(
-                "{} | {}",
-                self.privilege_label(),
-                self.ctx.profile_display_name()
-            ),
-        );
-        self.set_status_part(1, &text);
-        self.set_status_part(2, "Hard Blocklist: Active");
-        custom_draw::redraw(self.controls().gauges);
+        self.summary.set_data(data);
+        let summary = self.controls().summary;
+        set_text(summary, &self.summary.spoken());
+        custom_draw::redraw(summary);
     }
 
     /// Shows the foreground operation, else the running tree inspection, else the idle text.
@@ -1512,16 +1945,26 @@ impl WindowState {
             .or_else(|| self.tree_activity.borrow().clone())
             .or_else(|| self.selected_details())
             .unwrap_or_else(|| {
-                format!(
-                    "Idle — Ready ({} + FileDispositionInfoEx)",
-                    self.enumeration_engine
-                )
+                let (shown, total) = (
+                    self.visible_indices.borrow().len(),
+                    self.rows.borrow().len(),
+                );
+                match total {
+                    0 => "Ready".to_string(),
+                    _ if shown == total => format!("{total} items"),
+                    _ => format!("{shown} of {total} items shown"),
+                }
             });
-        set_text(self.controls().activity, &text);
+        let activity = self.controls().activity;
+        set_text(activity, &text);
+        custom_draw::redraw(activity);
     }
 
     /// The status column is often too narrow for the notes of a row.
     unsafe fn selected_details(&self) -> Option<String> {
+        if self.view.get() != View::Clean {
+            return None;
+        }
         let index = self.selected_master_index()?;
         let rows = self.rows.borrow();
         let row = rows.get(index)?;
@@ -1533,15 +1976,16 @@ impl WindowState {
         self.update_activity();
     }
 
-    unsafe fn begin_operation(&self, activity: String, progress: usize) {
+    unsafe fn begin_operation(&self, activity: String, progress: Progress) {
         self.cancel.replace(Arc::default());
         self.set_busy(true);
-        SendMessageW(self.controls().progress, PBM_SETPOS, progress, 0);
+        self.progress_shown.set(0.0);
+        self.set_progress(progress);
         self.set_operation(activity);
     }
 
     unsafe fn finish_operation(&self) {
-        SendMessageW(self.controls().progress, PBM_SETPOS, 0, 0);
+        self.set_progress(Progress::Idle);
         self.operation.replace(None);
         self.deleting.set(false);
         self.update_activity();
@@ -1559,18 +2003,19 @@ impl WindowState {
         self.enable_cancel(busy);
         let focus = GetFocus();
         if !busy && focus == c.btn_cancel {
-            SetFocus(c.listview);
+            SetFocus(match self.view.get() {
+                View::Clean => c.listview,
+                View::Map => c.map,
+            });
         }
         for control in [
             c.btn_scan,
             c.btn_clean,
             c.btn_radar,
             c.chk_dry_run,
-            c.btn_sel_t1,
-            c.btn_sel_none,
-            c.btn_ignore,
-            c.btn_wsl,
+            c.btn_select,
             c.cmb_radar,
+            c.btn_update,
         ] {
             EnableWindow(control, enabled);
         }
@@ -1581,33 +2026,60 @@ impl WindowState {
         if busy && !focus.is_null() && IsWindowEnabled(focus) == 0 {
             SetFocus(c.btn_cancel);
         }
+        // Stop takes the place of Scan.
+        ShowWindow(c.btn_scan, if busy { SW_HIDE } else { SW_SHOWNA });
+        ShowWindow(c.btn_cancel, if busy { SW_SHOWNA } else { SW_HIDE });
         let menu = GetMenu(self.hwnd.get());
         for id in [
             IDC_BTN_SCAN,
+            IDC_BTN_CLEAN,
             IDC_BTN_RADAR,
+            IDC_BTN_SEL_T1,
+            IDC_BTN_SEL_NONE,
+            IDC_BTN_IGNORE,
             IDC_BTN_WSL,
+            IDC_BTN_ADMIN,
             IDM_IMPORT_RULES,
             IDM_IGNORE_LIST,
             IDM_PROJECT_FOLDERS,
             IDM_PERSONAL_RULE,
         ] {
-            let flag = if busy { MF_GRAYED } else { MF_ENABLED };
+            let off = busy || (id == IDC_BTN_ADMIN && self.ctx.is_elevated);
+            let flag = if off { MF_GRAYED } else { MF_ENABLED };
             EnableMenuItem(menu, id as u32, flag);
         }
     }
 
-    unsafe fn sync_theme_label(&self) {
-        let label = format!("Theme: {}", self.theme.label());
-        set_text(self.controls().btn_theme, &label);
+    unsafe fn choose_theme(&self, dark: Option<bool>) {
+        self.theme_choice.set(dark);
+        self.theme
+            .set_dark(dark.unwrap_or_else(theme::detect_system_dark_mode));
+        self.apply_theme();
+        self.sync_menu_checks();
+        self.log(&format!("Theme: {}.", self.theme.label()));
     }
 
-    unsafe fn toggle_theme(&self) {
-        self.theme.set_dark(!self.theme.is_dark());
-        self.theme_choice.set(Some(self.theme.is_dark()));
-        self.theme.apply(self.hwnd.get());
-        self.install_check_images();
-        self.sync_theme_label();
-        self.log(&format!("Switched theme to {}.", self.theme.label()));
+    unsafe fn apply_theme(&self) {
+        let hwnd = self.hwnd.get();
+        let direct2d = self.gfx.has_direct2d();
+        self.theme
+            .apply_backdrop(hwnd, self.header_height.get(), direct2d);
+        self.theme.apply(hwnd);
+        // A theme change restores the default images of the list.
+        custom_draw::install_row_images(self.controls().listview, self.dpi.get());
+    }
+
+    /// The user changed the theme, the contrast, or the colors of Windows.
+    unsafe fn follow_windows_theme(&self) {
+        let dark = self
+            .theme_choice
+            .get()
+            .unwrap_or_else(theme::detect_system_dark_mode);
+        let before = (self.theme.label(), self.theme.palette().surface);
+        self.theme.set_dark(dark);
+        if before != (self.theme.label(), self.theme.palette().surface) {
+            self.apply_theme();
+        }
     }
 
     unsafe fn refresh_drives(&self) {
@@ -1621,10 +2093,14 @@ impl WindowState {
         let text = window_text(c.edt_filter).trim().to_lowercase();
         let index = SendMessageW(c.cmb_filter, CB_GETCURSEL, 0, 0).max(0) as usize;
         let kind = ROW_KINDS.get(index).map_or(RowKind::All, |(_, kind)| *kind);
+        let category = index
+            .checked_sub(ROW_KINDS.len())
+            .and_then(|i| self.filter_categories.borrow().get(i).cloned());
         let show_empty = self.filter.borrow().show_empty;
         self.filter.replace(RowFilter {
             text,
             kind,
+            category,
             show_empty,
         });
         self.rebuild_list(self.selected_uid());
@@ -1691,6 +2167,7 @@ impl WindowState {
         custom_draw::redraw(list);
         self.update_sort_arrow();
         self.update_totals();
+        self.update_activity();
     }
 
     unsafe fn selected_position(&self) -> Option<usize> {
@@ -1740,7 +2217,19 @@ impl WindowState {
         match id {
             IDC_BTN_SCAN => self.start_scan(),
             IDC_BTN_CLEAN => self.start_clean(),
-            IDC_BTN_RADAR => self.start_radar(),
+            IDC_BTN_RADAR => self.start_map(),
+            IDC_VIEW_CLEAN => self.show_view(View::Clean),
+            IDC_VIEW_MAP => self.show_view(View::Map),
+            IDC_CHK_DRY_RUN => self.sync_dry_run(),
+            IDC_BTN_SELECT => self.show_select_menu(),
+            IDC_BTN_MAP_UP => {
+                self.map.go_up(self);
+                SetFocus(self.controls().map);
+            }
+            IDC_BTN_LOG => self.toggle_log(!self.show_log.get()),
+            IDC_BTN_UPDATE => updater::show_update(self),
+            IDM_CHECK_UPDATES => updater::start_check(self, true),
+            IDM_AUTO_UPDATES => self.set_check_updates(!self.check_updates.get()),
             // Escape arrives as IDCANCEL.
             IDC_BTN_CANCEL | IDC_ESCAPE => self.cancel_operation(),
             IDM_TOGGLE_EMPTY => self.toggle_empty_rows(),
@@ -1761,7 +2250,10 @@ impl WindowState {
                 }
             },
             IDC_BTN_WSL => self.start_wsl_cleanup(),
-            IDC_BTN_THEME => self.toggle_theme(),
+            IDC_BTN_THEME => self.choose_theme(Some(!self.theme.is_dark())),
+            IDM_THEME_SYSTEM => self.choose_theme(None),
+            IDM_THEME_LIGHT => self.choose_theme(Some(false)),
+            IDM_THEME_DARK => self.choose_theme(Some(true)),
             IDM_PERSONAL_RULE => dialogs::pick_personal_rule(self),
             IDM_IMPORT_RULES => dialogs::import_rule_pack(self),
             IDM_EXIT => {
@@ -1771,10 +2263,10 @@ impl WindowState {
             IDM_PROJECT_FOLDERS => dialogs::manage_project_folders(self),
             IDM_HISTORY => dialogs::show_history(self),
             IDM_WSL_ASSISTANT => dialogs::show_wsl_assistant(self),
-            IDM_TOGGLE_TREE => self.show_tree(!self.tree.is_visible()),
+            IDM_TOGGLE_TREE => self.show_tree(!self.tree.is_wanted()),
             IDM_REFRESH_DRIVES => {
                 self.refresh_drives();
-                self.log("Refreshing drive gauges.");
+                self.log("Reading the free space of the drives.");
             }
             IDM_AUDIT_EMBEDDED => dialogs::audit_embedded_rules(self),
             IDM_ABOUT => self.show_about(),
@@ -1806,22 +2298,30 @@ impl WindowState {
         let header = &*(lparam as *const NMHDR);
         match (header.idFrom, header.code) {
             (IDC_LISTVIEW, NM_CUSTOMDRAW) => {
-                let cd = &mut *(lparam as *mut NMLVCUSTOMDRAW);
+                let cd = &*(lparam as *const NMLVCUSTOMDRAW);
                 let rows = self.rows.borrow();
                 let row = self
                     .master_index(cd.nmcd.dwItemSpec)
                     .and_then(|i| rows.get(i));
-                return custom_draw::draw_list_cell(
+                return custom_draw::draw_list_row(
                     cd,
                     row,
                     self.bar_scale.get(),
-                    self.theme.palette(),
-                    self.dpi.get(),
+                    self.ctx.is_elevated,
+                    &self.gfx,
+                    &self.theme,
                 );
             }
-            (IDC_CHK_DRY_RUN, NM_CUSTOMDRAW) => {
-                let cd = &*(lparam as *const NMCUSTOMDRAW);
-                return custom_draw::draw_dark_checkbox(cd, &self.theme, self.dpi.get());
+            (id, NM_CUSTOMDRAW) => {
+                if let Some((look, in_header)) = self.button_look(id) {
+                    let cd = &*(lparam as *const NMCUSTOMDRAW);
+                    let background = if in_header {
+                        self.theme.header_color()
+                    } else {
+                        Some(self.theme.palette().surface)
+                    };
+                    return custom_draw::draw_button(cd, &self.gfx, &self.theme, look, background);
+                }
             }
             (IDC_TREE, TVN_ITEMEXPANDINGW) => {
                 self.tree.on_expanding(&*(lparam as *const NMTREEVIEWW));
@@ -1929,6 +2429,7 @@ impl WindowState {
     unsafe fn show_tree(&self, show: bool) {
         self.tree.set_preference(show);
         self.layout();
+        self.sync_menu_checks();
         if show {
             if let Some(index) = self.selected_master_index() {
                 self.inspect_row(index);
@@ -1954,7 +2455,7 @@ impl WindowState {
             .tree
             .request(&name, &paths, opt_in, &self.ctx, &self.queue());
         self.tree_activity
-            .replace(started.then(|| format!("Directory Tree: inspecting {name}")));
+            .replace(started.then(|| format!("Reading the folders of {name}")));
         self.update_activity();
     }
 
@@ -1986,8 +2487,10 @@ impl WindowState {
                 total,
                 activity,
             } => {
-                let percent = (current * 100).checked_div(total).unwrap_or(0).min(100);
-                SendMessageW(self.controls().progress, PBM_SETPOS, percent, 0);
+                if total > 0 {
+                    let part = current as f32 / total as f32;
+                    self.set_progress(Progress::Part(part.min(1.0)));
+                }
                 self.set_operation(activity);
             }
             UiEvent::ScanComplete(report) => {
@@ -1997,6 +2500,9 @@ impl WindowState {
             }
             UiEvent::CleanComplete(report) => {
                 let live = !report.dry_run;
+                if live {
+                    self.drives_before.replace(self.summary.drives());
+                }
                 self.show_clean_report(report);
                 self.finish_operation();
                 if live {
@@ -2006,10 +2512,14 @@ impl WindowState {
                     }
                 }
             }
-            UiEvent::RadarComplete { root, report } => {
-                self.show_radar_report(&root, report);
+            UiEvent::MapComplete(map) => {
+                self.show_map_report(map);
                 self.finish_operation();
             }
+            UiEvent::UpdateChecked { manual, result } => {
+                updater::on_checked(self, manual, result);
+            }
+            UiEvent::UpdateFinished(result) => updater::on_finished(self, result),
             UiEvent::TreeReady(result) => {
                 if self.tree.show(result) {
                     self.tree_activity.replace(None);
@@ -2017,8 +2527,12 @@ impl WindowState {
                 }
             }
             UiEvent::Drives(drives) => {
+                self.show_drive_roots(&drives);
                 self.drives.replace(Some(drives));
-                // More drives can need another line of gauges.
+                self.update_totals();
+                self.summary.start_drain(self.drives_before.take());
+                self.start_animation();
+                // More drives can need another line.
                 self.layout();
             }
             UiEvent::LogLine(line) => self.log(&line),
@@ -2049,7 +2563,10 @@ impl WindowState {
             return;
         }
         let engine = self.enumeration_engine;
-        self.begin_operation(format!("Scanning [{engine}]: loading rules"), 0);
+        self.begin_operation(
+            format!("Scanning [{engine}]: loading rules"),
+            Progress::Part(0.0),
+        );
         self.log("Starting read-only scan...");
 
         let ctx = self.ctx.clone();
@@ -2094,6 +2611,10 @@ impl WindowState {
         // (count, bytes) of the cleanable rows per tier.
         let (mut tier1, mut tier2) = ((0usize, 0u64), (0usize, 0u64));
 
+        let twice: Vec<(u8, u64)> = counted_twice(report.items.iter())
+            .iter()
+            .map(|(_, bytes, item)| (item.tier, *bytes))
+            .collect();
         for item in report.items {
             // Individual .vhdx files are added below as read-only rows.
             if item.resolver == ResolverKind::WslReport
@@ -2115,7 +2636,7 @@ impl WindowState {
                 checked: item.checked_default && !item.read_only,
                 rule_id: item.rule_id.clone(),
                 name: item.name.clone(),
-                tier_label: format!("T{}", item.tier),
+                tier_label: format!("Tier {}", item.tier),
                 tier: item.tier,
                 category: item.category.clone(),
                 bytes: item.bytes,
@@ -2146,6 +2667,10 @@ impl WindowState {
             ));
         }
 
+        for (tier, bytes) in twice {
+            let total = if tier == 1 { &mut tier1 } else { &mut tier2 };
+            total.1 = total.1.saturating_sub(bytes);
+        }
         self.log(&format!(
             "Scan complete in {:.2}s: {} Tier 1 item(s) ({}), {} Tier 2 item(s) ({}).",
             report.elapsed_ms as f64 / 1000.0,
@@ -2171,8 +2696,17 @@ impl WindowState {
         self.rows.replace(rows);
         self.covered_paths.replace(report.covered_paths);
         self.wsl_reports.replace(report.wsl_reports);
+        self.has_scan.set(true);
+        self.summary.set_outcome(None);
+        self.fill_filter_list();
         self.rebuild_list(None);
+        self.summary.open_loupe();
+        self.start_animation();
+        self.map.rebuild(self);
         self.reset_tree("select a row to see its folders");
+        // An empty panel would waste the space, and the keyboard needs a start row.
+        let flags = LVIS_SELECTED | LVIS_FOCUSED;
+        set_item_state(self.controls().listview, 0, flags, flags);
     }
 
     fn read_only_row(
@@ -2205,72 +2739,96 @@ impl WindowState {
         }
     }
 
-    unsafe fn start_radar(&self) {
+    fn blocklist(&self) -> &HardBlocklist {
+        self.blocklist
+            .get_or_init(|| HardBlocklist::from_context(&self.ctx))
+    }
+
+    /// Offers all fixed drives as roots of the map.
+    unsafe fn show_drive_roots(&self, drives: &[DriveSpaceInfo]) {
+        let combo = self.controls().cmb_radar;
+        for drive in drives {
+            let root = to_wide(&drive.root);
+            let text = root.as_ptr() as LPARAM;
+            if SendMessageW(combo, CB_FINDSTRINGEXACT, usize::MAX, text) < 0 {
+                SendMessageW(combo, CB_ADDSTRING, 0, text);
+            }
+        }
+    }
+
+    unsafe fn sync_map_buttons(&self) {
+        let c = self.controls();
+        let up = self.map.can_go_up();
+        if !up && GetFocus() == c.btn_map_up {
+            SetFocus(c.map);
+        }
+        EnableWindow(c.btn_map_up, i32::from(up));
+    }
+
+    unsafe fn start_map(&self) {
         if self.busy.get() {
             return;
         }
+        self.show_view(View::Map);
         let raw_root = window_text(self.controls().cmb_radar);
         let trimmed = raw_root.trim();
         let root = canonicalize_drive_root(Path::new(trimmed));
         if trimmed.is_empty() || !root.is_dir() {
-            self.log(&format!(
-                "Radar Root is not an existing directory: \"{}\"",
+            let text = format!(
+                "This folder does not exist: \"{}\"\n\nChoose a drive, or type the full path of a folder.",
                 root.display()
-            ));
+            );
+            self.log(&text.replace("\n\n", " "));
+            message_box(self.hwnd.get(), &text, "Disk Map", MB_OK | MB_ICONWARNING);
             return;
         }
-
         if !self.reload_ignore_list() {
             return;
         }
-        // The engine tries the MFT only when elevated and falls back without a notification.
-        let engine = if self.ctx.is_elevated {
-            "MFT Fast-Path / Win32 Parallel"
-        } else {
-            "Win32 Parallel"
-        };
-        self.begin_operation(format!("Radar [{engine}]: {} ...", root.display()), 50);
+        self.begin_operation(format!("Measuring {}", root.display()), Progress::Unknown);
         self.log(&format!(
-            "Running read-only Large Folder Radar (> {}) on {} (30s cap)...",
-            format_bytes(DEFAULT_RADAR_THRESHOLD_BYTES),
+            "Measuring {} for the Disk Map (read-only)...",
             root.display()
         ));
 
-        let ctx = self.ctx.clone();
-        let mut covered = self.covered_paths.borrow().clone();
-        covered.extend(self.ignore_list.borrow().iter().cloned());
+        let live = Arc::new(LiveMap::default());
+        self.map.start_live(self, root.clone(), Arc::clone(&live));
+        self.sync_map_buttons();
+        SetFocus(self.controls().map);
+        let allow_mft = self.ctx.is_elevated;
         let cancel = Arc::clone(&self.cancel.borrow());
         let queue = self.queue();
         thread::spawn(move || {
-            let report = scan_large_folder_radar_ex(
-                std::slice::from_ref(&root),
-                DEFAULT_RADAR_THRESHOLD_BYTES,
-                Duration::from_secs(30),
-                &covered,
-                &HardBlocklist::from_context(&ctx),
-                ctx.is_elevated,
-                Some(&cancel),
-            );
-            queue.push(UiEvent::RadarComplete { root, report });
+            let map = measure_disk_map(&root, allow_mft, &cancel, &live);
+            queue.push(UiEvent::MapComplete(map));
         });
     }
 
-    unsafe fn show_radar_report(&self, root: &Path, report: RadarReport) {
+    /// Shows the map, and lists its large unknown folders as Radar rows.
+    unsafe fn show_map_report(&self, map: DiskMap) {
+        let mut covered = self.covered_paths.borrow().clone();
+        covered.extend(self.ignore_list.borrow().iter().cloned());
+        let entries = radar_entries(
+            &map,
+            DEFAULT_RADAR_THRESHOLD_BYTES,
+            &covered,
+            self.blocklist(),
+        );
         self.log(&format!(
-            "Radar complete [{}] for {} in {:.2}s (timed_out={}): {} folder(s) >= {} outside the known rules.",
-            if report.used_mft {
-                "MFT Fast-Path"
-            } else {
-                "Win32 Parallel"
-            },
-            root.display(),
-            report.elapsed_ms as f64 / 1000.0,
-            report.timed_out,
-            report.entries.len(),
-            format_bytes(report.threshold_bytes)
+            "Disk Map {} for {} in {:.1}s: {}{} in {} files. {} folder(s) above {} are outside the known rules.",
+            if map.canceled { "stopped" } else { "complete" },
+            map.path.display(),
+            map.elapsed_ms as f64 / 1000.0,
+            if map.root.at_least { "at least " } else { "" },
+            format_bytes(map.root.bytes),
+            tree::group_digits(map.root.files),
+            entries.len(),
+            format_bytes(DEFAULT_RADAR_THRESHOLD_BYTES)
         ));
-        let found: Vec<UiRow> = report
-            .entries
+        if map.root.at_least && !map.canceled {
+            self.log("Some folders cannot be read with the current rights, so these sizes are a minimum.");
+        }
+        let found: Vec<UiRow> = entries
             .into_iter()
             .map(|e| {
                 self.read_only_row(
@@ -2294,7 +2852,52 @@ impl WindowState {
             rows.retain(|r| !r.is_radar);
             rows.extend(found);
         }
+        self.fill_filter_list();
         self.rebuild_list(selected);
+        self.map.finish(self, Some(map));
+    }
+
+    /// Returns `true` if the user wants to open the level of the folder in the map.
+    unsafe fn show_map_menu(&self, path: &Path, is_dir: bool, can_open: bool, at: POINT) -> bool {
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return false;
+        }
+        if can_open {
+            append_menu_item(menu, IDM_CTX_OPEN_LEVEL, "Show Content in Map");
+        }
+        append_menu_item(menu, IDM_CTX_OPEN_EXPLORER, "Open in Explorer");
+        append_menu_item(menu, IDM_CTX_COPY_PATHS, "Copy Path to Clipboard");
+        if is_dir {
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            append_menu_item(menu, IDM_CTX_PERSONAL_RULE, "Create Personal Rule...");
+            if self.busy.get() {
+                EnableMenuItem(menu, IDM_CTX_PERSONAL_RULE as u32, MF_GRAYED);
+            }
+        }
+        let command = TrackPopupMenu(
+            menu,
+            TPM_RIGHTBUTTON | TPM_RETURNCMD,
+            at.x,
+            at.y,
+            0,
+            self.hwnd.get(),
+            null(),
+        ) as usize;
+        DestroyMenu(menu);
+        match command {
+            IDM_CTX_OPEN_LEVEL => return true,
+            IDM_CTX_OPEN_EXPLORER if is_dir => open_folder(self.hwnd.get(), path),
+            IDM_CTX_OPEN_EXPLORER => {
+                open_folder(self.hwnd.get(), path.parent().unwrap_or(path));
+            }
+            IDM_CTX_COPY_PATHS => self.copy_text(&path.to_string_lossy(), 1),
+            IDM_CTX_PERSONAL_RULE if !self.busy.get() => {
+                dialogs::create_personal_rule(self, path);
+            }
+            _ => {}
+        }
+        false
     }
 
     unsafe fn is_dry_run(&self) -> bool {
@@ -2366,7 +2969,7 @@ impl WindowState {
         if !dry_run {
             self.reset_tree("paused during cleanup");
         }
-        self.begin_operation(format!("{verb}: preparing"), 0);
+        self.begin_operation(format!("{verb}: preparing"), Progress::Part(0.0));
         self.log(if dry_run {
             "Starting Dry Run preview (no files will be deleted)..."
         } else {
@@ -2515,6 +3118,11 @@ impl WindowState {
     }
 
     unsafe fn show_clean_report(&self, report: CleanupReport) {
+        self.summary.set_outcome(Some(Outcome {
+            bytes: report.total_bytes_freed,
+            dry_run: report.dry_run,
+            stopped: report.canceled,
+        }));
         self.log(&format!(
             "{} {}: {} ({} files, {} dirs, {} locked, {} blocked).",
             if report.dry_run {
@@ -2585,6 +3193,7 @@ impl WindowState {
             self.log(&format!("Saved TXT log: {}", path.display()));
         }
         self.rebuild_list(selected);
+        self.toggle_log(true);
     }
 
     unsafe fn start_wsl_cleanup(&self) {
@@ -2595,7 +3204,7 @@ impl WindowState {
         let question = MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2;
         let dry_run = self.is_dry_run();
         let mode_note = if dry_run {
-            "Mode: DRY RUN (Preview) is checked — commands will only be printed to the log and wsl.exe will NOT be executed."
+            "Mode: DRY RUN is on — commands will only be printed to the log and wsl.exe will NOT be executed."
         } else {
             "Mode: Live execution via wsl.exe (streaming output into the log)."
         };
@@ -2626,6 +3235,7 @@ impl WindowState {
             return;
         }
 
+        self.toggle_log(true);
         let options = WslCleanupOptions {
             distro: None,
             clean_user_caches: true,
@@ -2649,7 +3259,7 @@ impl WindowState {
 
         self.begin_operation(
             "WSL [wsl.exe]: running opt-in cache cleanup".to_string(),
-            20,
+            Progress::Unknown,
         );
         // A command that already runs inside WSL cannot be stopped safely.
         self.enable_cancel(false);
@@ -2669,6 +3279,7 @@ impl WindowState {
         if self.busy.get() {
             return;
         }
+        self.toggle_log(true);
         if self.is_dry_run() {
             self.log(&format!(
                 "[DRY RUN] Shrink {} (nothing was run or changed):",
@@ -2680,10 +3291,13 @@ impl WindowState {
                 trim_step().command
             ));
             self.log("  [DRY RUN] wsl.exe --shutdown");
-            self.log("  [DRY RUN] Compact the disk file. Clear [Dry Run (Preview)] to do it.");
+            self.log("  [DRY RUN] Compact the disk file. Turn off [Dry run] to do it.");
             return;
         }
-        self.begin_operation(format!("Shrinking the disk of {}", distro.name), 0);
+        self.begin_operation(
+            format!("Shrinking the disk of {}", distro.name),
+            Progress::Part(0.0),
+        );
         self.deleting.set(true);
         self.log(&format!("Shrinking {}...", distro.disk.display()));
         let cancel = Arc::clone(&self.cancel.borrow());
@@ -2802,7 +3416,7 @@ impl WindowState {
             return;
         }
         append_menu_item(menu, IDM_CTX_OPEN_EXPLORER, "Open in Explorer");
-        append_menu_item(menu, IDM_CTX_INSPECT_TREE, "Inspect Directory Tree");
+        append_menu_item(menu, IDM_CTX_INSPECT_TREE, "Show Folders");
         append_menu_item(menu, IDM_CTX_COPY_PATHS, "Copy Path(s) to Clipboard");
         append_menu_item(menu, IDM_CTX_INSPECT_LOG, "Inspect Target Paths in Log");
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
@@ -2839,6 +3453,7 @@ impl WindowState {
             IDM_CTX_INSPECT_TREE => {
                 self.tree.set_preference(true);
                 self.layout();
+                self.sync_menu_checks();
                 self.inspect_row(index);
             }
             IDM_CTX_COPY_PATHS => self.copy_row_paths(index),
@@ -2868,14 +3483,19 @@ impl WindowState {
             self.log("No target paths to copy for this row.");
             return;
         }
-        match win::copy_to_clipboard(self.hwnd.get(), &paths.join("\r\n")) {
-            Ok(()) => self.log(&format!("Copied {} path(s) to clipboard.", paths.len())),
+        self.copy_text(&paths.join("\r\n"), paths.len());
+    }
+
+    unsafe fn copy_text(&self, text: &str, count: usize) {
+        match win::copy_to_clipboard(self.hwnd.get(), text) {
+            Ok(()) => self.log(&format!("Copied {count} path(s) to clipboard.")),
             Err(e) => self.log(&format!("Clipboard error: {e}")),
         }
     }
 
     unsafe fn log_row_paths(&self, index: usize) {
         const MAX_LOGGED: usize = 20;
+        self.toggle_log(true);
         let name = self.rows.borrow()[index].name.clone();
         let paths = self.row_paths(index);
         self.log(&format!(
@@ -2930,6 +3550,11 @@ impl WindowState {
 unsafe extern "system" fn apply_font(hwnd: HWND, font: LPARAM) -> i32 {
     SendMessageW(hwnd, WM_SETFONT, font as WPARAM, 1);
     1
+}
+
+/// Invisible text that names the next control for screen readers.
+unsafe fn create_name(parent: HWND, name: &str) {
+    create_control("STATIC", name, WS_CHILD, parent, 0, null_mut());
 }
 
 unsafe fn fill_combo<'a>(combo: HWND, items: impl Iterator<Item = &'a str>) {

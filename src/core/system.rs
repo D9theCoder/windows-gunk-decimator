@@ -304,7 +304,7 @@ const IGNORE_FILE: &str = "wgd-ignore.json";
 const SETTINGS_FILE: &str = "wgd-settings.json";
 
 /// Window preferences. `None` uses the default.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiSettings {
     pub dark: Option<bool>,
@@ -316,6 +316,28 @@ pub struct UiSettings {
     pub show_empty: bool,
     /// Search folders for project build folders.
     pub project_folders: Vec<PathBuf>,
+    pub show_log: bool,
+    /// Ask GitHub for a new version when the window opens, at most once a day.
+    pub check_updates: bool,
+    /// Unix time in seconds of the last automatic check, also if it failed.
+    pub last_update_check: u64,
+}
+
+impl Default for UiSettings {
+    fn default() -> Self {
+        Self {
+            dark: None,
+            window_size: None,
+            maximized: false,
+            sort_column: None,
+            sort_ascending: false,
+            show_empty: false,
+            project_folders: Vec::new(),
+            show_log: false,
+            check_updates: true,
+            last_update_check: 0,
+        }
+    }
 }
 
 /// Replaces the file in one step, so that a crash cannot leave half of it.
