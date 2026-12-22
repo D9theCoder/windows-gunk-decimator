@@ -119,6 +119,7 @@ Both `windows-sys` and `windows` are official crates from `microsoft/windows-rs`
 | `build.rs`, `app.manifest`, `wgd.rc`, `assets/wgd.ico` | Application manifest and icon |
 | `.github/workflows/{ci,release}.yml` | CI checks and tag-triggered releases |
 | `packaging/` | Scoop and WinGet templates, example rule pack |
+| `.agents/skills/` | Skills for AI agents. `.claude/skills/` has a symbolic link for each skill |
 | `docs/SIGNING.md` | Code signing and SmartScreen guide |
 
 ---

@@ -90,6 +90,8 @@ targets = ['%LOCALAPPDATA%\go-build']
 1. Check the pack: `.\wgd.exe --audit-rules .\my-rules.toml | Out-String`
 2. Install it with **File > Import & Audit Rule Pack...**. A pack with a blocked target is refused.
 
+You can also let an AI agent write the rules. The skill [`create-personal-rules`](.agents/skills/create-personal-rules/SKILL.md) tells it how to find candidates, reject unsafe folders, and check the pack without deleting anything. Agents that use `.agents/skills` find it there. For Claude Code, `.claude/skills` has a symbolic link to it. If Git made a text file instead of a link, turn on Developer Mode in Windows, run `git config core.symlinks true`, delete that file, and run `git checkout -- .claude`.
+
 A rule with the `id` of an existing rule replaces the full rule. Set `enabled = false` to disable a rule.
 
 `min_age_hours = 24` keeps files that are newer than 24 hours. An unknown field or an `exclude` that is not an absolute path is an error, because the rule would run without that protection.
