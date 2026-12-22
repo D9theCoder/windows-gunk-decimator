@@ -47,7 +47,7 @@ use super::win::{
     copy_to_clipboard, create_control, load_system_dll, measure_text, open_folder, place, scale,
     set_text, to_wide, window_text, RawProc,
 };
-use super::{dropdown, scroll, WindowState};
+use super::{create_name, dropdown, scroll, WindowState};
 use crate::core::diagnostics::{
     audit_rules_toml, generate_wsl_repack_guide, load_cleanup_history, CleanupHistoryEntry,
     RuleAuditReport, WslRepackGuide,
@@ -215,6 +215,7 @@ impl Dialog<'_> {
         let body = match self.body {
             Body::Text => {
                 let edit_style = body_base | (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32;
+                create_name(hwnd, &self.title);
                 let edit = create_control("EDIT", "", edit_style, hwnd, IDD_BODY, font);
                 SendMessageW(edit, EM_SETLIMITTEXT, MAX_TEXT_LENGTH, 0);
                 edit
@@ -223,6 +224,7 @@ impl Dialog<'_> {
                 let list_style =
                     LBS_EXTENDEDSEL | LBS_NOINTEGRALHEIGHT | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS;
                 let list_style = body_base | WS_HSCROLL | list_style as u32;
+                create_name(hwnd, &self.title);
                 create_control("LISTBOX", "", list_style, hwnd, IDD_BODY, font)
             }
         };
@@ -508,7 +510,7 @@ pub unsafe fn import_rule_pack(state: &WindowState) {
         ("Rule packs (*.toml)", "*.toml"),
         ("All files (*.*)", "*.*"),
     ];
-    let path = match pick_file(state.hwnd.get(), "Import & Audit Rule Pack", &filter) {
+    let path = match pick_file(state.hwnd.get(), "Import Rules", &filter) {
         Ok(Some(path)) => path,
         Ok(None) => return,
         Err(e) => return state.log(&e),
@@ -517,7 +519,7 @@ pub unsafe fn import_rule_pack(state: &WindowState) {
         Ok(pack) => show_audit(state, &path.display().to_string(), pack, true),
         Err(e) => {
             state.log(&e);
-            state.tell("Import Rule Pack", &e, Tone::Warning);
+            state.tell("Import Rules", &e, Tone::Warning);
         }
     }
 }
@@ -538,28 +540,28 @@ pub unsafe fn create_personal_rule(state: &WindowState, folder: &Path) {
     let (id, pack) = match draft {
         Ok(draft) => draft,
         Err(e) => {
-            state.log(&format!("No personal rule was created. {e}."));
-            let text = format!("{e}.\n\nNo rule was created.");
-            state.tell("Create Personal Rule", &text, Tone::Warning);
+            state.log(&format!("The folder was not added. {e}."));
+            let text = format!("{e}.\n\nThe folder was not added.");
+            state.tell("Add My Own Folder", &text, Tone::Warning);
             return;
         }
     };
     let content = inspect_folder(folder, INSPECT_LIMIT);
     let warnings = content.warnings();
     let header = format!(
-        "{}\nA cleanup with this rule deletes EVERYTHING inside this folder.\n\
-         The rule is Tier 2: it is never checked by default.",
+        "{}\nEach scan will list this folder. If you clean it, EVERYTHING inside it goes to the Recycle Bin.\n\
+         wgd never selects it by itself.",
         folder.display()
     );
     let body = personal_rule_text(&content, &pack);
     let dialog = Dialog {
         state,
-        title: "Create Personal Rule".to_string(),
+        title: "Add My Own Folder".to_string(),
         size: (720, 500),
         has_combo: false,
         check_box: None,
         body: Body::Text,
-        buttons: vec![button(IDD_SAVE_RULE, "Save Rule", 110)],
+        buttons: vec![button(IDD_SAVE_RULE, "Add Folder", 110)],
         on_init: Box::new(move |d| {
             d.set_header(&header);
             d.set_body(&body);
@@ -567,11 +569,11 @@ pub unsafe fn create_personal_rule(state: &WindowState, folder: &Path) {
         on_command: Box::new(move |d, _| {
             if !warnings.is_empty() {
                 let prompt = format!(
-                    "This folder does not look like a cache. It holds:\n\n- {}\n\nSave the rule anyway?",
+                    "This folder does not look like a cache. It holds:\n\n- {}\n\nAdd it anyway?",
                     warnings.join("\n- ")
                 );
                 let title = "Check the folder";
-                if !state.confirm(title, &prompt, Tone::Warning, "Save anyway") {
+                if !state.confirm(title, &prompt, Tone::Warning, "Add anyway") {
                     return;
                 }
             }
@@ -579,11 +581,11 @@ pub unsafe fn create_personal_rule(state: &WindowState, folder: &Path) {
                 Ok(path) => {
                     d.enable(IDD_SAVE_RULE, false);
                     let text = format!(
-                        "Rule \"{id}\" saved in {}. Run Scan to use it. Nothing was deleted.",
+                        "Rule \"{id}\" is saved in {}. Click Scan to see the folder in the list. Nothing was deleted.",
                         path.display()
                     );
                     state.log(&text);
-                    state.tell("Personal rule saved", &text, Tone::Info);
+                    state.tell("Folder added", &text, Tone::Info);
                 }
                 Err(e) => d.warn(&e),
             }
@@ -604,7 +606,7 @@ fn personal_rule_text(content: &FolderContent, pack: &str) -> String {
     if warnings.is_empty() {
         out.push_str(
             "  No programs, media, documents, databases, or Git projects found.\n\
-             \x20 This is not a guarantee. Save the rule only if you know this folder.\n",
+             \x20 This is not a guarantee. Add it only if you know this folder.\n",
         );
     }
     for warning in &warnings {
@@ -613,14 +615,16 @@ fn personal_rule_text(content: &FolderContent, pack: &str) -> String {
     if let Some(example) = &content.example {
         out.push_str(&format!("  Example: {}\n", example.display()));
     }
-    out.push_str(&format!("\nHARD BLOCKLIST AUDIT\n  PASS\n\nRULE\n{pack}"));
+    out.push_str(&format!(
+        "\nPROTECTED FOLDERS\n  Not touched by this rule.\n\nRULE\n{pack}"
+    ));
     out
 }
 
 pub unsafe fn audit_embedded_rules(state: &WindowState) {
     show_audit(
         state,
-        "Embedded default rules",
+        "Built-in rules",
         EMBEDDED_RULES_TOML.to_string(),
         false,
     );
@@ -651,17 +655,13 @@ pub(super) unsafe fn show_audit(
         }
     ));
     let buttons = if can_install {
-        vec![button(
-            IDD_INSTALL,
-            "Install / Merge into wgd-rules.toml",
-            230,
-        )]
+        vec![button(IDD_INSTALL, "Install the Rules", 230)]
     } else {
         Vec::new()
     };
     let dialog = Dialog {
         state,
-        title: "Rule Pack Audit".to_string(),
+        title: "Check of the Rules".to_string(),
         size: (760, 480),
         has_combo: false,
         check_box: None,
@@ -677,11 +677,11 @@ pub(super) unsafe fn show_audit(
                 Ok(path) => {
                     d.enable(IDD_INSTALL, false);
                     let text = format!(
-                        "Rule pack merged into {}. Run Scan to use the new rules.",
+                        "The rules are saved in {}. Click Scan to use them.",
                         path.display()
                     );
                     state.log(&text);
-                    state.tell("Rule pack installed", &text, Tone::Info);
+                    state.tell("Rules installed", &text, Tone::Info);
                 }
                 Err(e) => d.warn(&e),
             }
@@ -711,7 +711,7 @@ fn audit_summary(source: &str, report: &RuleAuditReport) -> String {
 fn audit_details(report: &RuleAuditReport) -> String {
     let mut out = String::new();
     if !report.blocked_targets.is_empty() {
-        out.push_str("BLOCKED TARGETS (Hard Blocklist)\n");
+        out.push_str("PROTECTED FOLDERS IN THESE RULES (not allowed)\n");
         for f in &report.blocked_targets {
             out.push_str(&format!(
                 "  [{}] {}\n      Path: {}\n      Reason: {}\n",
@@ -728,16 +728,18 @@ fn audit_details(report: &RuleAuditReport) -> String {
         out.push('\n');
     }
     if out.is_empty() {
-        out.push_str("No blocked targets and no warnings.\n\n");
+        out.push_str("The rules touch no protected folders.\n\n");
     }
-    out.push_str("The Hard Blocklist always applies during scan and cleanup, for every rule.");
+    out.push_str(
+        "wgd checks the protected folders (Hard Blocklist) again in each scan and cleanup.",
+    );
     out
 }
 
 pub unsafe fn manage_ignore_list(state: &WindowState) {
     let dialog = Dialog {
         state,
-        title: "Ignore List & Overrides".to_string(),
+        title: "Hidden Items".to_string(),
         size: (760, 460),
         has_combo: false,
         check_box: None,
@@ -745,7 +747,7 @@ pub unsafe fn manage_ignore_list(state: &WindowState) {
         buttons: vec![
             button(IDD_REMOVE, "Remove Selected", 120),
             button(IDD_CLEAR, "Clear All", 88),
-            button(IDD_OPEN_FOLDER, "Open State Folder", 130),
+            button(IDD_OPEN_FOLDER, "Open Settings Folder", 130),
         ],
         on_init: Box::new(|d| refresh_ignore_dialog(d)),
         on_command: Box::new(|d, id| match id {
@@ -763,9 +765,9 @@ pub unsafe fn manage_ignore_list(state: &WindowState) {
             }
             IDD_CLEAR => {
                 let count = d.state.ignore_list.borrow().len();
-                let prompt = format!("Remove all {count} path(s) from the ignore list?");
+                let prompt = format!("Show all {count} hidden path(s) again in the next scan?");
                 let state = d.state;
-                if count > 0 && state.confirm("Clear All", &prompt, Tone::Warning, "Remove all") {
+                if count > 0 && state.confirm("Clear All", &prompt, Tone::Warning, "Show all") {
                     save_ignore_list(d, HashSet::new(), count);
                 }
             }
@@ -786,11 +788,11 @@ fn sorted_ignore_list(state: &WindowState) -> Vec<String> {
 unsafe fn save_ignore_list(dialog: &Dialog, list: HashSet<String>, removed: usize) {
     let state = dialog.state;
     if let Err(e) = UserState::save_ignore_lists(&state.ignore_dirs, &list) {
-        return dialog.warn(&format!("Failed to save ignore list: {e}"));
+        return dialog.warn(&format!("The list was not saved: {e}"));
     }
     state.ignore_list.replace(list);
     state.log(&format!(
-        "Removed {removed} path(s) from wgd-ignore.json. Run Scan to show them again."
+        "{removed} path(s) are no longer hidden. Click Scan to see them again."
     ));
     refresh_ignore_dialog(dialog);
 }
@@ -799,7 +801,7 @@ unsafe fn refresh_ignore_dialog(dialog: &Dialog) {
     let state = dialog.state;
     let paths = sorted_ignore_list(state);
     dialog.set_header(&format!(
-        "Ignored paths in wgd-ignore.json: {}\nState folder: {}\nExternal rules: {}",
+        "wgd never lists or deletes these {} path(s). Remove a line to see it again.\nFolder of the settings: {}\nExtra rules: {}",
         paths.len(),
         state.state_dir.display(),
         external_rules_status(state.exe_dir.as_deref(), &state.state_dir)
@@ -865,7 +867,7 @@ unsafe fn save_project_folders(dialog: &Dialog, folders: Vec<PathBuf>) {
         return dialog.warn(&e);
     }
     state.log(&format!(
-        "Project folders: {}. Run Scan to use the new list.",
+        "Project folders: {}. Click Scan to use the new list.",
         folders.len()
     ));
     state.project_folders.replace(folders);
@@ -882,7 +884,7 @@ unsafe fn refresh_project_dialog(dialog: &Dialog) {
         .collect();
     dialog.set_header(
         "Scan searches these folders and all folders inside them for projects.\n\
-         It lists node_modules, .venv, target, and similar folders as Tier 2, never checked by default.\n\
+         It lists node_modules, .venv, target, and similar folders to review. It never selects them by itself.\n\
          Your source code is never a target.",
     );
     dialog.set_list(&folders);
@@ -930,7 +932,7 @@ fn external_rules_status(exe_dir: Option<&Path>, state_dir: &Path) -> String {
         })
         .collect();
     if found.is_empty() {
-        format!("no {EXTERNAL_RULES_FILE} (embedded rules only)")
+        "none".to_string()
     } else {
         found.join("; ")
     }
@@ -943,7 +945,7 @@ pub unsafe fn show_history(state: &WindowState) {
         .clone()
         .fold(0u64, |acc, h| acc.saturating_add(h.total_bytes_freed));
     let header = format!(
-        "Runs: {} ({} live)   Total freed by live runs: {}\nLogs folder: {}",
+        "Cleanups and previews: {} ({} cleanups)   Total freed: {}\nFolder of the logs: {}",
         history.len(),
         live.count(),
         format_bytes(freed),
@@ -971,14 +973,14 @@ pub unsafe fn show_history(state: &WindowState) {
 
 fn history_text(history: &[CleanupHistoryEntry]) -> String {
     if history.is_empty() {
-        return "No cleanup runs are recorded yet.".to_string();
+        return "There was no cleanup yet.".to_string();
     }
     let mut out = String::new();
     for h in history.iter().take(MAX_HISTORY_ENTRIES) {
         out.push_str(&format!(
-            "{}   [{}]   {}\n    {} {} in {} files, {} rule(s); {} locked, {} blocked\n",
+            "{}   [{}]   {}\n    {} {} in {} files, {} item(s); {} in use, {} protected\n",
             h.timestamp.replace('T', " "),
-            if h.dry_run { "Dry Run" } else { "LIVE" },
+            if h.dry_run { "Preview" } else { "Cleanup" },
             if h.is_elevated {
                 "Administrator"
             } else {
@@ -991,6 +993,11 @@ fn history_text(history: &[CleanupHistoryEntry]) -> String {
             group_digits(h.total_skipped_locked),
             group_digits(h.total_skipped_blocked)
         ));
+        if h.total_bytes_recycled > 0 {
+            let verb = if h.dry_run { "Would go" } else { "Moved" };
+            let size = format_bytes(h.total_bytes_recycled);
+            out.push_str(&format!("    {verb} to the Recycle Bin: {size}\n"));
+        }
         for d in &h.drive_deltas {
             let sign = if d.delta_bytes < 0 { '-' } else { '+' };
             out.push_str(&format!(
@@ -1062,7 +1069,7 @@ pub unsafe fn show_wsl_assistant(state: &WindowState) {
             d.set_header("No virtual disk is known yet.");
             d.enable(IDD_SHRINK, false);
             d.set_body(
-                "Run Scan first to detect WSL and Docker virtual disks, or use [Choose .vhdx File].\n\n\
+                "Click Scan first to find WSL and Docker virtual disks, or use [Choose .vhdx File].\n\n\
                  Usual locations:\n\
                  - %LOCALAPPDATA%\\Packages\\<distro package>\\LocalState\\ext4.vhdx\n\
                  - %LOCALAPPDATA%\\wsl\\<id>\\ext4.vhdx\n\
@@ -1155,9 +1162,9 @@ pub unsafe fn show_wsl_assistant(state: &WindowState) {
 
 unsafe fn confirm_shrink(d: &Dialog, distro: &WslDistro) -> bool {
     let mode = if d.state.is_dry_run() {
-        "Dry Run is ON: wgd only shows the steps in the log."
+        "Preview only is on: wgd only shows the steps in the log."
     } else {
-        "Dry Run is OFF: wgd starts now."
+        "Preview only is off: wgd starts now."
     };
     let prompt = format!(
         "Shrink the disk of {}?\n{}\n\n\
@@ -1218,6 +1225,7 @@ mod tests {
             path: PathBuf::from("wgd-log-x.json"),
             timestamp: "2026-01-02T03:04:05".into(),
             dry_run: false,
+            total_bytes_recycled: 0,
             is_elevated: true,
             total_bytes_freed: 2048,
             total_files_deleted: 1500,
@@ -1232,9 +1240,9 @@ mod tests {
             }],
         };
         let text = history_text(&[entry]);
-        assert!(text.contains("2026-01-02 03:04:05   [LIVE]   Administrator"));
-        assert!(text.contains("Freed 2.0 KB in 1,500 files, 2 rule(s); 1 locked, 0 blocked"));
+        assert!(text.contains("2026-01-02 03:04:05   [Cleanup]   Administrator"));
+        assert!(text.contains("Freed 2.0 KB in 1,500 files, 2 item(s); 1 in use, 0 protected"));
         assert!(text.contains(r"C:\ free space -2.0 KB (4.0 KB -> 2.0 KB)"));
-        assert!(history_text(&[]).contains("No cleanup runs"));
+        assert!(history_text(&[]).contains("no cleanup yet"));
     }
 }

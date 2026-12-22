@@ -23,7 +23,8 @@
 #                   "keep_newest" keeps the newest version and deletes older versions.
 #                   "project_builds" searches the target folders for projects and lists their
 #                   build folders (node_modules, .venv, target, ...).
-#   notes           Free text.
+#   summary         One short sentence for the list. Without it, the list shows the start of notes.
+#   notes           All details, as free text.
 #   min_age_hours   Keep files and folders newer than this many hours (default: 0).
 #   enabled         false removes the rule from the list (default: true).
 

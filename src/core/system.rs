@@ -311,12 +311,14 @@ pub struct UiSettings {
     /// Window size at 96 DPI.
     pub window_size: Option<(i32, i32)>,
     pub maximized: bool,
-    pub sort_column: Option<usize>,
+    /// Title of the column. A number in `sort_column` of older versions is ignored.
+    pub sort_by: Option<String>,
     pub sort_ascending: bool,
     pub show_empty: bool,
     /// Search folders for project build folders.
     pub project_folders: Vec<PathBuf>,
     pub show_log: bool,
+    pub show_folders: bool,
     /// Ask GitHub for a new version when the window opens, at most once a day.
     pub check_updates: bool,
     /// Unix time in seconds of the last automatic check, also if it failed.
@@ -329,11 +331,12 @@ impl Default for UiSettings {
             dark: None,
             window_size: None,
             maximized: false,
-            sort_column: None,
+            sort_by: None,
             sort_ascending: false,
             show_empty: false,
             project_folders: Vec::new(),
             show_log: false,
+            show_folders: false,
             check_updates: true,
             last_update_check: 0,
         }
@@ -512,13 +515,15 @@ impl UserState {
 
         let mut txt = String::new();
         txt.push_str(&format!(
-            "windows-gunk-decimator (wgd) Cleanup Report\nTimestamp: {}\nElevated: {}\nDry Run: {}\nTotal Freed: {} bytes\nFiles Deleted: {}\nDirs Deleted: {}\nSkipped Locked: {}\nSkipped Blocked: {}\n\n",
+            "windows-gunk-decimator (wgd) Cleanup Report\nTimestamp: {}\nElevated: {}\nDry Run: {}\nTotal Freed: {} bytes\nFiles Deleted: {}\nDirs Deleted: {}\nMoved to Recycle Bin: {} bytes\nFiles in Recycle Bin: {}\nSkipped Locked: {}\nSkipped Blocked: {}\n\n",
             report.timestamp,
             report.is_elevated,
             report.dry_run,
             report.total_bytes_freed,
             report.total_files_deleted,
             report.total_dirs_deleted,
+            report.total_bytes_recycled,
+            report.total_files_recycled,
             report.total_skipped_locked,
             report.total_skipped_blocked
         ));
@@ -530,17 +535,21 @@ impl UserState {
         }
         for r in &report.results {
             txt.push_str(&format!(
-                "[{}] {} | freed={} bytes | files={} | dirs={} | locked={} | blocked={}\n",
+                "[{}] {} | freed={} bytes | files={} | dirs={} | recycled={} bytes | locked={} | blocked={}\n",
                 r.rule_id,
                 r.name,
                 r.bytes_freed,
                 r.files_deleted,
                 r.dirs_deleted,
+                r.bytes_recycled,
                 r.skipped_locked,
                 r.skipped_blocked
             ));
             for err in &r.errors {
                 txt.push_str(&format!("  ! {err}\n"));
+            }
+            for entry in &r.recycled {
+                txt.push_str(&format!("  In the Recycle Bin: {}\n", entry.from.display()));
             }
         }
         std::fs::write(&txt_path, txt)

@@ -8,6 +8,7 @@ pub mod http;
 pub mod opt_in;
 pub mod personal_rule;
 pub mod projects;
+pub mod recycle;
 pub mod resolvers;
 pub mod rules;
 pub mod system;

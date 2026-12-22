@@ -170,11 +170,12 @@ pub unsafe fn install(target: HWND, style: HeaderStyle, background: fn(&Palette)
     register_class();
     let parent = GetParent(target);
     let class = to_wide(BAR_CLASS);
+    let name = to_wide("Scroll bar");
     let bars = [true, false].map(|vertical| {
         let hwnd = CreateWindowExW(
             0,
             class.as_ptr(),
-            null(),
+            name.as_ptr(),
             WS_CHILD | WS_CLIPSIBLINGS,
             0,
             0,

@@ -55,6 +55,7 @@ pub fn draft_personal_rule(
         process_check: Vec::new(),
         service_hook: Vec::new(),
         resolver: ResolverKind::GlobPath,
+        summary: "Your own rule: everything inside this folder.".to_string(),
         notes: "Personal rule. Deletes everything inside this folder and keeps the folder."
             .to_string(),
         min_age_hours: 0,

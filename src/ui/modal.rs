@@ -145,7 +145,7 @@ impl WindowState {
             )
         };
         let focus_before = GetFocus();
-        let dim = create(LAYER_CLASS, "", 0, 0, null());
+        let dim = create(LAYER_CLASS, "Rest of the window", 0, 0, null());
         let window = create(class, title, WS_EX_CONTROLPARENT, WS_CLIPCHILDREN, data);
         if dim.is_null() || window.is_null() {
             DestroyWindow(dim);

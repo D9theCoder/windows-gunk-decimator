@@ -26,10 +26,10 @@ use super::modal::{self, title_font, CardPlace, WM_CARD_PLACE, WM_OUTSIDE_CLICK}
 use super::theme::Palette;
 use super::win::{create_control, load_system_dll, place, scale, set_text};
 use super::{
-    scroll, View, WindowState, IDC_ACTIVITY, IDC_BTN_ADMIN, IDC_BTN_CANCEL, IDC_BTN_CLEAN,
-    IDC_BTN_LOG, IDC_BTN_MAP_UP, IDC_BTN_RADAR, IDC_BTN_SCAN, IDC_BTN_SELECT, IDC_CHK_DRY_RUN,
-    IDC_CMB_FILTER, IDC_CMB_RADAR, IDC_EDT_FILTER, IDC_LISTVIEW, IDC_LOG, IDC_MAP, IDC_SUMMARY,
-    IDC_TREE, IDC_TREE_HEADER, IDC_VIEW_CLEAN, IDC_VIEW_MAP,
+    create_name, scroll, View, WindowState, IDC_ACTIVITY, IDC_BTN_ADMIN, IDC_BTN_CANCEL,
+    IDC_BTN_CLEAN, IDC_BTN_LOG, IDC_BTN_MAP_UP, IDC_BTN_RADAR, IDC_BTN_SCAN, IDC_BTN_SELECT,
+    IDC_CHK_DRY_RUN, IDC_CMB_FILTER, IDC_CMB_RADAR, IDC_EDT_FILTER, IDC_LISTVIEW, IDC_LOG, IDC_MAP,
+    IDC_SUMMARY, IDC_TREE, IDC_TREE_HEADER, IDC_VIEW_CLEAN, IDC_VIEW_MAP,
 };
 
 // The bindings have no `Richedit.h`.
@@ -119,13 +119,14 @@ const STOPS: [Stop; 21] = [
         target: Controls(&[IDC_LISTVIEW]),
         view: View::Clean,
         parts: &[
-            Text("The list is empty until the first scan. After the scan, each row is one group of files that belong together."),
-            Item("Check mark", "Only rows with a check mark are cleaned. The safe rows already have one. Click the box to change it."),
-            Item("Tier 1, green", "Safe. Windows or the app makes these files again when it needs them."),
-            Item("Tier 2, yellow", "Look at the name first. You decide if the files can go."),
-            Item("Size", "How much space the row uses. A longer bar means more space."),
-            Item("Status and notes", "Tells you if something is special, for example an app that is still open."),
-            Text("Click the name of a column to sort the list. Right-click a row to open its folder or to hide the row in the future."),
+            Text("The list is empty until the first scan. After the scan, you see a few groups, for example Browsers or Games. Click a group to see the items inside it."),
+            Item("Check mark", "Only items with a check mark are cleaned. The safe items already have one. Click the box to change it."),
+            Item("Safe, green", "Windows or the app makes these files again when it needs them."),
+            Item("Review, yellow", "Read what it is first. You decide if the files can go."),
+            Item("Box of a group", "Selects all safe items in the group. You select each item to review yourself."),
+            Item("Size", "How much space it uses. A longer bar means more space."),
+            Item("What it is", "One sentence about the item. It also tells you if an app is still open."),
+            Text("Right-click an item to open its folder or to hide the item in the future."),
         ],
     },
     Stop {
@@ -133,20 +134,21 @@ const STOPS: [Stop; 21] = [
         target: Controls(&[IDC_BTN_CLEAN]),
         view: View::Clean,
         parts: &[
-            Text("This button works on all rows with a check mark. Its name tells you what it does now."),
-            Item("Preview cleanup", "You see this name when Dry run is on. wgd shows how much space you would get. It deletes nothing."),
-            Item("Clean selected", "You see this name when Dry run is off. wgd asks you one more time, and then it deletes the files."),
-            Careful("Deleted files do not go to the Recycle Bin, and you cannot get them back. If you are not sure about a row, remove its check mark."),
+            Text("This button works on all items with a check mark. Its name tells you what it does now."),
+            Item("Preview cleanup", "You see this name when Preview only is on. wgd shows how much space you would get. It deletes nothing."),
+            Item("Clean selected", "You see this name when Preview only is off. wgd asks you one more time, and then it starts."),
+            Safe("Items to review go to the Recycle Bin. You can get them back with Undo Last Cleanup in the Tools menu."),
+            Careful("Safe items are deleted directly, because Windows or the apps make them again. If you are not sure about an item, remove its check mark."),
         ],
     },
     Stop {
-        title: "The Dry run switch",
+        title: "The Preview only switch",
         target: Controls(&[IDC_CHK_DRY_RUN]),
         view: View::Clean,
         parts: &[
-            Text("Dry run is a rehearsal. With the switch on, wgd only shows what it would do."),
+            Text("With the switch on, wgd only shows what it would do."),
             Text("Turn it off when you really want to delete the files."),
-            Safe("Dry run is on each time you open wgd."),
+            Safe("Preview only is on each time you open wgd."),
         ],
     },
     Stop {
@@ -155,17 +157,17 @@ const STOPS: [Stop; 21] = [
         view: View::Clean,
         parts: &[
             Text("Each long bar is one of your drives. After a scan, the colored end shows the part that wgd can clean."),
-            Text("The second bar shows this part larger, with one block for each kind of file. Click a block to see only those rows in the list. Click it again to see everything."),
+            Text("The second bar shows this part larger, with one block for each group. Click a block to see only this group in the list. Click it again to see everything."),
         ],
     },
     Stop {
-        title: "Find a row",
+        title: "Find an item",
         target: Controls(&[IDC_EDT_FILTER, IDC_CMB_FILTER]),
         view: View::Clean,
         parts: &[
-            Item("Search box", "Type a word, for example chrome, to see only the rows with this word."),
-            Item("List next to it", "Shows only one kind of row, for example only the safe ones."),
-            Text("Hidden rows keep their check marks. wgd tells you before a cleanup if hidden rows are included."),
+            Item("Search box", "Type a word, for example chrome, to see only the items with this word."),
+            Item("List next to it", "Shows only one kind of item, for example only the safe ones."),
+            Text("Items that you do not see keep their check marks. wgd tells you before a cleanup if they are included."),
         ],
     },
     Stop {
@@ -173,16 +175,16 @@ const STOPS: [Stop; 21] = [
         target: Controls(&[IDC_BTN_SELECT]),
         view: View::Clean,
         parts: &[
-            Text("Changes many check marks with one click. You can check all safe rows, remove all check marks, or hide the current row in all later scans."),
+            Text("Changes many check marks with one click. You can select all safe items, remove all check marks, or hide the current item in all later scans."),
         ],
     },
     Stop {
-        title: "What is inside a row",
+        title: "The folder panel",
         target: Controls(&[IDC_TREE, IDC_TREE_HEADER]),
         view: View::Clean,
         parts: &[
-            Text("Click a row in the list, and this part shows the folders inside it with their sizes. It is only for information."),
-            Text("In a small window this part is hidden. Use Folder Panel in the View menu to show it."),
+            Text("Do you want to know what is inside an item? Click Folder Panel in the View menu. A new part opens on the right of the list."),
+            Text("Then click an item in the list, and the panel shows the folders inside it with their sizes. It is only for information."),
         ],
     },
     Stop {
@@ -199,7 +201,7 @@ const STOPS: [Stop; 21] = [
         target: Controls(&[IDC_BTN_ADMIN]),
         view: View::Clean,
         parts: &[
-            Text("A few files belong to Windows, and only an administrator can delete them. The list tells you which rows need this."),
+            Text("A few files belong to Windows, and only an administrator can delete them. The list tells you which items need this."),
             Text("Click this button to open wgd again with these rights. Windows asks you to allow it. For a normal cleanup you do not need it."),
         ],
     },
@@ -242,12 +244,12 @@ const STOPS: [Stop; 21] = [
         view: View::Clean,
         parts: &[
             Item("Scan", "The same as the Scan button."),
-            Item("Clean Selected", "The same as the button at the top right. With Dry run on, it is only a preview."),
-            Item("Measure Disk Map (Radar)", "The same as Measure on the Disk map page."),
+            Item("Clean Selected", "The same as the button at the top right. With Preview only on, it is only a preview."),
+            Item("Measure Disk Map", "The same as Measure on the Disk map page."),
             Item("Stop Current Operation", "Stops what wgd is doing now. The Esc key does the same."),
-            Item("Import & Audit Rule Pack", "For advanced users. Adds a file with more cleaning rules. wgd checks it first and refuses rules that touch protected folders."),
-            Item("Create Personal Rule", "Teaches wgd to clean one folder that you choose. Each later scan then lists this folder."),
-            Careful("A personal rule deletes everything in its folder. Never choose a folder with your photos or documents."),
+            Item("Import Rules", "For advanced users. Adds a file with more cleaning rules. wgd checks it first and refuses rules that touch protected folders."),
+            Item("Add My Own Folder", "You choose a folder that is not in the list. Each later scan then lists it, and you can clean it."),
+            Careful("A cleanup removes everything in this folder. Never choose a folder with your photos or documents."),
             Item("Restart as Admin", "The same as the button at the bottom right."),
             Item("Exit", "Closes wgd."),
         ],
@@ -258,9 +260,9 @@ const STOPS: [Stop; 21] = [
         view: View::Clean,
         parts: &[
             Text("These items change many check marks at once. They delete nothing."),
-            Item("All Tier 1 Items", "Checks all safe rows and removes all other check marks. This is the best choice for most people."),
+            Item("All Safe Items", "Selects all safe items and removes all other check marks. This is the best choice for most people."),
             Item("Nothing", "Removes all check marks."),
-            Item("Ignore the Current Row", "Hides the row that you clicked, now and in all later scans. You can undo this in the Tools menu."),
+            Item("Hide the Current Item", "Hides the item that you clicked, now and in all later scans. You can show it again with Hidden Items in the Tools menu."),
         ],
     },
     Stop {
@@ -268,14 +270,15 @@ const STOPS: [Stop; 21] = [
         target: Menu(2),
         view: View::Clean,
         parts: &[
-            Item("Ignore List & Overrides", "Shows everything that you told wgd to hide. Remove a line, and the next scan shows it again."),
+            Item("Undo Last Cleanup", "Puts the items to review from the last cleanup back to their old places. It works until you empty the Recycle Bin."),
+            Item("Hidden Items", "Shows everything that you told wgd to hide. Remove a line, and the next scan shows it again."),
             Item("Project Folders", "For people who write software. Choose where your projects are, and wgd finds large build folders in them. It never touches your own code."),
             Item("Cleanup History", "Shows each earlier cleanup, and how much space you got back."),
             Heading("Only for Linux on Windows (WSL)"),
             Text("If you do not know what WSL is, you do not need the next two items."),
             Item("Shrink WSL Disk", "Linux keeps its files in one large file that never gets smaller by itself. This tool makes it smaller and keeps your Linux files."),
             Careful("This stops all Linux windows and Docker. Save your work in them first."),
-            Item("Opt-In WSL Cache Cleanup", "Deletes temporary files inside Linux. wgd asks you first."),
+            Item("Clean WSL Caches", "Deletes temporary files inside Linux. wgd asks you first."),
         ],
     },
     Stop {
@@ -286,7 +289,7 @@ const STOPS: [Stop; 21] = [
             Text("This menu changes only what you see."),
             Item("Clean Up", "Shows the page with the list."),
             Item("Disk Map", "Shows the picture of your disk."),
-            Item("Folder Panel", "Shows or hides the part on the right of the list."),
+            Item("Folder Panel", "Shows or hides a part on the right of the list. It shows the folders inside the current item."),
             Item("Log", "Shows or hides the diary at the bottom."),
             Item("Show Empty Items", "Also lists places where the scan found nothing to clean."),
             Item("Theme of Windows", "Uses light or dark colors, the same as Windows."),
@@ -303,7 +306,7 @@ const STOPS: [Stop; 21] = [
             Item("Tutorial", "Starts this tour again. The F1 key does the same."),
             Item("Check for Updates", "Looks for a newer wgd now. wgd asks you before it installs anything."),
             Item("Check Automatically Each Day", "With a check mark, wgd looks for a newer version at most once a day. A small button at the bottom tells you if there is one."),
-            Item("Audit Embedded Rules", "For advanced users. Checks that the built-in rules do not touch protected folders."),
+            Item("Check the Built-in Rules", "For advanced users. Checks that the built-in rules do not touch protected folders."),
             Item("About wgd", "Shows the version, and the folder where wgd keeps its settings."),
         ],
     },
@@ -315,10 +318,11 @@ const STOPS: [Stop; 21] = [
             Heading("During a cleanup"),
             Text("A cleanup takes from a few seconds to some minutes. Close your browser and other apps first, because wgd skips files that are in use."),
             Heading("After a cleanup"),
+            Item("Some files are in the Recycle Bin", "These are the items to review. Use your PC for some days. If nothing is missing, empty the Recycle Bin to get this space too."),
             Item("You have more free space", "The top of the window shows how much. It can be a little less than in the preview, because some files were in use."),
             Item("Some apps start slowly once", "They make their helper files again. The next start is normal."),
-            Item("Games can stutter at first", "Only if you cleaned a graphics cache (shader cache). It goes away after a short time."),
-            Item("You are still signed in", "Normal cleanups do not touch your logins. Only the yellow item Reset App Data signs you out of an app, and wgd warns you before."),
+            Item("Games can stutter at first", "Only if you cleaned a graphics cache. It goes away after a short time."),
+            Item("You are still signed in", "Normal cleanups do not touch your logins. Only the yellow items with the name Reset App Data sign you out, and wgd tells you before."),
             Heading("How often?"),
             Text("Once a month is enough for most people. The files come back with time, and that is normal."),
         ],
@@ -328,9 +332,10 @@ const STOPS: [Stop; 21] = [
         target: Window,
         view: View::Clean,
         parts: &[
-            Item("Can wgd break Windows?", "The important parts of Windows are protected, and you cannot turn this off. Green rows are safe. For yellow rows, read the notes first."),
-            Item("A row says locked. What now?", "An app is using those files. Close the app and clean again, or leave it. Nothing is wrong."),
-            Item("I cannot check a row", "The row is only for information. Double-click it to open its folder."),
+            Item("Can wgd break Windows?", "The important parts of Windows are protected, and you cannot turn this off. Green items are safe. For yellow items, read what they are first."),
+            Item("I cleaned something that I need", "Open the Tools menu and click Undo Last Cleanup. This works for the yellow items."),
+            Item("Some files were in use. What now?", "Close the app and clean again, or leave it. Nothing is wrong."),
+            Item("I cannot select an item", "The item is only for information. Double-click it to open its folder."),
             Item("Does wgd send my data anywhere?", "No. wgd only asks GitHub if there is a new version. You can turn this off in the Help menu."),
             Item("How do I remove wgd?", "Close it, and then delete wgd.exe and the files next to it that start with wgd-. wgd does not run in the background."),
             Heading("Keys that save time"),
@@ -505,6 +510,7 @@ impl Tour<'_> {
         let base = WS_CHILD | WS_VISIBLE | WS_TABSTOP;
         let style = (ES_MULTILINE | ES_READONLY) as u32 | ES_DISABLENOSCROLL;
         let style = base | WS_VSCROLL | style;
+        create_name(hwnd, "Explanation");
         let text = create_control("RichEdit50W", "", style, hwnd, IDD_TEXT, font);
         let style = HeaderStyle {
             gfx: &self.state.gfx,

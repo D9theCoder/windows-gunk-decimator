@@ -63,6 +63,10 @@ pub struct Rule {
     pub service_hook: Vec<String>,
     #[serde(default)]
     pub resolver: ResolverKind,
+    /// One short sentence for people without technical knowledge. The list shows it.
+    #[serde(default)]
+    pub summary: String,
+    /// All details.
     #[serde(default)]
     pub notes: String,
     /// Keep files and folders that were created or modified in the last hours.
@@ -70,6 +74,17 @@ pub struct Rule {
     pub min_age_hours: u32,
     #[serde(default = "default_true")]
     pub enabled: bool,
+}
+
+impl Rule {
+    /// Rule packs of other people often have only notes.
+    pub fn plain_summary(&self) -> String {
+        if !self.summary.is_empty() {
+            return self.summary.clone();
+        }
+        let end = self.notes.find(". ").map_or(self.notes.len(), |i| i + 1);
+        self.notes[..end].to_string()
+    }
 }
 
 fn default_tier() -> u8 {

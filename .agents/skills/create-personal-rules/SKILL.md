@@ -53,6 +53,7 @@ tier = 2
 category = "Custom"
 targets = ['%LOCALAPPDATA%\ExampleApp\models']
 process_check = ["example.exe"]
+summary = "Downloaded files. The app downloads them again."
 notes = "The app downloads the models again (about 700 MB)."
 ```
 
@@ -76,9 +77,9 @@ notes = "The app downloads the models again (about 700 MB)."
 Report each rule with its folder, size, owner, and what the user loses. Also list the large folders
 that you rejected, and why. Then tell the user how to use the pack:
 
-1. **File > Import & Audit Rule Pack...** installs it in `wgd-rules.toml`. Install it yourself only if
+1. **File > Import Rules...** installs it in `wgd-rules.toml`. Install it yourself only if
    the user asks.
 2. **Scan** shows the new rules. They stay unchecked until the user selects them.
 
-For one folder that the user already knows, the app can do this without a file: right-click a Radar
-result or a box in the Disk map, or use **File > Create Personal Rule...**.
+For one folder that the user already knows, the app can do this without a file: right-click a large
+folder in the list or a box in the Disk map, or use **File > Add My Own Folder...**.

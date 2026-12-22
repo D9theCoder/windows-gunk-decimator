@@ -41,7 +41,7 @@
 | Method / Crate | Mechanism | Pros | Cons / Trade-offs | Verdict |
 | :--- | :--- | :--- | :--- | :--- |
 | `std::fs::remove_dir_all` | Sequential delete | Zero deps | Slow on large trees; lacks per-entry blocklist hooks, locked-file skip-and-continue accounting, and explicit `\\?\` reserved-name guarantee | Rejected |
-| Shell API (`SHFileOperationW` / `IFileOperation`) | Explorer/Recycle Bin COM pipeline | Familiar UI integration | Very slow; fills Recycle Bin; heavy COM overhead | Rejected |
+| Shell API (`SHFileOperationW` / `IFileOperation`) | Explorer/Recycle Bin COM pipeline | Familiar UI integration | Very slow; fills Recycle Bin; heavy COM overhead | Rejected for safe items. **Adopted for tier 2 items**, so that the user can undo them |
 | `remove_dir_all` crate (`1.0.0`, `parallel` feature) | Parallel traversal + read-only clearing + Windows lock mitigations | Fast drop-in replacement | Opaque recursion; cannot enforce our Hard Blocklist per child entry or accumulate locked-file counts/bytes cleanly | Referenced for design, replaced by custom engine |
 | **Custom Parallel Win32 Deleter (`\\?\` + `FileDispositionInfoEx` + fallback)** | Extended-length UTF-16 paths (`\\?\...`) + `CreateFileW(DELETE)` + `SetFileInformationByHandle(FileDispositionInfoEx)` with `FILE_DISPOSITION_FLAG_DELETE \| FILE_DISPOSITION_FLAG_POSIX_SEMANTICS \| FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE` + parallel leaf deletion via `rayon` | Immediate namespace unlink (POSIX semantics, Win10 1607+ NTFS); skips separate read-only attribute clear syscall; deletes reserved names (`NUL`, `CON`, `AUX`) & >260 char paths; graceful fallback to `SetFileAttributesW` + `DeleteFileW`/`RemoveDirectoryW` on FAT32/exFAT/SMB; per-entry blocklist & locked-file accounting | Requires careful Win32 handle management | **Adopted (Phase 1 engine)** |
 
@@ -113,10 +113,11 @@ Both `windows-sys` and `windows` are official crates from `microsoft/windows-rs`
 | `src/core/disk_map.rs` | Size tree of one folder for the Disk map, and the Radar results from it (Win32 and `$MFT`) |
 | `src/core/engine.rs` | Scan and cleanup orchestration |
 | `src/core/fs_win32.rs` | Directory enumeration, measurement, deletion |
+| `src/core/recycle.rs` | Moves tier 2 items to the Recycle Bin and back; the only code that uses `IFileOperation`. It checks the free space of the bin first |
 | `src/core/system.rs` | Process list, `ServiceGuard`, ignore list, cleanup logs |
 | `src/core/wsl.rs` | Opt-in WSL cache cleanup behind the `WslExecutor` trait |
 | `src/core/wsl_disk.rs` | Compacts the disk of a registered WSL distro in place (`fstrim`, `wsl --shutdown`, `CompactVirtualDisk`); the only code that changes a `.vhdx` file |
-| `src/core/personal_rule.rs` | Drafts a Tier 2 rule for one folder and checks what the folder holds |
+| `src/core/personal_rule.rs` | Drafts a tier 2 rule for one folder and checks what the folder holds |
 | `src/core/projects.rs` | Project finder: build folders with a manifest, and the idle time of each project |
 | `src/core/opt_in.rs` | Opt-in deletion of WebView2 profiles and orphaned VS Code workspaces; the only code that may relax the browser-data rules, for one verified folder |
 | `src/core/diagnostics.rs` | Tree inspector, Restart Manager lock owners, drive space, history, rule audit, WSL repack guide |
@@ -125,7 +126,8 @@ Both `windows-sys` and `windows` are official crates from `microsoft/windows-rs`
 | `src/ui/mod.rs` | Main window, worker thread events, commands |
 | `src/ui/gfx.rs` | Drawing primitives and type scale: Direct2D and DirectWrite, with a GDI fallback |
 | `src/ui/theme.rs` | Colors (light, dark, contrast themes), Mica header, dark mode |
-| `src/ui/summary.rs` | Header picture: what can be cleaned, drives, categories |
+| `src/ui/summary.rs` | Header picture: what can be cleaned, drives, groups |
+| `src/ui/groups.rs` | Plain groups of the list instead of the categories of the rules, and what their check boxes do |
 | `src/ui/{map,treemap}.rs` | Disk map window and its layout |
 | `src/ui/access.rs` | UI Automation elements for the boxes of the Disk map |
 | `src/ui/updater.rs` | Update notice, dialog, and installation |
@@ -133,7 +135,7 @@ Both `windows-sys` and `windows` are official crates from `microsoft/windows-rs`
 | `src/ui/tour.rs` | Tutorial: a tour that marks each control and explains it. A test fails if a menu item has no explanation |
 | `src/ui/{scroll,dropdown}.rs` | Thin scroll bars over the native ones, and the look of combo boxes and list boxes |
 | `src/ui/{custom_draw,dialogs,tree,win}.rs` | Drawing of buttons and list rows, dialogs with one large body, folder panel, Win32 helpers |
-| `src/ui/tests.rs`, `tests/core_tests.rs` | UI tests and core tests on temporary fixtures |
+| `src/ui/tests.rs`, `tests/core_tests.rs` | UI tests (with and without Direct2D) and core tests on temporary fixtures |
 | `rules/default_rules.toml` | Embedded rule bank |
 | `build.rs`, `app.manifest`, `wgd.rc`, `assets/wgd.ico` | Application manifest, icon, and the linker flag that loads DLLs only from the system folder |
 | `.github/workflows/{ci,release}.yml`, `.github/scripts/` | CI checks, and a release for each push to `main` |
@@ -162,6 +164,7 @@ requires_admin = true
 process_check = []
 service_hook = ["wuauserv", "bits"]
 resolver = "glob_path"        # "glob_path" | "keep_newest" | "signature_discovery" | "wsl_report" | "project_builds"
+summary = "Old update files. Windows downloads what it needs."   # one plain sentence for the list
 notes = "Stops Windows Update & BITS briefly, clears downloaded update cache, restarts services."
 ```
 
@@ -174,7 +177,7 @@ notes = "Stops Windows Update & BITS briefly, clears downloaded update cache, re
   - `CachedExtensionVSIXs`, `CachedData`, `Crashpad`
   - Chromium/Electron cache subdirs: `Cache`, `Code Cache`, `GPUCache`, `Service Worker\CacheStorage` (never `Cookies`, `Database`, `IndexedDB`, `Local Storage`, `Sessions`, or logins).
   - Deduplicated against already-covered Rule Bank targets.
-- `project_builds`: Searches `targets` (depth 8) for projects and lists build folders whose manifest is next to them, one Tier 2 row per project with its idle time. Drive roots, the user profile, and program folders are refused as targets.
+- `project_builds`: Searches `targets` (depth 8) for projects and lists build folders whose manifest is next to them, one tier 2 row per project with its idle time. Drive roots, the user profile, and program folders are refused as targets.
 - `wsl_report`: Read-only inspection of `ext4.vhdx` / `docker_data.vhdx` disk file sizes (and optional opt-in WSL cache commands via `wsl.exe` / `wsl -u root --`: npm/npx, `uv`, T3 logs, `journalctl --vacuum-size=50M`, `apt clean`). Never deletes `.vhdx`. Only **Tools > Shrink WSL Disk** compacts one, after a confirmation.
 
 ### 4.2 User State (Minimal)
@@ -228,6 +231,7 @@ Enforced in `src/core/blocklist.rs` at **both** resolution time and right before
    - Deleter never descends into junctions/symlinks; if a reparse point is a child inside a targeted directory, only the link entry itself is unlinked (`RemoveDirectoryW` for dir reparse points / `DeleteFileW` for file reparse points), leaving the link target untouched.
 3. **Locked Files & Access Denied:**
    - `ERROR_SHARING_VIOLATION` (32), `ERROR_LOCK_VIOLATION` (33), `ERROR_ACCESS_DENIED` (5), etc. never abort a batch. Failures are counted (`skipped_locked`, `errors`) and bounded samples are logged.
+   - **Recycle Bin (tier 2):** the walk with excludes, minimum age, and Hard Blocklist runs first. A folder moves as one entry if all of it may go; otherwise its content moves entry by entry. If a file inside is open, Windows refuses the move and the entry stays complete. Windows permanently deletes an entry that is larger than the bin, without a question, so `recycle.rs` compares the size with the free space of the bin before each move. The cleanup log keeps the old and new place of each entry for the undo.
 4. **Elevation (`asInvoker` + UAC Relaunch + Profile Safety):**
    - Manifest sets `asInvoker` + Common Controls v6 + PerMonitorV2 DPI awareness.
    - Standard launch enables instant, friction-free read-only scanning and safe Tier 1 user-profile cleanup.
@@ -238,7 +242,7 @@ Enforced in `src/core/blocklist.rs` at **both** resolution time and right before
    - Before stopping a service, queries its initial state; only services that were `SERVICE_RUNNING` are stopped and subsequently restarted.
    - Because `panic = "abort"` bypasses `Drop` on panic, cleanup operations return `Result` cleanly and invoke `restore()` explicitly on both success and error paths (with `Drop` as secondary defense for early returns).
 6. **Process Check:**
-   - Uses `CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS)` to detect running processes listed in a rule's `process_check` (e.g. `chrome.exe`, `brave.exe`, `Code.exe`). Warns in the Status column and allows skipping locked browser/app caches gracefully.
+   - Uses `CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS)` to detect running processes listed in a rule's `process_check` (e.g. `chrome.exe`, `brave.exe`, `Code.exe`). Warns in the list and allows skipping locked browser/app caches gracefully.
 
 ---
 
@@ -250,19 +254,20 @@ Enforced in `src/core/blocklist.rs` at **both** resolution time and right before
 +----------------------------------------------------------------------------------+
 | wgd - user                                                               _ [] X  |
 | File   Select   Tools   View   Help                                              |
-| Clean up   Disk map                      (o) Dry run  [Scan]  [Preview cleanup]  |
+| Clean up   Disk map                      (o) Preview only [Scan] [Preview ..]  |
 | 14.7 GB safe to clean   12.6 GB to review first      Selected: 14.7 GB in 86 ... |
 | C: 141 GB free of 475 GB, 155 GB after a cleanup   D: 305 GB free of 873 GB      |
 | [##################::==.........]   [########################...............]    |
 |                    /   \____________________________________________             |
-| [ Dev                     | GPU       | AI     | User  | 8 others    ]           |
+| [ Developer tools         | Games         | Apps      | Windows     ]           |
 +----------------------------------------------------------------------------------+
-| [Filter by name, category...] [All        v]   [Select v] | Folders: npm Cache   |
-| [x] Name                  Tier 1  System   =      28 MB   | v _cacache   410 MB  |
-| [x] Gradle Build Cache    Tier 1  Dev      =====  5.5 GB  |   > content  390 MB  |
-| [ ] NVIDIA Shader Caches  Tier 2  GPU      ===    3.7 GB  |                      |
+| [Search by name or folder]  [Show everything v]                       [Select v] |
+| [x] > Browsers  5 items, 5 selected   Safe    ==    1.9 GB  Saved copies of web.. |
+| [x] v Games  9 items, 6 selected      Mixed   ====  4.1 GB  Files of game launc.. |
+| [x]       Steam Web Cache             Safe    =     0.4 GB  Copies of the store.. |
+| [ ]       NVIDIA Graphics Cache       Review  ===   3.7 GB  Games can stutter f.. |
 +----------------------------------------------------------------------------------+
-| ^ Log   113 of 123 items shown     [Update to x.y.z]  Restart as Admin  Blocklist |
+| ^ Log   113 of 123 items shown     [Update to x.y.z]  Restart as Admin  Protected |
 +----------------------------------------------------------------------------------+
 ```
 
@@ -279,8 +284,8 @@ Enforced in `src/core/blocklist.rs` at **both** resolution time and right before
 | # Safe to clean  # Review first  / Protected  # Other folders     (details)      |
 ```
 
-- **Two colors have one meaning in the full window:** green (verdigris) is Tier 1, and brass is Tier 2. Red is not used, because nothing in the list is an error.
-- **Summary:** all drives have one scale. The part that rules can clean is a thin slice, so a lens opens it into a second bar with one segment for each category. It opens once after a scan. After a cleanup, the freed part moves into the free space.
+- **Two colors have one meaning in the full window:** green (verdigris) is safe (tier 1), and brass is to review (tier 2). The window never shows the word "tier". Red is not used, because nothing in the list is an error.
+- **Summary:** all drives have one scale. The part that rules can clean is a thin slice, so a lens opens it into a second bar with one segment for each group. It opens once after a scan. After a cleanup, the freed part moves into the free space.
 - **Disk map:** each top folder has its own hue (blue, violet, rose), and each level inside has a stronger tone. A strip at the bottom shows how much of a folder the rules can clean. While a measurement runs, the map grows, but it shows no cleanable parts, because they need the final sizes.
 - **Shared files:** if two rules cover the same files, the totals count them once, for the rule with the lower tier.
 - **Type:** Bahnschrift for measurements and map names, the Windows UI font for words, and Segoe Fluent Icons (Segoe MDL2 Assets on Windows 10).

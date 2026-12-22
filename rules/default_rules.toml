@@ -10,7 +10,7 @@
 
 [[rules]]
 id = "windows-user-temp"
-name = "Windows & User Temp"
+name = "Temporary Files"
 tier = 1
 category = "System"
 targets = [
@@ -24,11 +24,12 @@ process_check = []
 service_hook = []
 resolver = "glob_path"
 min_age_hours = 24
+summary = "Left behind by Windows and apps. Older than one day."
 notes = "Temporary files older than 24 hours, so that running installers keep theirs. Locked in-use files are skipped automatically."
 
 [[rules]]
 id = "explorer-thumbcache"
-name = "Explorer Thumbnail Cache"
+name = "Picture Previews"
 tier = 1
 category = "System"
 targets = [
@@ -39,6 +40,7 @@ requires_admin = false
 process_check = []
 service_hook = []
 resolver = "glob_path"
+summary = "Small previews of your pictures. The pictures stay."
 notes = "Cached Explorer thumbnail databases. Rebuilt automatically as folders are viewed."
 
 [[rules]]
@@ -57,11 +59,12 @@ requires_admin = false
 process_check = []
 service_hook = []
 resolver = "glob_path"
+summary = "Old activity logs. Your OneDrive files stay."
 notes = "OneDrive diagnostic logs only. ListSync and synced user files are strictly protected."
 
 [[rules]]
 id = "windows-update-download"
-name = "Windows Update Download Cache"
+name = "Windows Update Downloads"
 tier = 1
 category = "System"
 targets = [
@@ -72,6 +75,7 @@ requires_admin = true
 process_check = []
 service_hook = ["wuauserv", "bits"]
 resolver = "glob_path"
+summary = "Old update files. Windows downloads what it needs."
 notes = "Stops Windows Update (wuauserv) and BITS briefly, clears downloaded update cache, and restarts services."
 
 # --- Shallow Signature Discovery (AppData & MSIX EBWebView) ---
@@ -89,11 +93,12 @@ requires_admin = true
 process_check = []
 service_hook = []
 resolver = "glob_path"
+summary = "Old logs of Windows Update."
 notes = "Trace logs of the Windows Update orchestrator."
 
 [[rules]]
 id = "app-crash-dumps"
-name = "App Crash Dumps"
+name = "Crash Reports"
 tier = 1
 category = "System"
 targets = [
@@ -104,11 +109,12 @@ requires_admin = false
 process_check = []
 service_hook = []
 resolver = "glob_path"
+summary = "Reports of apps that crashed. You do not need them."
 notes = "Memory dumps of crashed programs. Keep them only if you still debug a crash."
 
 [[rules]]
 id = "signature-discovery"
-name = "App & Updater Cache Discovery"
+name = "Caches of Other Apps"
 tier = 1
 category = "Discovery"
 targets = [
@@ -121,13 +127,14 @@ requires_admin = false
 process_check = []
 service_hook = []
 resolver = "signature_discovery"
+summary = "Temporary files of apps that wgd found by their folders."
 notes = "Shallow scan (depths 1-4) for *-updater, EBWebView, webview2, CefCache, CachedExtensionVSIXs, CachedData, Crashpad, and safe Chromium/Electron cache subdirs."
 
 # --- GPU Caches ---
 
 [[rules]]
 id = "nvidia-gpu-caches"
-name = "NVIDIA Shader Caches"
+name = "NVIDIA Graphics Cache"
 tier = 2
 category = "GPU"
 targets = [
@@ -144,11 +151,12 @@ requires_admin = false
 process_check = []
 service_hook = []
 resolver = "glob_path"
+summary = "Games can stutter for a short time after you delete it."
 notes = "Games compile the shaders again after a cleanup, which causes stutter for some time."
 
 [[rules]]
 id = "gpu-shader-caches"
-name = "DirectX, AMD & Intel Shader Caches"
+name = "DirectX, AMD & Intel Graphics Cache"
 tier = 2
 category = "GPU"
 targets = [
@@ -165,11 +173,12 @@ requires_admin = false
 process_check = []
 service_hook = []
 resolver = "glob_path"
+summary = "Games can stutter for a short time after you delete it."
 notes = "Games compile the shaders again after a cleanup, which causes stutter for some time."
 
 [[rules]]
 id = "nvidia-app-caches"
-name = "NVIDIA App & Overlay Caches"
+name = "NVIDIA App Cache"
 tier = 1
 category = "GPU"
 targets = [
@@ -181,6 +190,7 @@ requires_admin = false
 process_check = []
 service_hook = []
 resolver = "glob_path"
+summary = "Copies of web content. Games are not affected."
 notes = "Web caches of the NVIDIA App window and overlay. Game shaders are not affected."
 
 # --- Package & Build Caches ---
@@ -198,6 +208,7 @@ requires_admin = false
 process_check = ["bun.exe"]
 service_hook = []
 resolver = "glob_path"
+summary = "Downloaded packages. Bun downloads them again."
 notes = "Cached Bun package tarballs."
 
 [[rules]]
@@ -214,6 +225,7 @@ requires_admin = false
 process_check = []
 service_hook = []
 resolver = "glob_path"
+summary = "Downloaded packages. npm downloads them again."
 notes = "Cached npm tarballs and npx temp packages."
 
 [[rules]]
@@ -230,6 +242,7 @@ requires_admin = false
 process_check = ["java.exe"]
 service_hook = []
 resolver = "glob_path"
+summary = "Downloaded packages. Gradle downloads them again."
 notes = "Downloaded Gradle dependencies and wrapper archives."
 
 [[rules]]
@@ -250,6 +263,7 @@ requires_admin = false
 process_check = ["cargo.exe", "rustc.exe"]
 service_hook = []
 resolver = "glob_path"
+summary = "Downloaded packages. Cargo downloads them again."
 notes = "Downloaded Cargo crate archives, unpacked sources, and git checkouts. .cargo\\bin is hard-blocked."
 
 [[rules]]
@@ -265,6 +279,7 @@ requires_admin = false
 process_check = ["uv.exe"]
 service_hook = []
 resolver = "glob_path"
+summary = "Downloaded packages. uv downloads them again."
 notes = "Cached Python wheels and uv build artifacts."
 
 [[rules]]
@@ -282,6 +297,7 @@ requires_admin = false
 process_check = ["dotnet.exe"]
 service_hook = []
 resolver = "glob_path"
+summary = "Downloaded packages. NuGet downloads them again."
 notes = "Cached .NET NuGet packages and HTTP feeds."
 
 [[rules]]
@@ -297,6 +313,7 @@ requires_admin = false
 process_check = []
 service_hook = []
 resolver = "glob_path"
+summary = "Downloaded packages. pip downloads them again."
 notes = "Cached pip wheels and HTTP responses."
 
 [[rules]]
@@ -313,6 +330,7 @@ requires_admin = false
 process_check = []
 service_hook = []
 resolver = "glob_path"
+summary = "Downloaded packages. Composer downloads them again."
 notes = "Cached Composer packages and repo metadata."
 
 [[rules]]
@@ -328,6 +346,7 @@ requires_admin = false
 process_check = []
 service_hook = []
 resolver = "glob_path"
+summary = "Downloaded packages. Poetry downloads them again."
 notes = "Cached Poetry wheels and artifacts."
 
 [[rules]]
@@ -343,6 +362,7 @@ requires_admin = false
 process_check = ["go.exe"]
 service_hook = []
 resolver = "glob_path"
+summary = "Build results. Go makes them again."
 notes = "Compiled packages and test results. Go rebuilds them."
 
 [[rules]]
@@ -358,6 +378,7 @@ requires_admin = false
 process_check = []
 service_hook = []
 resolver = "glob_path"
+summary = "Downloaded build files. They come back when needed."
 notes = "Node.js headers for native modules. Downloaded again on the next native build."
 
 [[rules]]
@@ -373,11 +394,12 @@ requires_admin = false
 process_check = []
 service_hook = []
 resolver = "glob_path"
+summary = "Downloaded packages. Yarn downloads them again."
 notes = "Downloaded packages of Yarn 1."
 
 [[rules]]
 id = "jetbrains-transient"
-name = "JetBrains Transient Caches"
+name = "JetBrains Temporary Caches"
 tier = 1
 category = "Dev"
 targets = [
@@ -388,11 +410,12 @@ requires_admin = false
 process_check = ["rider64.exe", "devenv.exe"]
 service_hook = []
 resolver = "glob_path"
+summary = "Project index files. The next start is slower once."
 notes = "ReSharper and Rider solution caches. The solution is analyzed again when you open it."
 
 [[rules]]
 id = "playwright-browsers"
-name = "Playwright Browser Binaries"
+name = "Playwright Test Browsers"
 tier = 1
 category = "Dev"
 targets = [
@@ -403,6 +426,7 @@ requires_admin = false
 process_check = []
 service_hook = []
 resolver = "glob_path"
+summary = "Browsers for tests. Install them again when needed."
 notes = "Downloaded headless browser binaries; re-downloadable via playwright install."
 
 [[rules]]
@@ -419,6 +443,7 @@ requires_admin = false
 process_check = []
 service_hook = []
 resolver = "glob_path"
+summary = "Downloaded build files. They come back when needed."
 notes = "Cached Electron zip distributions and builder tooling."
 
 # --- App, IDE & AI Tool Caches ---
@@ -441,6 +466,7 @@ requires_admin = false
 process_check = ["Code.exe"]
 service_hook = []
 resolver = "glob_path"
+summary = "Temporary files. Your projects and settings stay."
 notes = "Extension VSIX backups, V8 bytecode, and GPU caches. Workspace state and chat sessions are hard-blocked."
 
 [[rules]]
@@ -456,6 +482,7 @@ requires_admin = false
 process_check = ["Code.exe", "cpptools.exe"]
 service_hook = []
 resolver = "glob_path"
+summary = "Helper files for C++. VS Code makes them again."
 notes = "Pre-compiled IntelliSense headers. Rebuilt automatically."
 
 [[rules]]
@@ -484,6 +511,7 @@ requires_admin = false
 process_check = ["t3code.exe", "T3 Code.exe"]
 service_hook = []
 resolver = "glob_path"
+summary = "Temporary files and logs. Your chats stay."
 notes = "T3 Code caches and logs only. .t3\\userdata\\state* and providers\\antigravity are hard-blocked."
 
 [[rules]]
@@ -500,11 +528,12 @@ requires_admin = false
 process_check = []
 service_hook = []
 resolver = "keep_newest"
+summary = "Old versions. The newest one stays."
 notes = "Keeps the newest / symlinked WSL runtime version and flags older siblings."
 
 [[rules]]
 id = "antigravity-caches"
-name = "Antigravity & Antigravity IDE Caches"
+name = "Antigravity Caches"
 tier = 1
 category = "IDE"
 targets = [
@@ -528,6 +557,7 @@ requires_admin = false
 process_check = ["Antigravity.exe"]
 service_hook = []
 resolver = "glob_path"
+summary = "Temporary files. Your projects and settings stay."
 notes = "Antigravity IDE extension, bytecode, crashpad, browser profile Cache, and Electron caches."
 
 [[rules]]
@@ -551,6 +581,7 @@ requires_admin = false
 process_check = ["Claude.exe"]
 service_hook = []
 resolver = "glob_path"
+summary = "Copies of web content. Your chats stay."
 notes = "Claude Desktop web/GPU/dictionary caches only. .claude\\projects is hard-blocked."
 
 [[rules]]
@@ -570,11 +601,12 @@ requires_admin = false
 process_check = []
 service_hook = []
 resolver = "glob_path"
+summary = "Temporary files of Hermes. Your settings stay."
 notes = "Hermes agent temporary and HTTP caches only. config.yaml and SOUL.md are hard-blocked."
 
 [[rules]]
 id = "gather-caches"
-name = "Gather App Caches"
+name = "Gather Cache"
 tier = 1
 category = "Apps"
 targets = [
@@ -594,11 +626,12 @@ requires_admin = false
 process_check = ["Gather.exe"]
 service_hook = []
 resolver = "glob_path"
+summary = "Copies of web content. Your data in Gather stays."
 notes = "Explicit Gather thumbnail/smooth/Electron caches only. Gather DB, offline.json, and config files are hard-blocked."
 
 [[rules]]
 id = "installer-leftovers"
-name = "Installer Leftovers (Squirrel, rustup)"
+name = "Installer Leftovers"
 tier = 1
 category = "System"
 targets = [
@@ -610,6 +643,7 @@ requires_admin = false
 process_check = ["Update.exe", "rustup.exe", "rustup-init.exe"]
 service_hook = []
 resolver = "glob_path"
+summary = "Temporary files of finished installations."
 notes = "Temporary files of finished installations."
 
 [[rules]]
@@ -626,6 +660,7 @@ requires_admin = false
 process_check = ["zotero.exe"]
 service_hook = []
 resolver = "glob_path"
+summary = "Copies of web content. Your library stays."
 notes = "Web cache only. The library and attachments are untouched."
 
 [[rules]]
@@ -642,11 +677,12 @@ requires_admin = false
 process_check = ["claude.exe", "opencode.exe"]
 service_hook = []
 resolver = "glob_path"
+summary = "Old activity logs. Your chats stay."
 notes = "Log files only. Chats and sessions are untouched."
 
 [[rules]]
 id = "misc-app-caches"
-name = "DeepL, Herd & CometUpdater Caches"
+name = "DeepL, Herd & Comet Updater Caches"
 tier = 1
 category = "Apps"
 targets = [
@@ -659,6 +695,7 @@ requires_admin = false
 process_check = []
 service_hook = []
 resolver = "glob_path"
+summary = "Temporary files that these apps make again."
 notes = "Safe caches for DeepL, Herd, and Perplexity CometUpdater."
 
 # --- Older Tool Versions (keep_newest) ---
@@ -677,6 +714,7 @@ requires_admin = false
 process_check = ["claude.exe"]
 service_hook = []
 resolver = "keep_newest"
+summary = "Old versions. The newest one stays."
 notes = "Keeps the highest SemVer / active symlinked Claude CLI binary and removes older versions."
 
 [[rules]]
@@ -694,11 +732,12 @@ requires_admin = false
 process_check = ["droid.exe"]
 service_hook = []
 resolver = "keep_newest"
+summary = "Old versions. The newest one stays."
 notes = "Keeps the newest / active Factory Droid version and flags older siblings."
 
 [[rules]]
 id = "codex-old-runtimes"
-name = "Old Codex Runtimes & Releases"
+name = "Old Codex Versions"
 tier = 1
 category = "Versions"
 targets = [
@@ -715,11 +754,12 @@ requires_admin = false
 process_check = ["codex.exe"]
 service_hook = []
 resolver = "keep_newest"
+summary = "Old versions. The newest one stays."
 notes = "Keeps the newest Codex runtime/release only. .codex\\sessions is hard-blocked."
 
 [[rules]]
 id = "codex-previous-runtimes"
-name = "Old Codex Previous & Install Runtimes"
+name = "Old Codex Install Files"
 tier = 1
 category = "Versions"
 targets = [
@@ -733,11 +773,12 @@ requires_admin = false
 process_check = ["codex.exe"]
 service_hook = []
 resolver = "glob_path"
+summary = "Files of earlier installations. Codex stays."
 notes = "Leftover Codex previous/staging runtimes. Keeps codex-primary-runtime untouched."
 
 [[rules]]
 id = "kiro-cli-old-versions"
-name = "Old Kiro CLI Binaries"
+name = "Old Kiro CLI Versions"
 tier = 1
 category = "Versions"
 targets = [
@@ -748,11 +789,12 @@ requires_admin = false
 process_check = ["kiro.exe"]
 service_hook = []
 resolver = "keep_newest"
+summary = "Old versions. The newest one stays."
 notes = "Keeps the newest Kiro chat-cli binary and removes older versioned executables."
 
 [[rules]]
 id = "antigravity-old-binaries"
-name = "Old Antigravity CLI Backups (agy.*.old)"
+name = "Old Antigravity CLI Versions"
 tier = 1
 category = "Versions"
 targets = [
@@ -765,11 +807,12 @@ requires_admin = false
 process_check = []
 service_hook = []
 resolver = "keep_newest"
+summary = "Old versions. The newest one stays."
 notes = "Keeps the newest agy backup entry if multiple exist; clears older .old binaries."
 
 [[rules]]
 id = "rustup-old-toolchains"
-name = "Old Rust Toolchains"
+name = "Old Rust Versions"
 tier = 2
 category = "Versions"
 targets = [
@@ -780,7 +823,8 @@ requires_admin = false
 process_check = ["rustc.exe", "cargo.exe"]
 service_hook = []
 resolver = "keep_newest"
-notes = "Keeps stable/nightly/beta and newest versioned Rust toolchain (Tier 2: review before cleaning if you pin older toolchains)."
+summary = "Old versions. Keep them if a project needs one."
+notes = "Keeps stable/nightly/beta and newest versioned Rust toolchain. Do not clean it if a project needs an older toolchain."
 
 # --- Browser & WebView Caches (Safe Subdirs Only) ---
 
@@ -802,6 +846,7 @@ requires_admin = false
 process_check = ["brave.exe"]
 service_hook = []
 resolver = "glob_path"
+summary = "Copies of websites. Passwords and bookmarks stay."
 notes = "Safe cache subdirectories and component_crx_cache only. Cookies, logins, bookmarks, IndexedDB, and Local Storage are hard-blocked."
 
 [[rules]]
@@ -822,6 +867,7 @@ requires_admin = false
 process_check = ["chrome.exe"]
 service_hook = []
 resolver = "glob_path"
+summary = "Copies of websites. Passwords and bookmarks stay."
 notes = "Safe cache subdirectories only. Cookies, logins, bookmarks, IndexedDB, and Local Storage are hard-blocked."
 
 [[rules]]
@@ -842,11 +888,12 @@ requires_admin = false
 process_check = ["msedge.exe"]
 service_hook = []
 resolver = "glob_path"
+summary = "Copies of websites. Passwords and bookmarks stay."
 notes = "Safe cache subdirectories only. Cookies, logins, bookmarks, IndexedDB, and Local Storage are hard-blocked."
 
 [[rules]]
 id = "firefox-cache"
-name = "Firefox Cache (cache2)"
+name = "Firefox Cache"
 tier = 1
 category = "Browser"
 targets = [
@@ -858,6 +905,7 @@ requires_admin = false
 process_check = ["firefox.exe"]
 service_hook = []
 resolver = "glob_path"
+summary = "Copies of websites. Passwords and bookmarks stay."
 notes = "Firefox cache2 and startupCache only. Profiles, cookies, and logins are untouched."
 
 [[rules]]
@@ -879,11 +927,12 @@ requires_admin = false
 process_check = ["comet.exe"]
 service_hook = []
 resolver = "glob_path"
+summary = "Copies of websites. Passwords and bookmarks stay."
 notes = "Comet browser safe cache subdirectories only."
 
 [[rules]]
 id = "teams-webview-cache"
-name = "Microsoft Teams LocalCache"
+name = "Microsoft Teams Cache"
 tier = 1
 category = "Apps"
 targets = [
@@ -897,11 +946,12 @@ requires_admin = false
 process_check = ["ms-teams.exe", "Teams.exe"]
 service_hook = []
 resolver = "glob_path"
+summary = "Copies of web content. Teams loads them again."
 notes = "Verified rebuildable Teams cache (explicit carve-out; WhatsAppDesktop and Codex LocalCache remain hard-blocked)."
 
 [[rules]]
 id = "webview-system-caches"
-name = "Outlook, Office, Acrobat, PC Manager, Zoom & MSIX WebView Caches"
+name = "Outlook, Office, Acrobat & Zoom Caches"
 tier = 1
 category = "Apps"
 targets = [
@@ -929,13 +979,14 @@ requires_admin = false
 process_check = []
 service_hook = []
 resolver = "glob_path"
+summary = "Copies of web content. You stay signed in."
 notes = "Only the cache folders inside WebView2 / EBWebView; logins and app state are kept. Covers Outlook, Office, Acrobat, PC Manager, Zoom, and MSIX apps."
 
 # --- Gaming, Media & Chat ---
 
 [[rules]]
 id = "riot-client-caches"
-name = "Riot Client Caches"
+name = "Riot Client Cache & Logs"
 tier = 1
 category = "Gaming"
 targets = [
@@ -951,6 +1002,7 @@ requires_admin = false
 process_check = ["RiotClientServices.exe"]
 service_hook = []
 resolver = "glob_path"
+summary = "Temporary files and logs. Your games stay."
 notes = "Riot Client logs, crash dumps, and HTTP cache."
 
 [[rules]]
@@ -966,6 +1018,7 @@ requires_admin = false
 process_check = ["VALORANT-Win64-Shipping.exe"]
 service_hook = []
 resolver = "glob_path"
+summary = "Old game logs. Your settings stay."
 notes = "Game logs and their backups."
 
 [[rules]]
@@ -984,6 +1037,7 @@ requires_admin = false
 process_check = []
 service_hook = []
 resolver = "glob_path"
+summary = "Old logs of the launcher. You stay signed in."
 notes = "Logs and crash dumps of the launcher for Wuthering Waves. Login data is kept."
 
 [[rules]]
@@ -999,11 +1053,12 @@ requires_admin = false
 process_check = ["EOSOverlayRenderer-Win64-Shipping.exe", "EpicGamesLauncher.exe"]
 service_hook = []
 resolver = "glob_path"
+summary = "Copies of web content. You stay signed in."
 notes = "Only the cache folders inside the overlay browser; logins are kept."
 
 [[rules]]
 id = "epic-launcher-webcache"
-name = "Epic Games Launcher Web Cache"
+name = "Epic Games Launcher Cache"
 tier = 1
 category = "Gaming"
 targets = [
@@ -1014,11 +1069,12 @@ requires_admin = false
 process_check = ["EpicGamesLauncher.exe"]
 service_hook = []
 resolver = "glob_path"
+summary = "Copies of web content. Your games stay."
 notes = "Web cache of the launcher."
 
 [[rules]]
 id = "steam-htmlcache"
-name = "Steam HTML & Web Cache"
+name = "Steam Web Cache"
 tier = 1
 category = "Gaming"
 targets = [
@@ -1030,11 +1086,12 @@ requires_admin = false
 process_check = ["steam.exe"]
 service_hook = []
 resolver = "glob_path"
+summary = "Copies of the store pages. Your games stay."
 notes = "Steam embedded browser HTML/HTTP cache."
 
 [[rules]]
 id = "steam-logs"
-name = "Steam Logs & Crash Dumps"
+name = "Steam Logs & Crash Reports"
 tier = 1
 category = "Gaming"
 targets = [
@@ -1046,11 +1103,12 @@ requires_admin = false
 process_check = ["steam.exe"]
 service_hook = []
 resolver = "glob_path"
+summary = "Old logs. Your games and saves stay."
 notes = "Client logs and crash dumps. Games and saves are untouched."
 
 [[rules]]
 id = "discord-caches"
-name = "Discord Caches"
+name = "Discord Cache"
 tier = 1
 category = "Chat"
 targets = [
@@ -1066,6 +1124,7 @@ requires_admin = false
 process_check = ["Discord.exe"]
 service_hook = []
 resolver = "glob_path"
+summary = "Copies of pictures and web content. You stay signed in."
 notes = "Discord Electron cache, code cache, GPU cache, and crash dumps."
 
 [[rules]]
@@ -1089,11 +1148,12 @@ requires_admin = false
 process_check = ["Spotify.exe"]
 service_hook = []
 resolver = "glob_path"
-notes = "Spotify browser cache and staged updates (offline streaming Data is separate in Tier 2)."
+summary = "Temporary files. Your downloaded music stays."
+notes = "Spotify browser cache and staged updates (downloaded music is a separate item)."
 
 [[rules]]
 id = "cognosphere-hyp-cache"
-name = "HoYoPlay / Cognosphere HYP Cache"
+name = "HoYoPlay Launcher Cache"
 tier = 1
 category = "Gaming"
 targets = [
@@ -1107,13 +1167,14 @@ requires_admin = false
 process_check = ["HYP.exe"]
 service_hook = []
 resolver = "glob_path"
+summary = "Temporary files and logs. Your games stay."
 notes = "HoYoPlay launcher web caches and logs."
 
 # --- WSL Read-Only VHDX Report ---
 
 [[rules]]
 id = "wsl-vhdx-report"
-name = "WSL Virtual Disks (.vhdx Report)"
+name = "WSL Virtual Disks"
 tier = 1
 category = "WSL"
 targets = [
@@ -1127,6 +1188,7 @@ requires_admin = false
 process_check = []
 service_hook = []
 resolver = "wsl_report"
+summary = "The disks of Linux on Windows. wgd never deletes them."
 notes = "Read-only report of WSL/Docker .vhdx sizes. Never deleted or auto-compacted (use wsl --export/--import or docker system prune -a manually)."
 
 # =============================================================================
@@ -1135,7 +1197,7 @@ notes = "Read-only report of WSL/Docker .vhdx sizes. Never deleted or auto-compa
 
 [[rules]]
 id = "downloads-folder"
-name = "Downloads Folder (Manual Review)"
+name = "Downloads Folder"
 tier = 2
 category = "User"
 targets = [
@@ -1146,11 +1208,12 @@ requires_admin = false
 process_check = []
 service_hook = []
 resolver = "glob_path"
+summary = "Your own downloads. Look inside before you delete."
 notes = "User Downloads folder. Unchecked by default — review contents before deleting!"
 
 [[rules]]
 id = "wsl-caches-opt-in"
-name = "WSL Internal Caches (Opt-in Guide)"
+name = "WSL Caches"
 tier = 2
 category = "WSL"
 targets = []
@@ -1159,11 +1222,12 @@ requires_admin = false
 process_check = []
 service_hook = []
 resolver = "wsl_report"
+summary = "Caches inside Linux. See the Tools menu."
 notes = "Opt-in WSL commands (run manually via wsl.exe / wsl -u root --): npm cache clean --force; rm -rf ~/.npm/_npx ~/.cache/uv ~/.t3/logs; journalctl --vacuum-size=50M; apt-get clean. Never deletes .vhdx."
 
 [[rules]]
 id = "ai-model-caches"
-name = "AI & ML Model Caches"
+name = "Downloaded AI Models"
 tier = 2
 category = "AI"
 targets = [
@@ -1179,11 +1243,12 @@ requires_admin = true
 process_check = []
 service_hook = []
 resolver = "glob_path"
+summary = "Large AI models. Apps download them again when needed."
 notes = "Large downloaded AI/ONNX/speech/NGX/Claude VM bundles. Re-downloading may be slow."
 
 [[rules]]
 id = "steam-shader-cache"
-name = "Steam Shader Cache"
+name = "Steam Graphics Cache"
 tier = 2
 category = "GPU"
 targets = [
@@ -1194,6 +1259,7 @@ requires_admin = false
 process_check = ["steam.exe"]
 service_hook = []
 resolver = "glob_path"
+summary = "Games can stutter for a short time after you delete it."
 notes = "Games can stutter until the shaders are downloaded or compiled again. Covers the main library folder only."
 
 [[rules]]
@@ -1209,6 +1275,7 @@ requires_admin = false
 process_check = []
 service_hook = []
 resolver = "glob_path"
+summary = "Large AI models. Downloading them again takes long."
 notes = "Downloaded models and datasets. Downloading them again may be slow. The login token is kept."
 
 [[rules]]
@@ -1224,6 +1291,7 @@ requires_admin = false
 process_check = ["go.exe"]
 service_hook = []
 resolver = "glob_path"
+summary = "Downloaded packages. The next build needs internet."
 notes = "Downloaded module sources. The next build needs internet."
 
 [[rules]]
@@ -1242,6 +1310,7 @@ requires_admin = false
 process_check = []
 service_hook = []
 resolver = "glob_path"
+summary = "Downloaded packages. The next install needs internet."
 notes = "Downloaded packages. Folders that projects link to are kept. Files that a project still uses free no space."
 
 [[rules]]
@@ -1258,11 +1327,12 @@ requires_admin = false
 process_check = ["Cypress.exe"]
 service_hook = []
 resolver = "glob_path"
+summary = "Browsers for tests. You must install them again."
 notes = "Browsers for automated tests. Run the install command of the tool again to restore them."
 
 [[rules]]
 id = "discord-installer-packages"
-name = "Discord Installer Packages"
+name = "Discord Installer Files"
 tier = 2
 category = "Chat"
 targets = [
@@ -1273,6 +1343,7 @@ requires_admin = false
 process_check = ["Discord.exe"]
 service_hook = []
 resolver = "glob_path"
+summary = "Old update files. Discord downloads new ones when needed."
 notes = "Packages of installed versions. Discord downloads what it needs for the next update."
 
 [[rules]]
@@ -1289,6 +1360,7 @@ requires_admin = false
 process_check = ["Adobe Premiere Pro.exe", "AfterFX.exe", "Adobe Media Encoder.exe"]
 service_hook = []
 resolver = "glob_path"
+summary = "Preview files. Adobe apps make them again slowly."
 notes = "Premiere Pro, After Effects, and Media Encoder build these files again when you open a project."
 
 [[rules]]
@@ -1305,11 +1377,12 @@ requires_admin = false
 process_check = ["UnrealEditor.exe", "UE4Editor.exe", "Unity.exe"]
 service_hook = []
 resolver = "glob_path"
+summary = "Prepared game files. The next editor start is slow."
 notes = "Unreal derived data and Unity packages. The next start of the editor can be slow."
 
 [[rules]]
 id = "spotify-offline-data"
-name = "Spotify Offline & Streaming Data"
+name = "Spotify Downloaded Music"
 tier = 2
 category = "Media"
 targets = [
@@ -1320,6 +1393,7 @@ requires_admin = false
 process_check = ["Spotify.exe"]
 service_hook = []
 resolver = "glob_path"
+summary = "Songs for offline use. You must download them again."
 notes = "Offline downloaded tracks and streaming audio cache. Spotify will re-download needed tracks."
 
 [[rules]]
@@ -1336,6 +1410,7 @@ requires_admin = false
 process_check = ["kiro.exe"]
 service_hook = []
 resolver = "glob_path"
+summary = "Downloaded files of the Kiro command line tool."
 notes = "Kiro CLI cached assets and runtimes."
 
 [[rules]]
@@ -1353,6 +1428,7 @@ requires_admin = false
 process_check = ["opencode.exe"]
 service_hook = []
 resolver = "glob_path"
+summary = "Downloaded files of Opencode."
 notes = "Opencode cached assets and runtime files."
 
 [[rules]]
@@ -1370,11 +1446,12 @@ requires_admin = false
 process_check = ["qemu-system-x86_64.exe", "emulator.exe"]
 service_hook = []
 resolver = "glob_path"
+summary = "Virtual phones and their data. Needed for app tests."
 notes = "Android emulator binaries, AVD disks, and system images (safe if not running emulator E2E tests)."
 
 [[rules]]
 id = "android-ndk"
-name = "Android NDK (Warn: Local APK Builds)"
+name = "Android NDK"
 tier = 2
 category = "Dev"
 targets = [
@@ -1385,11 +1462,12 @@ requires_admin = false
 process_check = []
 service_hook = []
 resolver = "glob_path"
+summary = "Needed if you build Android apps on this PC."
 notes = "Large Android NDK toolchains (~2+ GB). Warning: required if you compile native Android APKs locally!"
 
 [[rules]]
 id = "wsl-blender-cache"
-name = "Blender Cache (Windows & WSL)"
+name = "Blender Cache"
 tier = 2
 category = "Media"
 targets = [
@@ -1401,11 +1479,12 @@ requires_admin = false
 process_check = ["blender.exe"]
 service_hook = []
 resolver = "glob_path"
+summary = "Prepared graphics files. Blender makes them again."
 notes = "Blender render/shader caches (WSL ~/opt/blender-* can be reviewed manually via wsl.exe)."
 
 [[rules]]
 id = "grabberx-gather-caches"
-name = "GrabberX & Gather Extended Caches"
+name = "GrabberX & Gather Extra Caches"
 tier = 2
 category = "Apps"
 targets = [
@@ -1419,12 +1498,13 @@ requires_admin = false
 process_check = ["GrabberX.exe", "Gather.exe"]
 service_hook = []
 resolver = "glob_path"
+summary = "More temporary files. The apps can start slowly once."
 notes = "GrabberX and Gather extended caches. Gather DB and config files are hard-blocked."
 
 # Tools > Project Folders adds more search folders to this rule.
 [[rules]]
 id = "project-build-artifacts"
-name = "Project Build Folders (node_modules, .venv, target, ...)"
+name = "Project Build Folders"
 tier = 2
 category = "Dev"
 targets = [
@@ -1443,4 +1523,5 @@ requires_admin = false
 process_check = []
 service_hook = []
 resolver = "project_builds"
+summary = "Made by builds. Your own code stays."
 notes = "Folders that the project file next to them can rebuild. Reinstalling needs time and internet. Choose your own search folders in Tools > Project Folders."

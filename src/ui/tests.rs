@@ -28,12 +28,14 @@ fn row(uid: u64, name: &str, tier: u8, bytes: u64) -> UiRow {
         checked: false,
         rule_id: format!("rule-{uid}"),
         name: name.to_string(),
-        tier_label: format!("Tier {tier}"),
         tier,
-        category: "Dev".to_string(),
+        group: Group::Developer,
         bytes,
         files: uid,
-        status: "Ready".to_string(),
+        status: String::new(),
+        summary: "Files for a test.".to_string(),
+        notes: String::new(),
+        is_safe_choice: tier == 1,
         paths: vec![PathBuf::from(format!(r"C:\synthetic\{name}"))],
         drive_bytes: vec![('C', bytes)],
         requires_admin: false,
@@ -52,7 +54,10 @@ fn sample_rows() -> Vec<UiRow> {
         row(4, "Update Cache", 1, 50),
         row(5, "[WSL] ext4.vhdx", 2, 9_000),
     ];
+    rows[1].group = Group::Browsers;
+    rows[3].group = Group::Windows;
     rows[3].requires_admin = true;
+    rows[3].is_safe_choice = false;
     rows[4].read_only = true;
     rows
 }
@@ -68,23 +73,22 @@ fn filter(text: &str, kind: RowKind) -> RowFilter {
 #[test]
 fn filters_select_the_expected_rows() {
     let rows = sample_rows();
-    let visible = |text, kind| compute_visible(&rows, &filter(text, kind), None);
-    assert_eq!(visible("", RowKind::All), [0, 1, 2, 3, 4]);
-    assert_eq!(visible("", RowKind::Tier1), [0, 1, 3]);
-    assert_eq!(visible("", RowKind::Tier2), [2]);
+    let visible = |text, kind| compute_visible(&rows, &filter(text, kind), DEFAULT_SORT);
+    assert_eq!(visible("", RowKind::All), [0, 2, 1, 3, 4]);
+    assert_eq!(visible("", RowKind::Safe), [0, 1, 3]);
+    assert_eq!(visible("", RowKind::Review), [2]);
     assert_eq!(visible("", RowKind::AdminRequired), [3]);
     assert_eq!(visible("", RowKind::ReadOnly), [4]);
     assert_eq!(visible("cache", RowKind::All), [0, 1, 3]);
     assert_eq!(visible(r"synthetic\old", RowKind::All), [2]);
     assert!(visible("no such row", RowKind::All).is_empty());
 
-    let mut rows = sample_rows();
-    rows[1].category = "Browser".to_string();
+    assert_eq!(visible("browsers", RowKind::All), [1]);
     let browser = RowFilter {
-        category: Some("Browser".to_string()),
+        group: Some(Group::Browsers),
         ..Default::default()
     };
-    assert_eq!(compute_visible(&rows, &browser, None), [1]);
+    assert_eq!(compute_visible(&rows, &browser, DEFAULT_SORT), [1]);
 }
 
 #[test]
@@ -101,10 +105,10 @@ fn sorting_reorders_the_view_and_keeps_checks_on_hidden_rows() {
         ascending: true,
     };
     let all = RowFilter::default();
-    assert_eq!(compute_visible(&rows, &all, Some(by_size)), [4, 0, 2, 1, 3]);
-    assert_eq!(compute_visible(&rows, &all, Some(by_name)), [4, 1, 0, 2, 3]);
+    assert_eq!(compute_visible(&rows, &all, by_size), [0, 2, 1, 3, 4]);
+    assert_eq!(compute_visible(&rows, &all, by_name), [1, 0, 2, 3, 4]);
 
-    let visible = compute_visible(&rows, &filter("", RowKind::Tier2), Some(by_size));
+    let visible = compute_visible(&rows, &filter("", RowKind::Review), by_size);
     assert_eq!(
         selection_totals(&rows, &visible),
         SelectionTotals {
@@ -116,15 +120,77 @@ fn sorting_reorders_the_view_and_keeps_checks_on_hidden_rows() {
 }
 
 #[test]
+fn groups_hide_their_rows_and_never_select_items_to_review() {
+    let mut rows = sample_rows();
+    let lines = |rows: &[UiRow], open: &[Group]| {
+        let visible = compute_visible(rows, &RowFilter::default(), DEFAULT_SORT);
+        groups::compute_lines(rows, &visible, open, DEFAULT_SORT)
+    };
+    let group = |line: &Line| match line {
+        Line::Group(line) => line.clone(),
+        Line::Row(index) => panic!("row {index} is not a group"),
+    };
+
+    let closed: Vec<GroupLine> = lines(&rows, &[]).iter().map(group).collect();
+    let names: Vec<Group> = closed.iter().map(|g| g.group).collect();
+    assert_eq!(
+        names,
+        [Group::Developer, Group::Browsers, Group::Windows],
+        "largest first"
+    );
+    // The disk of 9,000 bytes is only for information.
+    assert_eq!((closed[0].bytes(), closed[0].items), (500, 3));
+    assert_eq!(closed[0].safety(), "Mixed");
+    assert_eq!(closed[0].check, Check::Empty);
+    assert_eq!(closed[2].check, Check::None, "needs an administrator");
+
+    let open = lines(&rows, &[Group::Developer]);
+    assert_eq!(open[1..4], [Line::Row(0), Line::Row(2), Line::Row(4)]);
+    assert_eq!(open.len(), 6);
+
+    rows[2].checked = true;
+    assert_eq!(group(&lines(&rows, &[])[0]).check, Check::Partly);
+    rows[0].checked = true;
+    let full = group(&lines(&rows, &[])[0]);
+    assert_eq!((full.check, full.checked), (Check::Full, 2));
+    assert_eq!(
+        full.spoken(),
+        "Developer tools, 3 items, closed, 2 selected"
+    );
+
+    rows.retain(|r| r.read_only);
+    let info = group(&lines(&rows, &[])[0]);
+    assert_eq!((info.bytes(), info.safety()), (9_000, "Look only"));
+    assert_eq!(info.check, Check::None);
+}
+
+#[test]
+fn the_question_says_what_happens_to_each_kind_of_item() {
+    let item = |tier: u8, recycle: bool| ScanItem {
+        recycle,
+        ..scan_item(tier, &[(r"C:\x", 1024)])
+    };
+    let (text, accept) = cleanup_question(&[item(1, false)]);
+    assert!(text.starts_with("Safe: 1 item, 1.0 KB") && !text.contains("Recycle"));
+    assert_eq!(accept, "Clean now");
+    let (text, accept) = cleanup_question(&[item(2, true)]);
+    assert!(text.starts_with("To review: 1 item, 1.0 KB\nMoved to the Recycle Bin"));
+    assert_eq!(accept, "Move to Recycle Bin");
+    let (text, accept) = cleanup_question(&[item(1, false), item(2, true), item(2, false)]);
+    assert!(text.contains("You cannot get these files back."));
+    assert_eq!(accept, "Delete permanently");
+}
+
+#[test]
 fn size_bars_scale_read_only_rows_separately() {
     let rows = sample_rows();
     let bars = BarScale::of(rows.iter());
     assert_eq!((bars.cleanable, bars.read_only), (300, 9_000));
-    assert_eq!(bars.bar_width(&rows[0], 90.0), 90.0);
-    assert_eq!(bars.bar_width(&rows[1], 90.0), 30.0);
-    assert_eq!(bars.bar_width(&rows[4], 90.0), 90.0);
-    assert_eq!(bars.bar_width(&row(9, "empty", 1, 0), 90.0), 0.0);
-    assert_eq!(bars.bar_width(&row(9, "tiny", 1, 1), 90.0), 2.0);
+    assert_eq!(bars.bar_width(300, false, 90.0), 90.0);
+    assert_eq!(bars.bar_width(100, false, 90.0), 30.0);
+    assert_eq!(bars.bar_width(9_000, true, 90.0), 90.0);
+    assert_eq!(bars.bar_width(0, false, 90.0), 0.0);
+    assert_eq!(bars.bar_width(1, false, 90.0), 2.0);
 }
 
 #[test]
@@ -152,9 +218,9 @@ fn projected_gain_goes_to_the_drive_of_each_target() {
     assert_eq!(rows[0].drive_bytes, [('C', 50), ('D', 100)]);
 
     let paths = [PathBuf::from(r"\\?\d:\a"), PathBuf::from(r"D:\b")];
-    assert_eq!(drive_split(&paths, &[3, 4]), [('D', 7)]);
+    assert_eq!(split_by_drive(&paths, &[3, 4]), [('D', 7)]);
     let mixed = [PathBuf::from(r"C:\a"), PathBuf::from(r"D:\b")];
-    assert_eq!(drive_split(&mixed, &[3, 4]), [('C', 3), ('D', 4)]);
+    assert_eq!(split_by_drive(&mixed, &[3, 4]), [('C', 3), ('D', 4)]);
 }
 
 fn scan_item(tier: u8, targets: &[(&str, u64)]) -> ScanItem {
@@ -177,6 +243,8 @@ fn scan_item(tier: u8, targets: &[(&str, u64)]) -> ScanItem {
         checked_default: false,
         status: String::new(),
         notes: String::new(),
+        summary: String::new(),
+        recycle: false,
         skipped_blocked: 0,
         delete_root_dirs: true,
         path_bytes: targets.iter().map(|t| t.1).collect(),
@@ -192,7 +260,7 @@ fn target_row(uid: u64, tier: u8, checked: bool, targets: &[(&str, u64)]) -> UiR
     UiRow {
         checked,
         paths: item.paths.clone(),
-        drive_bytes: drive_split(&item.paths, &item.path_bytes),
+        drive_bytes: split_by_drive(&item.paths, &item.path_bytes),
         scan_item: Some(item.clone()),
         ..row(uid, "overlap", tier, item.bytes)
     }
@@ -222,12 +290,13 @@ fn shared_files_count_once_and_for_the_safer_tier() {
 
     let spoken = of(&rows).spoken(None);
     assert!(spoken.starts_with("45 B is safe to clean, 0 B needs a review first."));
-    assert!(spoken.contains("Categories: Dev 45 B."));
+    assert!(spoken.contains("Groups: Developer tools 45 B."));
 }
 
 #[test]
 fn personal_data_gets_its_own_warning() {
     let item = |kind: Option<OptInKind>, labels: usize| ScanItem {
+        recycle: labels == 1,
         opt_in: kind,
         opt_in_labels: (0..labels).map(|n| format!("entry-{n}")).collect(),
         ..scan_item(2, &[])
@@ -235,12 +304,12 @@ fn personal_data_gets_its_own_warning() {
     assert_eq!(personal_data_warning(&[item(None, 0)]), None);
 
     let app = personal_data_warning(&[item(Some(OptInKind::WebViewProfile), 1)]).unwrap();
-    assert!(app.contains("SIGNED OUT") && app.contains("- entry-0"));
-    assert!(!app.contains("CHAT HISTORY"));
+    assert!(app.contains("signed out") && app.contains("- entry-0"));
+    assert!(app.contains("goes to the Recycle Bin") && !app.contains("chat history"));
 
     let projects = personal_data_warning(&[item(Some(OptInKind::VsCodeWorkspace), 13)]).unwrap();
-    assert!(projects.contains("CHAT HISTORY") && projects.contains("(+3 more, see the log)"));
-    assert!(!projects.contains("SIGNED OUT"));
+    assert!(projects.contains("chat history") && projects.contains("(+3 more, see the log)"));
+    assert!(projects.contains("deletes it permanently") && !projects.contains("signed out"));
 }
 
 struct Fixture(PathBuf);
@@ -287,6 +356,9 @@ unsafe fn pump_until(what: &str, done: impl Fn() -> bool) {
         thread::sleep(Duration::from_millis(5));
     }
 }
+
+/// For the names of the pictures.
+static WITHOUT_DIRECT2D: AtomicBool = AtomicBool::new(false);
 
 /// Writes a window image to `%WGD_UI_SNAPSHOT_DIR%` for manual review; otherwise only paints.
 unsafe fn snapshot(hwnd: HWND, name: &str) {
@@ -350,7 +422,12 @@ unsafe fn snapshot(hwnd: HWND, name: &str) {
     file.extend(32u16.to_le_bytes());
     file.extend([0u8; 24]);
     file.extend(&pixels);
-    std::fs::write(Path::new(&dir).join(format!("{name}.bmp")), file).unwrap();
+    let mode = if WITHOUT_DIRECT2D.load(Ordering::Relaxed) {
+        "gdi-"
+    } else {
+        ""
+    };
+    std::fs::write(Path::new(&dir).join(format!("{mode}{name}.bmp")), file).unwrap();
 }
 
 unsafe fn item_checked(state: &WindowState, position: usize) -> bool {
@@ -570,8 +647,102 @@ unsafe fn controls_do_not_overlap(state: &WindowState, what: &str) {
     assert!(seen.len() > 8, "{what}: only {} controls", seen.len());
 }
 
+/// Clicks the action button of a question.
+unsafe fn accept_prompt(card: HWND) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::IDYES;
+    PostMessageW(card, WM_COMMAND, IDYES as WPARAM, 0);
+    while IsWindow(card) != 0 {
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The complete way with real files of the fixture: preview, cleanup, Recycle Bin, and undo.
+unsafe fn clean_and_undo(state: &WindowState, fixture: &Fixture) {
+    let folder = fixture.0.join(r"profile\Review");
+    std::fs::create_dir_all(folder.join("sub")).unwrap();
+    std::fs::write(folder.join(r"sub\a.bin"), vec![1u8; 5000]).unwrap();
+    std::fs::write(folder.join("b.bin"), vec![2u8; 3000]).unwrap();
+    let path = folder.to_string_lossy().into_owned();
+    let item = ScanItem {
+        rule_id: "fixture".into(),
+        name: "Fixture".into(),
+        delete_root_dirs: false,
+        ..scan_item(2, &[(&path, 8000)])
+    };
+    let before = state.rows.replace(vec![UiRow {
+        rule_id: "fixture".into(),
+        paths: item.paths.clone(),
+        checked: true,
+        scan_item: Some(item),
+        ..row(900, "Fixture", 2, 8000)
+    }]);
+    state.rebuild_list(None);
+
+    state.on_command(IDC_BTN_CLEAN);
+    pump_until("preview", || !state.busy.get());
+    let status = || state.rows.borrow()[0].status.clone();
+    assert_eq!(status(), "Would go to the Recycle Bin: 7.8 KB.");
+    assert!(folder.join("b.bin").exists());
+
+    let switch = state.controls().chk_dry_run;
+    SendMessageW(switch, BM_SETCHECK, 0, 0);
+    state.sync_dry_run();
+    let clean = || state.on_command(IDC_BTN_CLEAN);
+    with_dialog(state, "WgdPromptCard", clean, |main, card| {
+        assert_eq!(window_text(card), "Start the cleanup?");
+        snapshot(main, "clean-question");
+        accept_prompt(card);
+    });
+    let wait = || pump_until("cleanup", || !state.busy.get());
+    with_dialog(state, "WgdPromptCard", wait, |main, card| {
+        assert_eq!(window_text(card), "Cleanup complete");
+        snapshot(main, "clean-complete");
+    });
+    assert_eq!(status(), "Moved to the Recycle Bin: 7.8 KB.");
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+
+    let undo = || state.on_command(IDM_UNDO);
+    with_dialog(state, "WgdPromptCard", undo, |_, card| {
+        assert_eq!(window_text(card), "Undo the last cleanup?");
+        accept_prompt(card);
+    });
+    let wait = || pump_until("undo", || !state.busy.get());
+    with_dialog(state, "WgdPromptCard", wait, |_, card| {
+        assert_eq!(window_text(card), "Undo complete");
+    });
+    assert_eq!(
+        std::fs::read(folder.join(r"sub\a.bin")).unwrap().len(),
+        5000
+    );
+    assert_eq!(std::fs::read(folder.join("b.bin")).unwrap().len(), 3000);
+    with_dialog(state, "WgdPromptCard", undo, |_, card| {
+        assert_eq!(window_text(card), "Nothing to undo");
+    });
+    std::fs::remove_dir_all(&folder).unwrap();
+
+    SendMessageW(switch, BM_SETCHECK, BST_CHECKED as WPARAM, 0);
+    state.sync_dry_run();
+    state.summary.set_outcome(None);
+    state.rows.replace(before);
+    state.rebuild_list(None);
+}
+
 #[test]
-fn main_window_filters_sorts_inspects_and_opens_dialogs() {
+fn main_window_works_with_direct2d() {
+    exercise_window(true);
+}
+
+/// As in a remote session or a virtual machine without a graphics driver.
+#[test]
+fn main_window_works_without_direct2d() {
+    exercise_window(false);
+}
+
+fn exercise_window(direct2d: bool) {
+    // The leak check counts the GDI objects of the process.
+    static ONE_WINDOW: Mutex<()> = Mutex::new(());
+    let _one = ONE_WINDOW.lock().unwrap_or_else(PoisonError::into_inner);
+    WITHOUT_DIRECT2D.store(!direct2d, Ordering::Relaxed);
     unsafe {
         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let fixture = Fixture::new();
@@ -579,6 +750,11 @@ fn main_window_filters_sorts_inspects_and_opens_dialogs() {
         let cache = ctx.user_profile.join("Cache");
         let state = create_main_window(ctx, Some(fixture.0.join("state")), true).unwrap();
         assert_eq!(state.state_dir, fixture.0.join("state"));
+        if !direct2d {
+            state.gfx.drop_direct2d();
+            assert!(!state.gfx.has_direct2d());
+            state.apply_theme();
+        }
         let hwnd = state.hwnd.get();
         SetWindowPos(
             hwnd,
@@ -590,8 +766,13 @@ fn main_window_filters_sorts_inspects_and_opens_dialogs() {
             SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
         );
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        assert!(state.is_dry_run(), "Dry Run must be checked by default");
+        assert!(state.is_dry_run(), "the preview must be on by default");
         pump_until("drive query", || state.drives.borrow().is_some());
+        // Both pages before their first scan.
+        snapshot(hwnd, "main-empty");
+        state.show_view(View::Map);
+        snapshot(hwnd, "map-empty");
+        state.show_view(View::Clean);
 
         const MB: u64 = 1024 * 1024;
         let mut rows = sample_rows();
@@ -608,33 +789,66 @@ fn main_window_filters_sorts_inspects_and_opens_dialogs() {
             read_only: true,
         }]);
         state.next_uid.set(100);
+        state.has_scan.set(true);
         state.rebuild_list(None);
-        assert!(item_checked(&state, 0) && !item_checked(&state, 1) && item_checked(&state, 2));
+        let list = state.controls().listview;
+        let flags = LVIS_SELECTED | LVIS_FOCUSED;
+        set_item_state(list, 0, flags, flags);
+        snapshot(hwnd, "main-groups");
+        let checks = || -> Vec<bool> { state.rows.borrow().iter().map(|r| r.checked).collect() };
+        let line_count = || state.lines.borrow().len();
 
-        // Hide a checked row, change another check, and show everything again.
+        // The box of a closed group: off removes all checks, on selects only the safe row.
+        assert_eq!(line_count(), 3);
+        assert!(item_checked(&state, 0) && !item_checked(&state, 1));
+        set_item_checked(list, 0, false);
+        assert_eq!(checks(), [false; 5]);
+        set_item_checked(list, 0, true);
+        assert_eq!(checks(), [true, false, false, false, false]);
+        assert!(item_checked(&state, 0));
+        // This group has only an item that needs an administrator, so its box stays empty.
+        set_item_checked(list, 2, true);
+        assert!(!item_checked(&state, 2) && !checks()[3]);
+
+        // The keyboard opens and closes a group. The selection stays on it.
+        SendMessageW(list, WM_KEYDOWN, VK_RIGHT as WPARAM, 0);
+        pump_until("open group", || line_count() == 6);
+        assert_eq!(state.selected_position(), Some(0));
+        set_item_state(list, 0, 0, flags);
+        set_item_state(list, 2, flags, flags);
+        SendMessageW(list, WM_KEYDOWN, VK_LEFT as WPARAM, 0);
+        assert_eq!(state.selected_position(), Some(0));
+        SendMessageW(list, WM_KEYDOWN, VK_LEFT as WPARAM, 0);
+        pump_until("closed group", || line_count() == 3);
+        SendMessageW(list, WM_KEYDOWN, VK_RIGHT as WPARAM, 0);
+        pump_until("open group", || line_count() == 6);
+
+        // A search opens the groups that it finds. After it, they are as before.
+        set_item_checked(list, 2, true);
+        assert!(checks()[2]);
         set_filter(&state, "", 2);
-        assert_eq!(*state.visible_indices.borrow(), [2]);
-        set_item_checked(state.controls().listview, 0, false);
-        assert!(!state.rows.borrow()[2].checked);
-        assert!(state.rows.borrow()[0].checked);
+        assert_eq!(state.lines.borrow()[1..], [Line::Row(2)]);
+        set_filter(&state, "browser", 0);
+        assert_eq!(state.lines.borrow()[1..], [Line::Row(1)]);
+        assert!(checks()[2], "a hidden row keeps its check");
         set_filter(&state, "", 0);
-        state.sort_by_column(COL_SIZE);
-        assert_eq!(*state.visible_indices.borrow(), [4, 0, 2, 1, 3]);
-        assert!(item_checked(&state, 1) && !item_checked(&state, 2));
+        assert_eq!(line_count(), 6);
+        assert!(item_checked(&state, 1) && item_checked(&state, 2));
 
         // Read-only rows refuse the check.
-        set_item_checked(state.controls().listview, 0, true);
-        assert!(!item_checked(&state, 0) && !state.rows.borrow()[4].checked);
+        set_item_checked(list, 3, true);
+        assert!(!item_checked(&state, 3) && !checks()[4]);
 
-        // Standard session: Tier 1 without the admin-only row.
+        // Standard session: the safe rows without the one for administrators.
         state.on_command(IDC_BTN_SEL_T1);
-        let checked: Vec<bool> = state.rows.borrow().iter().map(|r| r.checked).collect();
-        assert_eq!(checked, [true, true, false, false, false]);
+        assert_eq!(checks(), [true, true, false, false, false]);
+        clean_and_undo(&state, &fixture);
+        assert_eq!(line_count(), 6);
+        assert!(!state.tree.is_visible(), "the simple view has no folders");
+        state.on_command(IDM_TOGGLE_TREE);
 
         // Two quick selections: only the last request may fill the tree.
         assert!(state.tree.is_visible());
-        let flags = LVIS_SELECTED | LVIS_FOCUSED;
-        let list = state.controls().listview;
         set_item_state(list, 2, flags, flags);
         set_item_state(list, 2, 0, flags);
         set_item_state(list, 1, flags, flags);
@@ -650,9 +864,7 @@ fn main_window_filters_sorts_inspects_and_opens_dialogs() {
             labels[1].starts_with("big (390.6 KB, 1 file)"),
             "{labels:?}"
         );
-        state.set_operation(
-            "Scanning [NtQueryDirectoryFileEx]: 12/58 — Cargo Registry & Git Cache".to_string(),
-        );
+        state.set_operation("Scanning 12 of 58: Cargo Registry & Git Cache".to_string());
         snapshot(hwnd, "main-dark");
 
         // Sorting keeps the selected row.
@@ -755,22 +967,15 @@ fn main_window_filters_sorts_inspects_and_opens_dialogs() {
                 RedrawWindow(hwnd, null(), null_mut(), flags);
             }
         };
-        // The second round paints without Direct2D, as in a remote session without a GPU driver.
-        for name in ["Direct2D", "GDI"] {
-            churn(4);
-            let before = gdi_objects();
-            churn(40);
-            let after = gdi_objects();
-            assert!(
-                after <= before + 10,
-                "{name}: GDI objects leaked: {before} -> {after}"
-            );
-            state.gfx.drop_direct2d();
-        }
-        assert!(!state.gfx.has_direct2d());
-        state.show_view(View::Map);
-        state.apply_theme();
-        snapshot(hwnd, "map-150-percent-gdi");
+        churn(4);
+        let before = gdi_objects();
+        churn(40);
+        let after = gdi_objects();
+        assert!(
+            after <= before + 10,
+            "GDI objects leaked: {before} -> {after}"
+        );
+        assert!(direct2d || !state.gfx.has_direct2d());
 
         DestroyWindow(hwnd);
         assert_eq!(IsWindow(hwnd), 0);

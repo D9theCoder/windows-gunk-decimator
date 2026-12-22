@@ -5,6 +5,7 @@ mod custom_draw;
 mod dialogs;
 mod dropdown;
 mod gfx;
+mod groups;
 mod map;
 mod modal;
 mod scroll;
@@ -37,18 +38,19 @@ use windows_sys::Win32::UI::Controls::{
     EM_SETLIMITTEXT, EM_SETSEL, HDF_SORTDOWN, HDF_SORTUP, HDITEMW, HDI_FORMAT, HDM_GETITEMW,
     HDM_SETITEMW, ICC_LISTVIEW_CLASSES, ICC_STANDARD_CLASSES, ICC_TREEVIEW_CLASSES,
     INITCOMMONCONTROLSEX, LVCFMT_LEFT, LVCFMT_RIGHT, LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCOLUMNW,
-    LVIF_STATE, LVIF_TEXT, LVIS_FOCUSED, LVIS_SELECTED, LVIS_STATEIMAGEMASK, LVITEMW,
-    LVM_DELETEALLITEMS, LVM_ENSUREVISIBLE, LVM_GETHEADER, LVM_GETNEXTITEM, LVM_GETTOOLTIPS,
+    LVHITTESTINFO, LVHT_ONITEMSTATEICON, LVIF_STATE, LVIF_TEXT, LVIS_FOCUSED, LVIS_SELECTED,
+    LVIS_STATEIMAGEMASK, LVITEMW, LVM_DELETEALLITEMS, LVM_ENSUREVISIBLE, LVM_GETHEADER,
+    LVM_GETITEMCOUNT, LVM_GETNEXTITEM, LVM_GETTOOLTIPS, LVM_GETTOPINDEX, LVM_HITTEST,
     LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE,
     LVM_SETITEMSTATE, LVM_SETITEMTEXTW, LVNI_SELECTED, LVN_COLUMNCLICK, LVN_GETINFOTIPW,
-    LVN_ITEMCHANGED, LVS_EX_CHECKBOXES, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_EX_INFOTIP,
-    LVS_REPORT, LVS_SHOWSELALWAYS, NMCUSTOMDRAW, NMHDR, NMITEMACTIVATE, NMLISTVIEW, NMLVCUSTOMDRAW,
-    NMLVGETINFOTIPW, NMTREEVIEWW, NM_CUSTOMDRAW, NM_DBLCLK, NM_RCLICK, TTM_SETMAXTIPWIDTH,
-    TVN_ITEMEXPANDINGW,
+    LVN_ITEMCHANGED, LVN_KEYDOWN, LVS_EX_CHECKBOXES, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT,
+    LVS_EX_INFOTIP, LVS_REPORT, LVS_SHOWSELALWAYS, NMCUSTOMDRAW, NMHDR, NMITEMACTIVATE, NMLISTVIEW,
+    NMLVCUSTOMDRAW, NMLVGETINFOTIPW, NMLVKEYDOWN, NMTREEVIEWW, NM_CLICK, NM_CUSTOMDRAW, NM_DBLCLK,
+    NM_RCLICK, TTM_SETMAXTIPWIDTH, TVN_ITEMEXPANDINGW,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, GetFocus, GetKeyState, IsWindowEnabled, SetFocus, VK_CONTROL, VK_ESCAPE, VK_F1,
-    VK_F5,
+    EnableWindow, GetFocus, GetKeyState, IsWindowEnabled, SetFocus, VK_ADD, VK_CONTROL, VK_ESCAPE,
+    VK_F1, VK_F5, VK_LEFT, VK_RIGHT, VK_SUBTRACT,
 };
 use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SHELLEXECUTEINFOW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -81,11 +83,13 @@ use crate::core::context::UserContext;
 use crate::core::diagnostics::{query_fixed_drives, DriveSpaceInfo};
 use crate::core::disk_map::{measure_disk_map, radar_entries, DiskMap, LiveMap};
 use crate::core::engine::{
-    apply_ignore_list, clean_selected_with, counted_twice, format_bytes, running_hits,
-    scan_all_with, CleanupReport, ScanItem, ScanReport,
+    apply_ignore_list, clean_selected_with, counted_twice, drive_letter, format_bytes,
+    plan_recycling, running_hits, scan_all_with, split_by_drive, CleanupReport, RuleCleanResult,
+    ScanItem, ScanReport,
 };
-use crate::core::fs_win32::{canonicalize_drive_root, read_dir_nt, strip_extended_prefix};
+use crate::core::fs_win32::{canonicalize_drive_root, read_dir_nt};
 use crate::core::opt_in::OptInKind;
+use crate::core::recycle::{last_undoable, restore, room_on_drive};
 use crate::core::resolvers::{WslDiskReport, DEFAULT_RADAR_THRESHOLD_BYTES};
 use crate::core::rules::{add_project_folders, load_rules_layered_all, ResolverKind};
 use crate::core::system::{list_running_processes, UiSettings, UserState, Win32ServiceController};
@@ -96,6 +100,7 @@ use crate::core::wsl::{
 use crate::core::wsl_disk::{shrink_wsl_disk, trim_step, ShrinkReport, WslDistro};
 use custom_draw::{icon, look, BarScale, ButtonKind, ButtonLook};
 use gfx::{Align, Graphics, Rect, Scale};
+use groups::{Check, Group, GroupLine, Line, GROUPS};
 use map::DiskMapView;
 use modal::{Answer, Tone};
 use summary::{DriveBar, Outcome, Summary, SummaryData};
@@ -108,6 +113,7 @@ use win::{
 
 const WINDOW_CLASS: &str = "WgdMainWindowClass";
 const WM_APP_WORKER_EVENT: u32 = WM_APP + 1;
+const WM_APP_TOGGLE_GROUP: u32 = WM_APP + 2;
 
 const IDC_BTN_SCAN: usize = 1001;
 const IDC_BTN_CLEAN: usize = 1002;
@@ -167,37 +173,35 @@ const IDM_THEME_DARK: usize = 2115;
 const IDM_CHECK_UPDATES: usize = 2116;
 const IDM_AUTO_UPDATES: usize = 2117;
 const IDM_TUTORIAL: usize = 2118;
+const IDM_UNDO: usize = 2119;
 
 const TIMER_ANIMATION: usize = 1;
 const ANIMATION_INTERVAL_MS: u32 = 10;
 
-const MIN_WINDOW_WIDTH: i32 = 660;
+const MIN_WINDOW_WIDTH: i32 = 690;
 const MIN_WINDOW_HEIGHT: i32 = 480;
 const DEFAULT_WINDOW_WIDTH: i32 = 1180;
 const DEFAULT_WINDOW_HEIGHT: i32 = 780;
 /// Below this height the header shows only the drives.
 const FULL_HEADER_MIN_HEIGHT: i32 = 540;
-/// The Directory Inspector is shown by default from this window width.
-const TREE_MIN_WINDOW_WIDTH: i32 = 980;
 
 const COL_NAME: usize = 0;
-const COL_TIER: usize = 1;
-const COL_CATEGORY: usize = 2;
-const COL_SIZE: usize = 3;
-const COL_FILES: usize = 4;
-const COL_STATUS: usize = 5;
+const COL_SAFETY: usize = 1;
+const COL_SIZE: usize = 2;
+const COL_NOTE: usize = 3;
 /// Title, width at 96 DPI, and alignment. Layout stretches the last column.
-const COLUMNS: [(&str, i32, i32); 6] = [
-    ("Name", 280, LVCFMT_LEFT),
-    ("Tier", 72, LVCFMT_LEFT),
-    ("Category", 84, LVCFMT_LEFT),
-    ("Size", 156, LVCFMT_RIGHT),
-    ("Files", 76, LVCFMT_RIGHT),
-    ("Status and notes", 180, LVCFMT_LEFT),
+const COLUMNS: [(&str, i32, i32); 4] = [
+    ("Name", 330, LVCFMT_LEFT),
+    ("Safety", 92, LVCFMT_LEFT),
+    ("Size", 166, LVCFMT_RIGHT),
+    ("What it is", 240, LVCFMT_LEFT),
 ];
-const MIN_STATUS_WIDTH: i32 = 170;
-/// Columns that a narrow list hides, in this order.
-const OPTIONAL_COLUMNS: [usize; 3] = [COL_FILES, COL_CATEGORY, COL_STATUS];
+/// A narrower list hides the last column.
+const MIN_NOTE_WIDTH: i32 = 190;
+const DEFAULT_SORT: SortOrder = SortOrder {
+    column: COL_SIZE,
+    ascending: false,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum View {
@@ -236,6 +240,10 @@ enum UiEvent {
         disk: PathBuf,
         result: Result<ShrinkReport, String>,
     },
+    UndoComplete {
+        restored: usize,
+        problems: Vec<String>,
+    },
     Error(String),
 }
 
@@ -264,12 +272,18 @@ struct UiRow {
     checked: bool,
     rule_id: String,
     name: String,
-    tier_label: String,
     tier: u8,
-    category: String,
+    group: Group,
     bytes: u64,
     files: u64,
+    /// Something that is special now, for example an open app. Often empty.
     status: String,
+    /// One plain sentence.
+    summary: String,
+    /// All details.
+    notes: String,
+    /// The box of the group checks this row.
+    is_safe_choice: bool,
     paths: Vec<PathBuf>,
     /// `bytes` split by drive letter, for the projected gain in the drive gauges.
     drive_bytes: Vec<(char, u64)>,
@@ -281,16 +295,31 @@ struct UiRow {
     scan_item: Option<ScanItem>,
 }
 
+/// Rule id of the rows for WSL disks.
+const WSL_ROW_ID: &str = "__wsl__";
+
 impl UiRow {
     fn cell_text(&self, column: usize) -> String {
         match column {
-            0 => self.name.clone(),
-            COL_TIER => self.tier_label.clone(),
-            2 => self.category.clone(),
+            COL_NAME => self.name.clone(),
+            COL_SAFETY => self.safety().to_string(),
             COL_SIZE => format_bytes(self.bytes),
-            COL_FILES => tree::group_digits(self.files),
-            _ => self.status.clone(),
+            _ => self.note(),
         }
+    }
+
+    fn safety(&self) -> &'static str {
+        match (self.read_only, self.tier) {
+            (true, _) => groups::LOOK_ONLY,
+            (_, 1) => groups::SAFE,
+            _ => groups::REVIEW,
+        }
+    }
+
+    fn note(&self) -> String {
+        format!("{} {}", self.status, self.summary)
+            .trim()
+            .to_string()
     }
 
     fn set_bytes(&mut self, bytes: u64) {
@@ -308,47 +337,52 @@ impl UiRow {
 enum RowKind {
     #[default]
     All,
-    Tier1,
-    Tier2,
+    Safe,
+    Review,
     AdminRequired,
     ReadOnly,
 }
 
 const ROW_KINDS: [(&str, RowKind); 5] = [
-    ("All", RowKind::All),
-    ("Tier 1 (safe)", RowKind::Tier1),
-    ("Tier 2 (review first)", RowKind::Tier2),
-    ("Administrator required", RowKind::AdminRequired),
-    ("Read-only and Radar", RowKind::ReadOnly),
+    ("Show everything", RowKind::All),
+    ("Safe", RowKind::Safe),
+    ("Review first", RowKind::Review),
+    ("Needs administrator", RowKind::AdminRequired),
+    ("Only for information", RowKind::ReadOnly),
 ];
 
 #[derive(Debug, Clone, Default)]
 struct RowFilter {
-    /// Lowercase; matches name, category, status, rule id, and target paths.
+    /// Lowercase; matches all texts, the rule id, and the target paths.
     text: String,
     kind: RowKind,
-    /// Exact name of a category.
-    category: Option<String>,
+    group: Option<Group>,
     show_empty: bool,
 }
 
 impl RowFilter {
+    /// The user looks for something, so closed groups would hide the answer.
+    fn is_search(&self) -> bool {
+        !self.text.is_empty() || self.kind != RowKind::All || self.group.is_some()
+    }
+
     fn matches(&self, row: &UiRow) -> bool {
         let kind_matches = match self.kind {
             RowKind::All => true,
-            RowKind::Tier1 => !row.read_only && row.tier == 1,
-            RowKind::Tier2 => !row.read_only && row.tier != 1,
+            RowKind::Safe => !row.read_only && row.tier == 1,
+            RowKind::Review => !row.read_only && row.tier != 1,
             RowKind::AdminRequired => row.requires_admin,
             RowKind::ReadOnly => row.read_only,
         };
         let contains = |s: &str| s.to_lowercase().contains(&self.text);
         kind_matches
-            && self.category.as_ref().is_none_or(|c| *c == row.category)
+            && self.group.is_none_or(|group| group == row.group)
             && (self.show_empty || !row.empty)
             && (self.text.is_empty()
                 || contains(&row.name)
-                || contains(&row.category)
-                || contains(&row.status)
+                || contains(row.group.name())
+                || contains(&row.note())
+                || contains(&row.notes)
                 || contains(&row.rule_id)
                 || row.paths.iter().any(|p| contains(&p.to_string_lossy())))
     }
@@ -360,29 +394,28 @@ struct SortOrder {
     ascending: bool,
 }
 
-/// Maps ListView positions to indices into the master rows.
-fn compute_visible(rows: &[UiRow], filter: &RowFilter, sort: Option<SortOrder>) -> Vec<usize> {
+/// Indices of the master rows that the filter shows, in the order of the list.
+fn compute_visible(rows: &[UiRow], filter: &RowFilter, sort: SortOrder) -> Vec<usize> {
     let mut visible: Vec<usize> = (0..rows.len())
         .filter(|&i| filter.matches(&rows[i]))
         .collect();
-    if let Some(sort) = sort {
-        visible.sort_by(|&a, &b| {
-            let (a, b) = (&rows[a], &rows[b]);
-            let order = match sort.column {
-                COL_SIZE => a.bytes.cmp(&b.bytes),
-                COL_FILES => a.files.cmp(&b.files),
-                column => a
-                    .cell_text(column)
-                    .to_lowercase()
-                    .cmp(&b.cell_text(column).to_lowercase()),
-            };
-            if sort.ascending {
-                order
-            } else {
-                order.reverse()
-            }
-        });
-    }
+    visible.sort_by(|&a, &b| {
+        let (a, b) = (&rows[a], &rows[b]);
+        let order = match sort.column {
+            COL_SIZE => a.bytes.cmp(&b.bytes),
+            column => a
+                .cell_text(column)
+                .to_lowercase()
+                .cmp(&b.cell_text(column).to_lowercase()),
+        };
+        let order = if sort.ascending {
+            order
+        } else {
+            order.reverse()
+        };
+        // Information is not something to clean, so it is always at the end.
+        a.read_only.cmp(&b.read_only).then(order)
+    });
     visible
 }
 
@@ -399,7 +432,7 @@ impl SelectionTotals {
         let items = if self.count == 1 { "item" } else { "items" };
         let mut text = format!("{} in {} {items}", format_bytes(self.bytes), self.count);
         if self.hidden > 0 {
-            text.push_str(&format!(", {} hidden by the filter", self.hidden));
+            text.push_str(&format!(", {} hidden by the search", self.hidden));
         }
         text
     }
@@ -422,18 +455,6 @@ fn selection_totals(rows: &[UiRow], visible: &[usize]) -> SelectionTotals {
     let shown = visible.iter().filter(|&&i| rows[i].checked).count();
     totals.hidden = totals.count - shown;
     totals
-}
-
-fn drive_letter(path: &Path) -> Option<char> {
-    let plain = strip_extended_prefix(path);
-    let text = plain.to_string_lossy();
-    let mut chars = text.chars();
-    match (chars.next(), chars.next()) {
-        (Some(letter), Some(':')) if letter.is_ascii_alphabetic() => {
-            Some(letter.to_ascii_uppercase())
-        }
-        _ => None,
-    }
 }
 
 /// `None` if `items` holds no personal data.
@@ -460,35 +481,25 @@ fn personal_data_warning(items: &[ScanItem]) -> Option<String> {
     };
     let apps = section(
         OptInKind::WebViewProfile,
-        "You will be SIGNED OUT of the web view in these apps. Its saved logins, cookies, settings, and offline data are lost:",
+        "You will be signed out of these apps. Their saved logins, settings, and offline data go away:",
     );
     let projects = section(
         OptInKind::VsCodeWorkspace,
-        "The VS Code CHAT HISTORY and workspace state of these missing projects are lost. If you only moved or renamed a project, choose Cancel:",
+        "The VS Code chat history and settings of these missing projects go away. If you only moved or renamed a project, choose Cancel:",
     );
     if apps.is_empty() && projects.is_empty() {
         return None;
     }
+    let permanent = items.iter().any(|i| i.opt_in.is_some() && !i.recycle);
+    let undo = if permanent {
+        "It does not fit into the Recycle Bin. wgd deletes it permanently, and you cannot get it back."
+    } else {
+        "It goes to the Recycle Bin. You can get it back until the bin is emptied."
+    };
     Some(format!(
-        "The selection contains PERSONAL DATA, not only caches. There is no backup and no undo.{apps}{projects}\n\n\
-         Close these apps first. An app that is still open is skipped and keeps its data.\n\n\
-         Delete this personal data permanently?"
+        "This is your own data, not only temporary files.{apps}{projects}\n\n\
+         Close these apps first. An app that is still open is skipped and keeps its data.\n\n{undo}"
     ))
-}
-
-/// Bytes per drive. `path_bytes` holds the measured size of each path.
-fn drive_split(paths: &[PathBuf], path_bytes: &[u64]) -> Vec<(char, u64)> {
-    let mut split: Vec<(char, u64)> = Vec::new();
-    for (path, &bytes) in paths.iter().zip(path_bytes) {
-        let Some(letter) = drive_letter(path) else {
-            continue;
-        };
-        match split.iter_mut().find(|(l, _)| *l == letter) {
-            Some((_, total)) => *total = total.saturating_add(bytes),
-            None => split.push((letter, bytes)),
-        }
-    }
-    split
 }
 
 #[derive(Clone, Copy)]
@@ -539,8 +550,8 @@ struct WindowState {
     summary: Summary,
     map: DiskMapView,
     blocklist: OnceCell<HardBlocklist>,
-    /// Category entries of the filter list, after the fixed ones.
-    filter_categories: RefCell<Vec<String>>,
+    /// Groups in the filter list, after the fixed entries.
+    filter_groups: RefCell<Vec<Group>>,
     has_scan: Cell<bool>,
     progress: Cell<Progress>,
     /// Visible end of the progress line. It follows `progress` smoothly.
@@ -561,10 +572,16 @@ struct WindowState {
     covered_paths: RefCell<HashSet<String>>,
     wsl_reports: RefCell<Vec<WslDiskReport>>,
     rows: RefCell<Vec<UiRow>>,
+    /// Rows that the filter shows, also those in closed groups.
     visible_indices: RefCell<Vec<usize>>,
+    /// What the list shows, from the top to the bottom.
+    lines: RefCell<Vec<Line>>,
+    open_groups: RefCell<Vec<Group>>,
+    /// The open groups from before a search, because a search opens all groups.
+    open_before_search: RefCell<Option<Vec<Group>>>,
     next_uid: Cell<u64>,
     filter: RefCell<RowFilter>,
-    sort: Cell<Option<SortOrder>>,
+    sort: Cell<SortOrder>,
     bar_scale: Cell<BarScale>,
     drives: RefCell<Option<Vec<DriveSpaceInfo>>>,
     tree: TreePanel,
@@ -692,13 +709,13 @@ unsafe fn create_main_window(
     // An invalid list is reported in the log here, and it stops every scan until it is repaired.
     let ignore_list = UserState::load_ignore_lists(&ignore_dirs).unwrap_or_default();
     let settings = UserState::load_settings(&state_dir);
-    let sort = settings
-        .sort_column
-        .filter(|column| *column < COLUMNS.len())
-        .map(|column| SortOrder {
-            column,
-            ascending: settings.sort_ascending,
-        });
+    let sort_column = COLUMNS
+        .iter()
+        .position(|(title, ..)| settings.sort_by.as_deref() == Some(*title));
+    let sort = sort_column.map_or(DEFAULT_SORT, |column| SortOrder {
+        column,
+        ascending: settings.sort_ascending,
+    });
     let (window_width, window_height) = settings
         .window_size
         .unwrap_or((DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT));
@@ -736,7 +753,7 @@ unsafe fn create_main_window(
         summary: Summary::new(),
         map: DiskMapView::new(),
         blocklist: OnceCell::new(),
-        filter_categories: RefCell::default(),
+        filter_groups: RefCell::default(),
         has_scan: Cell::new(false),
         progress: Cell::new(Progress::Idle),
         progress_shown: Cell::new(0.0),
@@ -758,11 +775,14 @@ unsafe fn create_main_window(
         wsl_reports: RefCell::default(),
         rows: RefCell::default(),
         visible_indices: RefCell::default(),
+        lines: RefCell::default(),
+        open_groups: RefCell::default(),
+        open_before_search: RefCell::default(),
         next_uid: Cell::new(1),
         sort: Cell::new(sort),
         bar_scale: Cell::default(),
         drives: RefCell::default(),
-        tree: TreePanel::new(),
+        tree: TreePanel::new(settings.show_folders),
         operation: RefCell::default(),
         tree_activity: RefCell::default(),
         events: Arc::default(),
@@ -845,11 +865,11 @@ const MENUS: [(&str, &[(usize, &str)]); 5] = [
         &[
             (IDC_BTN_SCAN, "&Scan\tF5"),
             (IDC_BTN_CLEAN, "&Clean Selected..."),
-            (IDC_BTN_RADAR, "Measure Disk Map (&Radar)"),
+            (IDC_BTN_RADAR, "&Measure Disk Map"),
             (IDC_BTN_CANCEL, "S&top Current Operation\tEsc"),
             (0, ""),
-            (IDM_IMPORT_RULES, "&Import && Audit Rule Pack..."),
-            (IDM_PERSONAL_RULE, "Create &Personal Rule..."),
+            (IDM_IMPORT_RULES, "&Import Rules..."),
+            (IDM_PERSONAL_RULE, "Add My &Own Folder..."),
             (0, ""),
             (IDC_BTN_ADMIN, "Restart as &Admin"),
             (IDM_EXIT, "E&xit"),
@@ -859,11 +879,12 @@ const MENUS: [(&str, &[(usize, &str)]); 5] = [
     (
         "&Tools",
         &[
-            (IDM_IGNORE_LIST, "&Ignore List && Overrides..."),
+            (IDM_IGNORE_LIST, "&Hidden Items..."),
             (IDM_PROJECT_FOLDERS, "&Project Folders..."),
-            (IDM_HISTORY, "Cleanup &History..."),
+            (IDM_UNDO, "&Undo Last Cleanup..."),
+            (IDM_HISTORY, "Cleanup H&istory..."),
             (IDM_WSL_ASSISTANT, "Shrink &WSL Disk..."),
-            (IDC_BTN_WSL, "&Opt-In WSL Cache Cleanup..."),
+            (IDC_BTN_WSL, "&Clean WSL Caches..."),
         ],
     ),
     (
@@ -891,17 +912,17 @@ const MENUS: [(&str, &[(usize, &str)]); 5] = [
             (IDM_CHECK_UPDATES, "&Check for Updates..."),
             (IDM_AUTO_UPDATES, "Check &Automatically Each Day"),
             (0, ""),
-            (IDM_AUDIT_EMBEDDED, "Audit &Embedded Rules"),
+            (IDM_AUDIT_EMBEDDED, "Check the &Built-in Rules"),
             (IDM_ABOUT, "A&bout wgd"),
         ],
     ),
 ];
 
 const SELECT_MENU: [(usize, &str); 4] = [
-    (IDC_BTN_SEL_T1, "All &Tier 1 Items"),
+    (IDC_BTN_SEL_T1, "All &Safe Items"),
     (IDC_BTN_SEL_NONE, "&Nothing"),
     (0, ""),
-    (IDC_BTN_IGNORE, "&Ignore the Current Row"),
+    (IDC_BTN_IGNORE, "&Hide the Current Item"),
 ];
 
 /// Submenus belong to the bar, and the bar is destroyed together with its window.
@@ -1028,6 +1049,12 @@ impl WindowState {
             WM_DRAWITEM => {
                 self.on_draw_item(&*(lparam as *const DRAWITEMSTRUCT));
                 1
+            }
+            WM_APP_TOGGLE_GROUP => {
+                if let Some(group) = GROUPS.get(wparam) {
+                    self.toggle_group(*group);
+                }
+                0
             }
             WM_APP_WORKER_EVENT => {
                 self.drain_worker_events();
@@ -1170,11 +1197,12 @@ impl WindowState {
         let sort = self.sort.get();
         UiSettings {
             dark: self.theme_choice.get(),
-            sort_column: sort.map(|s| s.column),
-            sort_ascending: sort.is_some_and(|s| s.ascending),
+            sort_by: Some(COLUMNS[sort.column].0.to_string()),
+            sort_ascending: sort.ascending,
             show_empty: self.filter.borrow().show_empty,
             project_folders: self.project_folders.borrow().clone(),
             show_log: self.show_log.get(),
+            show_folders: self.tree.is_wanted(),
             check_updates: self.check_updates.get(),
             last_update_check: self.last_update_check.get(),
             ..settings
@@ -1233,10 +1261,10 @@ impl WindowState {
                 true
             }
             Err(e) => {
-                let text = format!("The ignore list cannot be loaded: {e}");
+                let text = format!("The list of hidden items cannot be loaded: {e}");
                 self.log(&text);
                 let text = format!("{text}\n\nRepair or delete the file, then try again.");
-                self.tell("Ignore List", &text, Tone::Warning);
+                self.tell("Hidden Items", &text, Tone::Warning);
                 false
             }
         }
@@ -1308,7 +1336,7 @@ impl WindowState {
         );
         let chk_dry_run = make(
             "BUTTON",
-            "Dry run",
+            "Preview only",
             WS_GROUP | WS_TABSTOP | BS_AUTOCHECKBOX as u32,
             IDC_CHK_DRY_RUN,
         );
@@ -1318,14 +1346,14 @@ impl WindowState {
         let summary = make("STATIC", "", SS_OWNERDRAW | SS_NOTIFY, IDC_SUMMARY);
         let progress = owner_drawn(IDC_PROGRESS);
         // The name of an EDIT or COMBOBOX control is the text of the STATIC control before it.
-        create_name(hwnd, "Filter");
+        create_name(hwnd, "Search");
         let edt_filter = make(
             "EDIT",
             "",
             WS_TABSTOP | ES_AUTOHSCROLL as u32,
             IDC_EDT_FILTER,
         );
-        create_name(hwnd, "Type or category");
+        create_name(hwnd, "Type or group");
         let cmb_filter = make(
             "COMBOBOX",
             "",
@@ -1333,6 +1361,7 @@ impl WindowState {
             IDC_CMB_FILTER,
         );
         let btn_select = push("Select", IDC_BTN_SELECT);
+        create_name(hwnd, "Items to clean");
         let listview = make(
             "SysListView32",
             "Items to clean",
@@ -1357,7 +1386,8 @@ impl WindowState {
         ShowWindow(btn_update, SW_HIDE);
         let btn_admin = push(admin_label, IDC_BTN_ADMIN);
         let blocklist = owner_drawn(IDC_BLOCKLIST);
-        set_text(blocklist, "Hard Blocklist active");
+        set_text(blocklist, "Own files protected");
+        create_name(hwnd, "Log");
         let log = make(
             "EDIT",
             "",
@@ -1394,7 +1424,7 @@ impl WindowState {
 
     unsafe fn init_controls(&self) {
         let c = self.controls();
-        // Dry Run is checked by default for safety.
+        // Checked at each start for safety.
         SendMessageW(c.chk_dry_run, BM_SETCHECK, BST_CHECKED as WPARAM, 0);
         SendMessageW(c.view_clean, BM_SETCHECK, BST_CHECKED as WPARAM, 0);
         if self.ctx.is_elevated {
@@ -1456,35 +1486,34 @@ impl WindowState {
         SendMessageW(c.log, EM_SETLIMITTEXT, 0x7FFF_FFFE, 0);
     }
 
-    /// Fixed kinds first, then the categories of the last scan. Keeps the current choice.
+    /// Fixed kinds first, then the groups of the last scan. Keeps the current choice.
     unsafe fn fill_filter_list(&self) {
         let combo = self.controls().cmb_filter;
-        let current = self.filter.borrow().category.clone();
+        let current = self.filter.borrow().group;
         let index = SendMessageW(combo, CB_GETCURSEL, 0, 0).max(0) as usize;
-        let mut categories: Vec<String> = {
+        let groups: Vec<Group> = {
             let rows = self.rows.borrow();
-            let names: HashSet<&String> = rows.iter().map(|r| &r.category).collect();
-            names.into_iter().cloned().collect()
+            let has = |group: &Group| rows.iter().any(|r| r.group == *group);
+            GROUPS.into_iter().filter(has).collect()
         };
-        categories.sort();
         SendMessageW(combo, CB_RESETCONTENT, 0, 0);
         let labels: Vec<String> = ROW_KINDS
             .iter()
             .map(|(label, _)| label.to_string())
-            .chain(categories.iter().map(|c| format!("Category: {c}")))
+            .chain(groups.iter().map(|g| format!("Only {}", g.name())))
             .collect();
         fill_combo(combo, labels.iter().map(String::as_str));
-        let choice = match &current {
+        let choice = match current {
             None => index.min(ROW_KINDS.len() - 1),
-            Some(name) => categories
+            Some(group) => groups
                 .iter()
-                .position(|c| c == name)
+                .position(|g| *g == group)
                 .map_or(0, |i| i + ROW_KINDS.len()),
         };
         SendMessageW(combo, CB_SETCURSEL, choice, 0);
-        self.filter_categories.replace(categories);
+        self.filter_groups.replace(groups);
         if choice == 0 && current.is_some() {
-            self.filter.borrow_mut().category = None;
+            self.filter.borrow_mut().group = None;
         }
     }
 
@@ -1524,16 +1553,16 @@ impl WindowState {
             self.theme.label()
         ));
         self.log(
-            "The Hard Blocklist is active. Dry run is on by default. Nothing is deleted automatically.",
+            "Preview only is on, so nothing is deleted. Your documents, pictures, and logins are always protected.",
         );
         self.log(&format!(
-            "State dir: {} ({} ignored path(s) loaded). Click [Scan] to see what can be cleaned.",
+            "Settings folder: {} ({} hidden path(s)). Click Scan to see what can be cleaned.",
             self.state_dir.display(),
             self.ignore_list.borrow().len()
         ));
         if let Err(e) = UserState::load_ignore_lists(&self.ignore_dirs) {
             self.log(&format!(
-                "WARNING: {e}. Scan and Radar are blocked until the ignore list is repaired."
+                "WARNING: {e}. Scan and Measure do not work until this list is repaired."
             ));
         }
     }
@@ -1542,7 +1571,7 @@ impl WindowState {
         if self.ctx.is_elevated {
             "Administrator"
         } else {
-            "Standard User"
+            "Standard user"
         }
     }
 
@@ -1599,7 +1628,7 @@ impl WindowState {
         }
         let clean_w = px(148);
         let scan_w = px(92);
-        let dry_w = px(104);
+        let dry_w = px(134);
         let clean_x = width - margin - clean_w;
         let scan_x = clean_x - gap - scan_w;
         place(c.btn_clean, clean_x, top, clean_w, bar_h);
@@ -1647,10 +1676,7 @@ impl WindowState {
             ShowWindow(control, show(!clean_view));
         }
 
-        let mut window_rc: RECT = std::mem::zeroed();
-        GetWindowRect(self.hwnd.get(), &mut window_rc);
-        let wide_window = window_rc.right - window_rc.left >= px(TREE_MIN_WINDOW_WIDTH);
-        let show_tree = self.tree.update_visibility(wide_window, clean_view);
+        let show_tree = self.tree.update_visibility(clean_view);
         if !clean_view {
             let up_w = px(68);
             let measure_w = px(104);
@@ -1667,7 +1693,7 @@ impl WindowState {
         }
 
         let tree_w = if show_tree {
-            (inner_w * 28 / 100).max(px(250))
+            (inner_w * 28 / 100).max(px(180))
         } else {
             0
         };
@@ -1699,19 +1725,15 @@ impl WindowState {
         let px = |v: i32| scale(v, self.dpi.get());
         let mut widths = COLUMNS.map(|(_, w, _)| px(w));
         let available = list_w - px(20);
-        widths[COL_STATUS] = px(MIN_STATUS_WIDTH);
-        for column in OPTIONAL_COLUMNS {
-            if widths.iter().sum::<i32>() > available {
-                widths[column] = 0;
-            }
-        }
-        let used: i32 = widths.iter().sum();
-        let stretched = if widths[COL_STATUS] > 0 {
-            COL_STATUS
+        let fixed = widths[COL_NAME] + widths[COL_SAFETY] + widths[COL_SIZE];
+        let note = available - fixed;
+        if note >= px(MIN_NOTE_WIDTH) {
+            widths[COL_NOTE] = note;
         } else {
-            COL_NAME
-        };
-        widths[stretched] = (widths[stretched] + available - used).max(px(90));
+            // The names are more important than the notes.
+            widths[COL_NOTE] = 0;
+            widths[COL_NAME] = (widths[COL_NAME] + note).max(px(90));
+        }
         for (column, w) in widths.into_iter().enumerate() {
             let list = self.controls().listview;
             SendMessageW(list, LVM_SETCOLUMNWIDTH, column, w as LPARAM);
@@ -1897,15 +1919,16 @@ impl WindowState {
         self.summary.category_at(at.x as f32, at.y as f32)
     }
 
-    /// Shows only the clicked category, or all rows after a second click.
+    /// Shows only the clicked group, or all rows after a second click.
     unsafe fn on_summary_click(&self) {
         let Some(name) = self.category_at_cursor() else {
             return;
         };
         let index = {
-            let categories = self.filter_categories.borrow();
-            let same = self.filter.borrow().category.as_ref() == Some(&name);
-            let found = categories.iter().position(|c| *c == name);
+            let groups = self.filter_groups.borrow();
+            let current = self.filter.borrow().group;
+            let same = current.is_some_and(|group| group.name() == name);
+            let found = groups.iter().position(|group| group.name() == name);
             found.filter(|_| !same).map_or(0, |i| i + ROW_KINDS.len())
         };
         SendMessageW(self.controls().cmb_filter, CB_SETCURSEL, index, 0);
@@ -2046,6 +2069,7 @@ impl WindowState {
                 );
                 match total {
                     0 => "Ready".to_string(),
+                    1 if shown == 1 => "1 item".to_string(),
                     _ if shown == total => format!("{total} items"),
                     _ => format!("{shown} of {total} items shown"),
                 }
@@ -2055,15 +2079,20 @@ impl WindowState {
         custom_draw::redraw(activity);
     }
 
-    /// The status column is often too narrow for the notes of a row.
+    /// The last column can be too narrow for the note of a row.
     unsafe fn selected_details(&self) -> Option<String> {
         if self.view.get() != View::Clean {
             return None;
         }
-        let index = self.selected_master_index()?;
+        let position = self.selected_position()?;
+        if let Some(line) = self.group_at(position) {
+            let (group, count) = (line.group, line.count());
+            return Some(format!("{}: {}, {count}", group.name(), group.summary()));
+        }
+        let index = self.master_index(position)?;
         let rows = self.rows.borrow();
         let row = rows.get(index)?;
-        Some(format!("{}: {}", row.name, row.status))
+        Some(format!("{}: {}", row.name, row.note()))
     }
 
     unsafe fn set_operation(&self, text: String) {
@@ -2135,6 +2164,7 @@ impl WindowState {
             IDC_BTN_WSL,
             IDC_BTN_ADMIN,
             IDM_IMPORT_RULES,
+            IDM_UNDO,
             IDM_IGNORE_LIST,
             IDM_PROJECT_FOLDERS,
             IDM_PERSONAL_RULE,
@@ -2192,26 +2222,83 @@ impl WindowState {
         let text = window_text(c.edt_filter).trim().to_lowercase();
         let index = SendMessageW(c.cmb_filter, CB_GETCURSEL, 0, 0).max(0) as usize;
         let kind = ROW_KINDS.get(index).map_or(RowKind::All, |(_, kind)| *kind);
-        let category = index
+        let group = index
             .checked_sub(ROW_KINDS.len())
-            .and_then(|i| self.filter_categories.borrow().get(i).cloned());
+            .and_then(|i| self.filter_groups.borrow().get(i).copied());
         let show_empty = self.filter.borrow().show_empty;
         self.filter.replace(RowFilter {
             text,
             kind,
-            category,
+            group,
             show_empty,
         });
+        self.open_groups_for_search();
         self.rebuild_list(self.selected_uid());
     }
 
-    unsafe fn sort_by_column(&self, column: usize) {
-        let ascending = match self.sort.get() {
-            Some(sort) if sort.column == column => !sort.ascending,
-            // Numbers start with the largest value, text with A.
-            _ => !matches!(column, COL_SIZE | COL_FILES),
+    /// A search opens all groups. After it, the groups are as before.
+    fn open_groups_for_search(&self) {
+        let searching = self.filter.borrow().is_search();
+        let before = self.open_before_search.take();
+        let open = match (searching, before) {
+            (true, None) => {
+                let old = self.open_groups.replace(GROUPS.to_vec());
+                self.open_before_search.replace(Some(old));
+                return;
+            }
+            (true, before) => {
+                self.open_before_search.replace(before);
+                return;
+            }
+            (false, before) => before,
         };
-        self.sort.set(Some(SortOrder { column, ascending }));
+        if let Some(open) = open {
+            self.open_groups.replace(open);
+        }
+    }
+
+    unsafe fn toggle_group(&self, group: Group) {
+        let opened = {
+            let mut open = self.open_groups.borrow_mut();
+            let count = open.len();
+            open.retain(|g| *g != group);
+            let opened = open.len() == count;
+            if opened {
+                open.push(group);
+            }
+            opened
+        };
+        self.rebuild_list(Some(group_uid(group)));
+        if !opened {
+            return;
+        }
+        // Show as many of the new lines as possible, but never without their group.
+        let position = self.selected_position().unwrap_or(0);
+        let count = match self.lines.borrow().get(position) {
+            Some(Line::Group(line)) => line.items,
+            _ => 0,
+        };
+        let list = self.controls().listview;
+        SendMessageW(list, LVM_ENSUREVISIBLE, position + count, 0);
+        SendMessageW(list, LVM_ENSUREVISIBLE, position, 0);
+    }
+
+    fn group_at(&self, position: usize) -> Option<GroupLine> {
+        match self.lines.borrow().get(position) {
+            Some(Line::Group(line)) => Some(line.clone()),
+            _ => None,
+        }
+    }
+
+    unsafe fn sort_by_column(&self, column: usize) {
+        let sort = self.sort.get();
+        // Numbers start with the largest value, text with A.
+        let ascending = if sort.column == column {
+            !sort.ascending
+        } else {
+            column != COL_SIZE
+        };
+        self.sort.set(SortOrder { column, ascending });
         self.rebuild_list(self.selected_uid());
     }
 
@@ -2222,7 +2309,8 @@ impl WindowState {
             item.mask = HDI_FORMAT;
             SendMessageW(header, HDM_GETITEMW, column, &mut item as *mut _ as LPARAM);
             item.fmt &= !(HDF_SORTUP | HDF_SORTDOWN);
-            if let Some(sort) = self.sort.get().filter(|s| s.column == column) {
+            let sort = self.sort.get();
+            if sort.column == column {
                 item.fmt |= if sort.ascending {
                     HDF_SORTUP
                 } else {
@@ -2237,24 +2325,29 @@ impl WindowState {
     /// `selected` must be read before the master rows change, because positions are remapped.
     unsafe fn rebuild_list(&self, selected: Option<u64>) {
         let list = self.controls().listview;
-        let visible = compute_visible(&self.rows.borrow(), &self.filter.borrow(), self.sort.get());
+        let sort = self.sort.get();
+        let visible = compute_visible(&self.rows.borrow(), &self.filter.borrow(), sort);
+        let top = SendMessageW(list, LVM_GETTOPINDEX, 0, 0).max(0) as usize;
 
         self.updating_list.set(true);
         SendMessageW(list, WM_SETREDRAW, 0, 0);
         SendMessageW(list, LVM_DELETEALLITEMS, 0, 0);
         self.visible_indices.replace(visible);
+        self.compute_lines();
         {
             let rows = self.rows.borrow();
-            let visible = self.visible_indices.borrow();
-            self.bar_scale
-                .set(BarScale::of(visible.iter().map(|&i| &rows[i])));
-            for (position, &index) in visible.iter().enumerate() {
-                let row = &rows[index];
-                insert_list_row(list, position, row);
-                if selected == Some(row.uid) {
+            let lines = self.lines.borrow();
+            for (position, line) in lines.iter().enumerate() {
+                insert_list_line(list, position, line, &rows);
+                if selected == Some(line_uid(line, &rows)) {
                     let flags = LVIS_SELECTED | LVIS_FOCUSED;
                     set_item_state(list, position, flags, flags);
                 }
+            }
+            // The list must not jump to the top.
+            if let Some(last) = lines.len().checked_sub(1) {
+                SendMessageW(list, LVM_ENSUREVISIBLE, last, 0);
+                SendMessageW(list, LVM_ENSUREVISIBLE, top.min(last), 0);
             }
         }
         if let Some(position) = self.selected_position() {
@@ -2269,6 +2362,46 @@ impl WindowState {
         self.update_activity();
     }
 
+    /// Call this after each change of a check, because it changes the box of the group too.
+    fn compute_lines(&self) {
+        let rows = self.rows.borrow();
+        let open = self.open_groups.borrow();
+        let lines = groups::compute_lines(
+            &rows,
+            &self.visible_indices.borrow(),
+            &open,
+            self.sort.get(),
+        );
+        let visible = self.visible_indices.borrow();
+        let mut bars = BarScale::of(visible.iter().map(|&i| &rows[i]));
+        for line in &lines {
+            if let Line::Group(line) = line {
+                bars.include(line);
+            }
+        }
+        self.bar_scale.set(bars);
+        self.lines.replace(lines);
+    }
+
+    /// Shows the checks of the master rows in the list.
+    unsafe fn sync_checks(&self) {
+        self.compute_lines();
+        self.updating_list.set(true);
+        {
+            let list = self.controls().listview;
+            let rows = self.rows.borrow();
+            for (position, line) in self.lines.borrow().iter().enumerate() {
+                set_item_checked(list, position, line_checked(line, &rows));
+                if let Line::Group(line) = line {
+                    set_item_text(list, position, COL_NAME, &line.spoken());
+                }
+            }
+        }
+        self.updating_list.set(false);
+        custom_draw::redraw(self.controls().listview);
+        self.update_totals();
+    }
+
     unsafe fn selected_position(&self) -> Option<usize> {
         let position = SendMessageW(
             self.controls().listview,
@@ -2279,8 +2412,12 @@ impl WindowState {
         usize::try_from(position).ok()
     }
 
+    /// `None` for a group.
     fn master_index(&self, position: usize) -> Option<usize> {
-        self.visible_indices.borrow().get(position).copied()
+        match self.lines.borrow().get(position) {
+            Some(Line::Row(index)) => Some(*index),
+            _ => None,
+        }
     }
 
     unsafe fn selected_master_index(&self) -> Option<usize> {
@@ -2288,24 +2425,17 @@ impl WindowState {
     }
 
     unsafe fn selected_uid(&self) -> Option<u64> {
-        self.selected_master_index()
-            .map(|index| self.rows.borrow()[index].uid)
+        let position = self.selected_position()?;
+        let lines = self.lines.borrow();
+        Some(line_uid(lines.get(position)?, &self.rows.borrow()))
     }
 
-    /// Checks exactly the rows for which `want` is true, including rows hidden by the filter.
+    /// Checks exactly the rows for which `want` is true, including rows hidden by the search.
     unsafe fn set_checks(&self, want: impl Fn(&UiRow) -> bool) {
         for row in self.rows.borrow_mut().iter_mut() {
             row.checked = !row.read_only && want(row);
         }
-        self.updating_list.set(true);
-        {
-            let rows = self.rows.borrow();
-            for (position, &index) in self.visible_indices.borrow().iter().enumerate() {
-                set_item_checked(self.controls().listview, position, rows[index].checked);
-            }
-        }
-        self.updating_list.set(false);
-        self.update_totals();
+        self.sync_checks();
     }
 
     fn take_uid(&self) -> u64 {
@@ -2335,19 +2465,12 @@ impl WindowState {
             IDM_TOGGLE_EMPTY => self.toggle_empty_rows(),
             IDC_BTN_ADMIN => self.restart_as_admin(),
             IDC_BTN_SEL_T1 => {
-                let elevated = self.ctx.is_elevated;
-                self.set_checks(|row| {
-                    row.tier == 1
-                        && (elevated || !row.requires_admin)
-                        && (row.bytes > 0 || row.files > 0)
-                });
+                self.set_checks(|row| row.is_safe_choice);
             }
             IDC_BTN_SEL_NONE => self.set_checks(|_| false),
             IDC_BTN_IGNORE => match self.selected_master_index() {
                 Some(index) => self.ignore_row(index),
-                None => {
-                    self.log("Select a row first to add its target path(s) to wgd-ignore.json.")
-                }
+                None => self.log("Select an item first. Then you can hide it."),
             },
             IDC_BTN_WSL => self.start_wsl_cleanup(),
             IDC_BTN_THEME => self.choose_theme(Some(!self.theme.is_dark())),
@@ -2361,6 +2484,7 @@ impl WindowState {
             }
             IDM_IGNORE_LIST => dialogs::manage_ignore_list(self),
             IDM_PROJECT_FOLDERS => dialogs::manage_project_folders(self),
+            IDM_UNDO => self.undo_last_cleanup(),
             IDM_HISTORY => dialogs::show_history(self),
             IDM_WSL_ASSISTANT => dialogs::show_wsl_assistant(self),
             IDM_TOGGLE_TREE => self.show_tree(!self.tree.is_wanted()),
@@ -2377,11 +2501,11 @@ impl WindowState {
     unsafe fn show_about(&self) {
         let text = format!(
             "windows-gunk-decimator (wgd) v{}\n\n\
-             Fast, safe, single-binary native Windows disk cleaner.\n\n\
+             A fast and safe disk cleaner for Windows.\n\n\
              Enumeration: {}\n\
              Deletion: FileDispositionInfoEx (POSIX semantics)\n\
              State folder: {}\n\n\
-             The Hard Blocklist is always active.",
+             Your documents, pictures, and logins are always protected (Hard Blocklist).",
             env!("CARGO_PKG_VERSION"),
             self.enumeration_engine,
             self.state_dir.display()
@@ -2395,12 +2519,14 @@ impl WindowState {
             (IDC_LISTVIEW, NM_CUSTOMDRAW) => {
                 let cd = &*(lparam as *const NMLVCUSTOMDRAW);
                 let rows = self.rows.borrow();
-                let row = self
-                    .master_index(cd.nmcd.dwItemSpec)
-                    .and_then(|i| rows.get(i));
+                let lines = self.lines.borrow();
+                let content = lines.get(cd.nmcd.dwItemSpec).map(|line| match line {
+                    Line::Group(line) => custom_draw::Content::Group(line),
+                    Line::Row(index) => custom_draw::Content::Row(&rows[*index]),
+                });
                 return custom_draw::draw_list_row(
                     cd,
-                    row,
+                    content,
                     self.bar_scale.get(),
                     self.ctx.is_elevated,
                     &self.gfx,
@@ -2433,6 +2559,20 @@ impl WindowState {
                     self.sort_by_column(column);
                 }
             }
+            (IDC_LISTVIEW, NM_CLICK) => {
+                let info = &*(lparam as *const NMITEMACTIVATE);
+                let mut hit: LVHITTESTINFO = std::mem::zeroed();
+                hit.pt = info.ptAction;
+                let list = self.controls().listview;
+                SendMessageW(list, LVM_HITTEST, 0, &mut hit as *mut _ as LPARAM);
+                if hit.flags & LVHT_ONITEMSTATEICON != LVHT_ONITEMSTATEICON {
+                    self.post_toggle(usize::try_from(info.iItem).ok(), None);
+                }
+            }
+            (IDC_LISTVIEW, LVN_KEYDOWN) => {
+                let key = (*(lparam as *const NMLVKEYDOWN)).wVKey;
+                self.on_list_key(key);
+            }
             (IDC_LISTVIEW, NM_RCLICK | NM_DBLCLK) => {
                 let info = &*(lparam as *const NMITEMACTIVATE);
                 let index = usize::try_from(info.iItem)
@@ -2449,6 +2589,41 @@ impl WindowState {
         0
     }
 
+    /// The list cannot change its lines while it handles a click, so this happens a little later.
+    /// `open` is the wanted state.
+    unsafe fn post_toggle(&self, position: Option<usize>, open: Option<bool>) {
+        let line = position.and_then(|position| self.group_at(position));
+        if let Some(line) = line.filter(|line| open != Some(line.open)) {
+            let index = line.group as usize;
+            PostMessageW(self.hwnd.get(), WM_APP_TOGGLE_GROUP, index, 0);
+        }
+    }
+
+    /// The same keys as in a tree: right opens, left closes or goes to the group.
+    unsafe fn on_list_key(&self, key: u16) {
+        let Some(position) = self.selected_position() else {
+            return;
+        };
+        match key {
+            VK_RIGHT | VK_ADD => self.post_toggle(Some(position), Some(true)),
+            VK_LEFT | VK_SUBTRACT => {
+                let group = (0..=position)
+                    .rev()
+                    .find(|&p| self.group_at(p).is_some())
+                    .unwrap_or(0);
+                if group == position {
+                    self.post_toggle(Some(position), Some(false));
+                } else if key == VK_LEFT {
+                    let flags = LVIS_SELECTED | LVIS_FOCUSED;
+                    let list = self.controls().listview;
+                    set_item_state(list, group, flags, flags);
+                    SendMessageW(list, LVM_ENSUREVISIBLE, group, 0);
+                }
+            }
+            _ => {}
+        }
+    }
+
     unsafe fn fill_tooltip(&self, info: &NMLVGETINFOTIPW) {
         const MAX_PATHS: usize = 8;
         let rows = self.rows.borrow();
@@ -2462,7 +2637,11 @@ impl WindowState {
         if capacity == 0 || info.pszText.is_null() {
             return;
         }
-        let mut text = format!("{}\r\n{}", row.name, row.status);
+        let files = tree::group_digits(row.files);
+        let mut text = format!("{} ({files} files)\r\n{}", row.name, row.note());
+        if !row.notes.is_empty() {
+            text.push_str(&format!("\r\n{}", row.notes));
+        }
         for path in row.paths.iter().take(MAX_PATHS) {
             text.push_str(&format!("\r\n{}", path.display()));
         }
@@ -2478,12 +2657,16 @@ impl WindowState {
         let Ok(position) = usize::try_from(change.iItem) else {
             return;
         };
-        let Some(index) = self.master_index(position) else {
-            return;
-        };
         if change.uChanged & LVIF_STATE == 0 {
             return;
         }
+        if let Some(line) = self.group_at(position) {
+            self.on_group_changed(&line, change);
+            return;
+        }
+        let Some(index) = self.master_index(position) else {
+            return;
+        };
         if change.uNewState & LVIS_SELECTED != 0 && change.uOldState & LVIS_SELECTED == 0 {
             self.inspect_row(index);
             self.update_activity();
@@ -2504,21 +2687,46 @@ impl WindowState {
             (row.read_only, needs_admin, personal, row.name.clone())
         };
         if checked && read_only {
-            self.updating_list.set(true);
-            set_item_checked(self.controls().listview, position, false);
-            self.updating_list.set(false);
-            self.log("Read-only item cannot be selected for deletion (double-click to open in Explorer).");
+            self.log("wgd never deletes this item. It is only for information. Double-click it to open its folder.");
         } else if checked && needs_admin {
             self.log(&format!(
-                "Note: \"{name}\" requires Administrator privileges — click [Restart as Admin] to clean it."
+                "Only an administrator can delete \"{name}\". Click [Restart as Admin] to clean it."
             ));
         }
         if checked && personal {
             self.log(&format!(
-                "WARNING: \"{name}\" contains personal data, not only caches. It cannot be restored after a cleanup."
+                "\"{name}\" contains your own data, not only temporary files. wgd asks you again before the cleanup."
             ));
         }
-        self.update_totals();
+        self.sync_checks();
+    }
+
+    unsafe fn on_group_changed(&self, line: &GroupLine, change: &NMLISTVIEW) {
+        if change.uNewState & LVIS_SELECTED != 0 && change.uOldState & LVIS_SELECTED == 0 {
+            self.reset_tree("select an item to see its folders");
+        }
+        let image = |state: u32| (state & LVIS_STATEIMAGEMASK) >> 12;
+        let (old, new) = (image(change.uOldState), image(change.uNewState));
+        if old == new || new == 0 {
+            return;
+        }
+        // A click on the box of a group checks only its safe rows. Rows to review need their own
+        // click, because the user must read them.
+        let check = matches!(line.check, Check::Empty | Check::Partly);
+        for &index in self.visible_indices.borrow().iter() {
+            let row = &mut self.rows.borrow_mut()[index];
+            if row.group == line.group && (row.is_safe_choice || !check) {
+                row.checked = check;
+            }
+        }
+        if check && line.review > 0 {
+            self.log(&format!(
+                "Only the safe items of {} are selected. Open the group to look at the items to review.",
+                line.group.name()
+            ));
+        }
+        self.sync_checks();
+        self.update_activity();
     }
 
     unsafe fn show_tree(&self, show: bool) {
@@ -2598,6 +2806,7 @@ impl WindowState {
                 if live {
                     self.drives_before.replace(self.summary.drives());
                 }
+                let recycled = report.total_bytes_recycled;
                 self.show_clean_report(report);
                 self.finish_operation();
                 if live {
@@ -2605,6 +2814,9 @@ impl WindowState {
                     if let Some(index) = self.selected_master_index() {
                         self.inspect_row(index);
                     }
+                }
+                if live && recycled > 0 && !self.close_pending.get() {
+                    self.show_recycled(recycled);
                 }
             }
             UiEvent::MapComplete(map) => {
@@ -2643,6 +2855,11 @@ impl WindowState {
                 self.finish_operation();
                 self.refresh_drives();
             }
+            UiEvent::UndoComplete { restored, problems } => {
+                self.finish_operation();
+                self.refresh_drives();
+                self.show_undo_result(restored, &problems);
+            }
             UiEvent::Error(err) => {
                 self.log(&format!("Error: {err}"));
                 self.finish_operation();
@@ -2657,9 +2874,8 @@ impl WindowState {
         if !self.reload_ignore_list() {
             return;
         }
-        let engine = self.enumeration_engine;
         self.begin_operation(
-            format!("Scanning [{engine}]: loading rules"),
+            "Scanning: loading the rules".to_string(),
             Progress::Part(0.0),
         );
         self.log("Starting read-only scan...");
@@ -2686,7 +2902,7 @@ impl WindowState {
                     queue.push(UiEvent::Progress {
                         current,
                         total,
-                        activity: format!("Scanning [{engine}]: {current}/{total} — {name}"),
+                        activity: format!("Scanning {current} of {total}: {name}"),
                     });
                 },
             );
@@ -2726,23 +2942,25 @@ impl WindowState {
                 tier.0 += 1;
                 tier.1 = tier.1.saturating_add(item.bytes);
             }
+            let elevated = self.ctx.is_elevated;
             rows.push(UiRow {
                 uid: self.take_uid(),
                 checked: item.checked_default && !item.read_only,
                 rule_id: item.rule_id.clone(),
                 name: item.name.clone(),
-                tier_label: format!("Tier {}", item.tier),
                 tier: item.tier,
-                category: item.category.clone(),
+                group: Group::of(&item.category),
                 bytes: item.bytes,
                 files: item.files,
-                status: if item.notes.is_empty() {
-                    item.status.clone()
-                } else {
-                    format!("{} — {}", item.status, item.notes)
-                },
+                status: plain_status(&item, elevated),
+                summary: item.summary.clone(),
+                notes: item.notes.clone(),
+                is_safe_choice: item.tier == 1
+                    && !item.read_only
+                    && (elevated || !item.requires_admin)
+                    && (item.bytes > 0 || item.files > 0),
                 paths: item.paths.clone(),
-                drive_bytes: drive_split(&item.paths, &item.path_bytes),
+                drive_bytes: split_by_drive(&item.paths, &item.path_bytes),
                 requires_admin: item.requires_admin,
                 read_only: item.read_only,
                 is_radar: false,
@@ -2754,11 +2972,11 @@ impl WindowState {
             let file_name = disk.path.file_name().unwrap_or(disk.path.as_os_str());
             rows.push(self.read_only_row(
                 "WSL",
-                format!("[WSL] {}", file_name.to_string_lossy()),
+                format!("Linux disk {}", file_name.to_string_lossy()),
                 disk.path.clone(),
                 disk.bytes,
                 1,
-                "Read-only (never deletable)",
+                "Never deleted. See Shrink WSL Disk in the Tools menu.",
             ));
         }
 
@@ -2767,7 +2985,7 @@ impl WindowState {
             total.1 = total.1.saturating_sub(bytes);
         }
         self.log(&format!(
-            "Scan complete in {:.2}s: {} Tier 1 item(s) ({}), {} Tier 2 item(s) ({}).",
+            "Scan complete in {:.2}s: {} safe item(s) ({}), {} item(s) to review ({}).",
             report.elapsed_ms as f64 / 1000.0,
             tier1.0,
             format_bytes(tier1.1),
@@ -2776,7 +2994,7 @@ impl WindowState {
         ));
         for disk in &report.wsl_reports {
             self.log(&format!(
-                "WSL VHDX (read-only): {} = {}",
+                "Linux disk (only for information): {} = {}",
                 disk.path.display(),
                 format_bytes(disk.bytes)
             ));
@@ -2798,7 +3016,7 @@ impl WindowState {
         self.summary.open_loupe();
         self.start_animation();
         self.map.rebuild(self);
-        self.reset_tree("select a row to see its folders");
+        self.reset_tree("select an item to see its folders");
         // An empty panel would waste the space, and the keyboard needs a start row.
         let flags = LVIS_SELECTED | LVIS_FOCUSED;
         set_item_state(self.controls().listview, 0, flags, flags);
@@ -2811,19 +3029,21 @@ impl WindowState {
         path: PathBuf,
         bytes: u64,
         files: u64,
-        status: &str,
+        summary: &str,
     ) -> UiRow {
         UiRow {
             uid: self.take_uid(),
             checked: false,
             rule_id: format!("__{}__", kind.to_lowercase()),
             name,
-            tier_label: kind.to_string(),
             tier: 2,
-            category: kind.to_string(),
+            group: Group::of(kind),
             bytes,
             files,
-            status: status.to_string(),
+            status: String::new(),
+            summary: summary.to_string(),
+            notes: String::new(),
+            is_safe_choice: false,
             paths: vec![path],
             drive_bytes: Vec::new(),
             requires_admin: false,
@@ -2928,14 +3148,14 @@ impl WindowState {
             .map(|e| {
                 self.read_only_row(
                     "Radar",
-                    format!("[Radar] {}", e.path.display()),
+                    e.path.display().to_string(),
                     e.path,
                     e.bytes,
                     e.files,
                     if e.protected {
-                        "Protected, read-only (double-click to open)"
+                        "Protected. wgd never deletes it."
                     } else {
-                        "Read-only (double-click to open)"
+                        "Not in the rules of wgd. Double-click to look inside."
                     },
                 )
             })
@@ -2962,10 +3182,10 @@ impl WindowState {
             append_menu_item(menu, IDM_CTX_OPEN_LEVEL, "Show Content in Map");
         }
         append_menu_item(menu, IDM_CTX_OPEN_EXPLORER, "Open in Explorer");
-        append_menu_item(menu, IDM_CTX_COPY_PATHS, "Copy Path to Clipboard");
+        append_menu_item(menu, IDM_CTX_COPY_PATHS, "Copy the Path");
         if is_dir {
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
-            append_menu_item(menu, IDM_CTX_PERSONAL_RULE, "Create Personal Rule...");
+            append_menu_item(menu, IDM_CTX_PERSONAL_RULE, "Add as My Own Folder...");
             if self.busy.get() {
                 EnableMenuItem(menu, IDM_CTX_PERSONAL_RULE as u32, MF_GRAYED);
             }
@@ -3003,7 +3223,7 @@ impl WindowState {
         if self.busy.get() {
             return;
         }
-        // Checked rows hidden by the filter are included; the confirmation says so.
+        // Checked rows hidden by the search are included; the confirmation says so.
         let mut items: Vec<ScanItem> = self
             .rows
             .borrow()
@@ -3016,8 +3236,8 @@ impl WindowState {
             })
             .collect();
         if items.is_empty() {
-            let text = "Run Scan first, and then check one or more items in the list.";
-            self.tell("Nothing is checked", text, Tone::Info);
+            let text = "Click Scan first. Then select one or more items in the list.";
+            self.tell("Nothing is selected", text, Tone::Info);
             return;
         }
 
@@ -3029,8 +3249,12 @@ impl WindowState {
         }
 
         let dry_run = self.is_dry_run();
+        if !dry_run && !self.confirm_admin_items(&mut items) {
+            return;
+        }
+        let too_large = plan_recycling(&mut items, room_on_drive);
         if !dry_run {
-            if !self.confirm_admin_items(&mut items) {
+            if !self.confirm_too_large(&mut items, &too_large) {
                 return;
             }
             let remaining_ids: HashSet<&str> = items.iter().map(|i| i.rule_id.as_str()).collect();
@@ -3061,14 +3285,13 @@ impl WindowState {
         }
         self.begin_operation(format!("{verb}: preparing"), Progress::Part(0.0));
         self.log(if dry_run {
-            "Starting Dry Run preview (no files will be deleted)..."
+            "Starting the preview. Nothing is deleted..."
         } else {
             "Starting cleanup..."
         });
 
         let ctx = self.ctx.clone();
         let state_dir = self.state_dir.clone();
-        let engine = self.enumeration_engine;
         let cancel = Arc::clone(&self.cancel.borrow());
         let queue = self.queue();
         thread::spawn(move || {
@@ -3083,23 +3306,10 @@ impl WindowState {
                 Some(&state_dir),
                 &cancel,
                 |current, total, name| {
-                    let services = items
-                        .get(current)
-                        .filter(|i| !dry_run && !i.service_hook.is_empty())
-                        .map(|i| format!(" (ServiceGuard: {})", i.service_hook.join(", ")))
-                        .unwrap_or_default();
-                    let path = if dry_run {
-                        engine
-                    } else {
-                        "FileDispositionInfoEx"
-                    };
                     queue.push(UiEvent::Progress {
                         current,
                         total,
-                        activity: format!(
-                            "{verb} [{path}]: {}/{total} — {name}{services}",
-                            current + 1
-                        ),
+                        activity: format!("{verb} {} of {total}: {name}", current + 1),
                     });
                 },
             );
@@ -3121,55 +3331,88 @@ impl WindowState {
             return true;
         }
         let prompt = format!(
-            "{} selected item(s) require Administrator privileges:\n\n- {}\n\nYou can skip them and continue with the other items. To include them, cancel and click Restart as Admin.",
-            names.len(),
+            "Only an administrator can delete these items:\n\n- {}\n\nYou can skip them and continue with the other items. To include them, cancel and click Restart as Admin.",
             names.join("\n- ")
         );
-        let title = "Administrator privileges required";
+        let title = "Administrator needed";
         if !self.confirm(title, &prompt, Tone::Question, "Skip them and continue") {
-            self.log("Clean canceled. Click [Restart as Admin] to include admin-only items.");
+            self.log("The cleanup was canceled. Click Restart as Admin to include all items.");
             return false;
         }
         items.retain(|i| !i.requires_admin);
         if items.is_empty() {
-            self.log("No non-admin items remain to clean.");
+            self.log("No other items are selected. Nothing was deleted.");
         }
         !items.is_empty()
     }
 
-    unsafe fn confirm_delete(&self, items: &[ScanItem], hidden: usize) -> bool {
-        let twice: u64 = counted_twice(items.iter()).iter().map(|t| t.1).sum();
-        let total_bytes = items
+    /// Asks what to do with items that the Recycle Bin cannot take. Returns `false` to stop.
+    unsafe fn confirm_too_large(&self, items: &mut Vec<ScanItem>, too_large: &[usize]) -> bool {
+        const MAX_LISTED: usize = 8;
+        if too_large.is_empty() {
+            return true;
+        }
+        let mut list: Vec<String> = too_large
             .iter()
-            .map(|i| i.bytes)
-            .sum::<u64>()
-            .saturating_sub(twice);
+            .take(MAX_LISTED)
+            .map(|&i| format!("- {} ({})", items[i].name, format_bytes(items[i].bytes)))
+            .collect();
+        if too_large.len() > MAX_LISTED {
+            list.push(format!("- and {} more", too_large.len() - MAX_LISTED));
+        }
+        let prompt = format!(
+            "The Recycle Bin has no space for these items:\n\n{}\n\nwgd can delete them permanently, but then you cannot get them back. Or leave them out and continue with the other items.",
+            list.join("\n")
+        );
+        let title = "Too large for the Recycle Bin";
+        match self.ask(
+            title,
+            &prompt,
+            Tone::Warning,
+            "Delete permanently",
+            "Leave them out",
+        ) {
+            Answer::Accepted => true,
+            Answer::Declined => {
+                let mut index = 0;
+                items.retain(|_| {
+                    index += 1;
+                    !too_large.contains(&(index - 1))
+                });
+                if items.is_empty() {
+                    self.log("No other items are selected. Nothing was deleted.");
+                }
+                !items.is_empty()
+            }
+            Answer::Dismissed => {
+                self.log("The cleanup was canceled. Nothing was deleted.");
+                false
+            }
+        }
+    }
+
+    unsafe fn confirm_delete(&self, items: &[ScanItem], hidden: usize) -> bool {
         let mut processes: Vec<&str> = Vec::new();
         for name in items.iter().flat_map(|i| &i.running_processes) {
             if !processes.contains(&name.as_str()) {
                 processes.push(name);
             }
         }
-        let mut prompt = format!(
-            "{} selected item(s), about {}.\n\nThis BYPASSES the Recycle Bin and cannot be undone.",
-            items.len(),
-            format_bytes(total_bytes)
-        );
+        let (mut prompt, accept) = cleanup_question(items);
         if hidden > 0 {
             prompt.push_str(&format!(
-                "\n\nNOTE — {hidden} checked item(s) are hidden by the current filter and are included."
+                "\n\n{hidden} selected item(s) are hidden by the search now. They are included."
             ));
         }
         if !processes.is_empty() {
             prompt.push_str(&format!(
-                "\n\nWARNING — Running process(es) detected: {}\nLocked files will be skipped automatically.",
-                processes.join(", ")
+                "\n\nThese apps are open: {}. Close them first. wgd skips files that are in use.",
+                processes.join(", ").replace(".exe", "")
             ));
         }
-        let title = "Delete permanently?";
-        let confirmed = self.confirm(title, &prompt, Tone::Warning, "Delete permanently");
+        let confirmed = self.confirm("Start the cleanup?", &prompt, Tone::Warning, accept);
         if !confirmed {
-            self.log("Clean canceled by user.");
+            self.log("The cleanup was canceled. Nothing was deleted.");
         }
         confirmed
     }
@@ -3186,27 +3429,24 @@ impl WindowState {
                 item.opt_in_labels.join("; ")
             ));
         }
-        let title = "Delete personal data?";
-        let confirmed = self.confirm(title, &warning, Tone::Warning, "Delete personal data");
+        let title = "Include your own data?";
+        let confirmed = self.confirm(title, &warning, Tone::Warning, "Include it");
         if !confirmed {
-            self.log("Clean canceled. Nothing was deleted.");
+            self.log("The cleanup was canceled. Nothing was deleted.");
         }
         confirmed
     }
 
     unsafe fn show_clean_report(&self, report: CleanupReport) {
         self.summary.set_outcome(Some(Outcome {
-            bytes: report.total_bytes_freed,
+            freed: report.total_bytes_freed,
+            recycled: report.total_bytes_recycled,
             dry_run: report.dry_run,
             stopped: report.canceled,
         }));
         self.log(&format!(
-            "{} {}: {} ({} files, {} dirs, {} locked, {} blocked).",
-            if report.dry_run {
-                "Dry Run preview"
-            } else {
-                "Cleanup"
-            },
+            "{} {}: {} ({} files, {} folders, {} in use, {} protected).",
+            if report.dry_run { "Preview" } else { "Cleanup" },
             if report.canceled {
                 "stopped"
             } else {
@@ -3218,6 +3458,18 @@ impl WindowState {
             report.total_skipped_locked,
             report.total_skipped_blocked
         ));
+        if report.total_bytes_recycled > 0 {
+            self.log(&format!(
+                "  {}: {} ({} files).",
+                if report.dry_run {
+                    "Would go to the Recycle Bin"
+                } else {
+                    "In the Recycle Bin"
+                },
+                format_bytes(report.total_bytes_recycled),
+                report.total_files_recycled
+            ));
+        }
         for delta in &report.drive_deltas {
             self.log(&format!(
                 "  {} free space: {} -> {}",
@@ -3234,20 +3486,16 @@ impl WindowState {
                 let Some(row) = rows.iter_mut().find(|r| r.rule_id == result.rule_id) else {
                     continue;
                 };
-                row.status = format!(
-                    "{} {} ({} locked, {} blocked)",
-                    if report.dry_run {
-                        "Dry Run: would free"
-                    } else {
-                        "Freed"
-                    },
-                    format_bytes(result.bytes_freed),
-                    result.skipped_locked,
-                    result.skipped_blocked
-                );
+                row.status = result_text(result, report.dry_run);
                 if !report.dry_run {
-                    row.set_bytes(row.bytes.saturating_sub(result.bytes_freed));
-                    row.files = row.files.saturating_sub(result.files_deleted);
+                    let gone = result.bytes_freed.saturating_add(result.bytes_recycled);
+                    row.set_bytes(row.bytes.saturating_sub(gone));
+                    let files = result.files_deleted.saturating_add(result.files_recycled);
+                    row.files = row.files.saturating_sub(files);
+                    if row.bytes == 0 {
+                        row.checked = false;
+                        row.is_safe_choice = false;
+                    }
                 }
             }
         }
@@ -3270,7 +3518,78 @@ impl WindowState {
             self.log(&format!("Saved TXT log: {}", path.display()));
         }
         self.rebuild_list(selected);
-        self.toggle_log(true);
+    }
+
+    /// The space is not free yet, so tell the user the last step.
+    unsafe fn show_recycled(&self, bytes: u64) {
+        let text = format!(
+            "{} is now in the Recycle Bin.\n\nUse your PC for some days. If nothing is missing, empty the Recycle Bin to get this space.\n\nIf something is missing, open the Tools menu and click Undo Last Cleanup.",
+            format_bytes(bytes)
+        );
+        let answer = self.ask(
+            "Cleanup complete",
+            &text,
+            Tone::Info,
+            "Open Recycle Bin",
+            "Close",
+        );
+        if answer == Answer::Accepted {
+            win::open_recycle_bin(self.hwnd.get());
+        }
+    }
+
+    unsafe fn undo_last_cleanup(&self) {
+        if self.busy.get() {
+            return;
+        }
+        let Some((time, entries)) = last_undoable(&self.state_dir) else {
+            let text = "There are no files of a cleanup in the Recycle Bin.\n\nOnly items to review go there. Safe items are deleted directly, because Windows or the apps make them again.";
+            self.tell("Nothing to undo", text, Tone::Info);
+            return;
+        };
+        let count = entries.len();
+        let text = format!(
+            "The last cleanup was on {}. wgd moves {count} file(s) and folder(s) from the Recycle Bin back to their old places.\n\nClose the apps that use them first.",
+            time.replace('T', " at ")
+        );
+        let title = "Undo the last cleanup?";
+        if !self.confirm(title, &text, Tone::Question, "Put them back") || self.busy.get() {
+            return;
+        }
+        self.begin_operation("Putting the files back".to_string(), Progress::Unknown);
+        self.enable_cancel(false);
+        self.deleting.set(true);
+        let ctx = self.ctx.clone();
+        let queue = self.queue();
+        thread::spawn(move || {
+            let (restored, problems) = restore(&entries, &ctx);
+            queue.push(UiEvent::UndoComplete { restored, problems });
+        });
+    }
+
+    unsafe fn show_undo_result(&self, restored: usize, problems: &[String]) {
+        const MAX_LISTED: usize = 5;
+        self.log(&format!(
+            "Undo: {restored} file(s) and folder(s) are back in their old places."
+        ));
+        for problem in problems {
+            self.log(&format!("  Still in the Recycle Bin: {problem}"));
+        }
+        let mut text = format!("{restored} file(s) and folder(s) are back in their old places.");
+        if !problems.is_empty() {
+            let list: Vec<&str> = problems
+                .iter()
+                .take(MAX_LISTED)
+                .map(String::as_str)
+                .collect();
+            text.push_str(&format!(
+                "\n\n{} stay(s) in the Recycle Bin. The log shows the full list:\n\n- {}",
+                problems.len(),
+                list.join("\n- ")
+            ));
+        }
+        text.push_str("\n\nClick Scan to see the new sizes.");
+        self.tell("Undo complete", &text, Tone::Info);
     }
 
     unsafe fn start_wsl_cleanup(&self) {
@@ -3279,20 +3598,19 @@ impl WindowState {
         }
         let dry_run = self.is_dry_run();
         let mode_note = if dry_run {
-            "Mode: DRY RUN is on — commands will only be printed to the log and wsl.exe will NOT be executed."
+            "Preview only is on. wgd only shows the commands in the log and does not run them."
         } else {
-            "Mode: Live execution via wsl.exe (streaming output into the log)."
+            "Preview only is off. wgd runs the commands now and shows the output in the log."
         };
         let prompt = format!(
-            "Run opt-in WSL user-cache cleanup?\n\n\
-             User-cache commands:\n\
+            "This deletes temporary files inside your default Linux system.\n\n\
+             Commands:\n\
              - npm cache clean --force\n\
              - rm -rf ~/.npm/_cacache ~/.npm/_npx ~/.cache/uv ~/.cache/t3code ~/.t3/userdata/logs/*\n\n\
-             Safety guarantee:\n\
-             .vhdx virtual disks, ~/.claude/projects, ~/.codex/sessions, and tesis are NEVER touched.\n\n\
+             The Linux disk itself, ~/.claude/projects, and ~/.codex/sessions are never touched.\n\n\
              {mode_note}"
         );
-        let title = "Opt-In WSL Cache Cleanup";
+        let title = "Clean WSL Caches";
         let accept = if dry_run {
             "Show the commands"
         } else {
@@ -3328,13 +3646,13 @@ impl WindowState {
         if dry_run {
             let steps = build_wsl_commands(&options);
             self.log(&format!(
-                "[DRY RUN] Previewing {} allowlisted WSL command step(s) (wsl.exe was NOT executed):",
+                "Preview of {} WSL command(s). Nothing was run:",
                 steps.len()
             ));
             for step in steps {
                 let user = if step.as_root { " -u root" } else { "" };
                 self.log(&format!(
-                    "  [DRY RUN] {} -> wsl.exe{user} -- sh -lc \"{}\"",
+                    "  {} -> wsl.exe{user} -- sh -lc \"{}\"",
                     step.label, step.command
                 ));
             }
@@ -3366,16 +3684,16 @@ impl WindowState {
         self.toggle_log(true);
         if self.is_dry_run() {
             self.log(&format!(
-                "[DRY RUN] Shrink {} (nothing was run or changed):",
+                "Preview: shrink {}. Nothing was run or changed:",
                 distro.disk.display()
             ));
             self.log(&format!(
-                "  [DRY RUN] wsl.exe -d {} -u root -- sh -lc \"{}\"",
+                "  wsl.exe -d {} -u root -- sh -lc \"{}\"",
                 distro.name,
                 trim_step().command
             ));
-            self.log("  [DRY RUN] wsl.exe --shutdown");
-            self.log("  [DRY RUN] Compact the disk file. Turn off [Dry run] to do it.");
+            self.log("  wsl.exe --shutdown");
+            self.log("  Compact the disk file. Turn off Preview only to do it.");
             return;
         }
         self.begin_operation(
@@ -3436,7 +3754,7 @@ impl WindowState {
         }
         let selected = self.selected_uid();
         for row in self.rows.borrow_mut().iter_mut() {
-            if row.tier_label == "WSL" && row.paths.first().is_some_and(|p| p == disk) {
+            if row.rule_id == WSL_ROW_ID && row.paths.first().is_some_and(|p| p == disk) {
                 row.bytes = report.after;
             }
         }
@@ -3470,10 +3788,10 @@ impl WindowState {
         let removed = self.rows.borrow_mut().remove(index);
         self.rebuild_list(selected);
         if selected == Some(removed.uid) {
-            self.reset_tree("select a row to see its folders");
+            self.reset_tree("select an item to see its folders");
         }
         self.log(&format!(
-            "Ignored \"{name}\" ({} path(s) saved to wgd-ignore.json).",
+            "\"{name}\" is hidden from now on ({} path(s)). To see it again, open Hidden Items in the Tools menu.",
             paths.len()
         ));
     }
@@ -3501,14 +3819,14 @@ impl WindowState {
         }
         append_menu_item(menu, IDM_CTX_OPEN_EXPLORER, "Open in Explorer");
         append_menu_item(menu, IDM_CTX_INSPECT_TREE, "Show Folders");
-        append_menu_item(menu, IDM_CTX_COPY_PATHS, "Copy Path(s) to Clipboard");
-        append_menu_item(menu, IDM_CTX_INSPECT_LOG, "Inspect Target Paths in Log");
+        append_menu_item(menu, IDM_CTX_COPY_PATHS, "Copy the Paths");
+        append_menu_item(menu, IDM_CTX_INSPECT_LOG, "Show the Paths in the Log");
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         let is_radar = self.rows.borrow()[index].is_radar;
         if is_radar {
-            append_menu_item(menu, IDM_CTX_PERSONAL_RULE, "Create Personal Rule...");
+            append_menu_item(menu, IDM_CTX_PERSONAL_RULE, "Add as My Own Folder...");
         }
-        append_menu_item(menu, IDM_CTX_IGNORE, "Add to Ignore List");
+        append_menu_item(menu, IDM_CTX_IGNORE, "Hide This Item");
         if self.busy.get() {
             EnableMenuItem(menu, IDM_CTX_PERSONAL_RULE as u32, MF_GRAYED);
             EnableMenuItem(menu, IDM_CTX_IGNORE as u32, MF_GRAYED);
@@ -3649,22 +3967,126 @@ unsafe fn fill_combo<'a>(combo: HWND, items: impl Iterator<Item = &'a str>) {
     SendMessageW(combo, CB_SETCURSEL, 0, 0);
 }
 
-unsafe fn insert_list_row(list: HWND, position: usize, row: &UiRow) {
-    for column in 0..COLUMNS.len() {
-        let mut text = to_wide(&row.cell_text(column));
-        let mut item: LVITEMW = std::mem::zeroed();
-        item.mask = LVIF_TEXT;
-        item.iItem = position as i32;
-        item.iSubItem = column as i32;
-        item.pszText = text.as_mut_ptr();
-        let ptr = &item as *const _ as LPARAM;
-        if column == 0 {
-            SendMessageW(list, LVM_INSERTITEMW, 0, ptr);
-        } else {
-            SendMessageW(list, LVM_SETITEMTEXTW, position, ptr);
-        }
+/// Group lines need an identity too, for the selection.
+fn group_uid(group: Group) -> u64 {
+    u64::MAX - group as u64
+}
+
+fn line_uid(line: &Line, rows: &[UiRow]) -> u64 {
+    match line {
+        Line::Group(line) => group_uid(line.group),
+        Line::Row(index) => rows[*index].uid,
     }
-    set_item_checked(list, position, row.checked);
+}
+
+fn line_checked(line: &Line, rows: &[UiRow]) -> bool {
+    match line {
+        Line::Group(line) => line.check == Check::Full,
+        Line::Row(index) => rows[*index].checked,
+    }
+}
+
+/// The question before a cleanup, and the text of the button that starts it.
+fn cleanup_question(items: &[ScanItem]) -> (String, &'static str) {
+    let twice = counted_twice(items.iter());
+    let sum = |wanted: &dyn Fn(&ScanItem) -> bool| {
+        let selected = items.iter().filter(|i| wanted(i));
+        let count = selected.clone().count();
+        let bytes: u64 = selected.map(|i| i.bytes).sum();
+        let double = twice.iter().filter(|t| wanted(t.2)).map(|t| t.1).sum();
+        let noun = if count == 1 { "item" } else { "items" };
+        let text = format!(
+            "{count} {noun}, {}",
+            format_bytes(bytes.saturating_sub(double))
+        );
+        (count > 0).then_some(text)
+    };
+    let safe = sum(&|i| i.tier == 1);
+    let recycled = sum(&|i| i.tier != 1 && i.recycle);
+    let permanent = sum(&|i| i.tier != 1 && !i.recycle);
+    let accept = match (&safe, &recycled, &permanent) {
+        (None, Some(_), None) => "Move to Recycle Bin",
+        (_, _, Some(_)) => "Delete permanently",
+        _ => "Clean now",
+    };
+    let mut parts = Vec::new();
+    if let Some(text) = safe {
+        parts.push(format!(
+            "Safe: {text}\nDeleted now. Windows or the apps make these files again."
+        ));
+    }
+    if let Some(text) = recycled {
+        parts.push(format!("To review: {text}\nMoved to the Recycle Bin. You can undo this until you empty the bin."));
+    }
+    if let Some(text) = permanent {
+        parts.push(format!("Too large for the Recycle Bin: {text}\nDeleted permanently. You cannot get these files back."));
+    }
+    (parts.join("\n\n"), accept)
+}
+
+fn result_text(result: &RuleCleanResult, dry_run: bool) -> String {
+    let mut parts = Vec::new();
+    if result.bytes_recycled > 0 {
+        let verb = if dry_run { "Would go" } else { "Moved" };
+        let size = format_bytes(result.bytes_recycled);
+        parts.push(format!("{verb} to the Recycle Bin: {size}."));
+    }
+    if result.bytes_freed > 0 || parts.is_empty() {
+        let verb = if dry_run { "Would free" } else { "Freed" };
+        parts.push(format!("{verb} {}.", format_bytes(result.bytes_freed)));
+    }
+    if result.skipped_locked > 0 {
+        parts.push(format!("{} in use, skipped.", result.skipped_locked));
+    }
+    parts.join(" ")
+}
+
+/// What the user must know now. An empty text means that nothing is special.
+fn plain_status(item: &ScanItem, elevated: bool) -> String {
+    if item.requires_admin && !elevated {
+        "Needs administrator.".to_string()
+    } else if !item.running_processes.is_empty() {
+        let names = item.running_processes.join(", ");
+        format!("Open now: {}.", names.replace(".exe", ""))
+    } else if item.resolver == ResolverKind::ProjectBuilds && item.status.contains("day") {
+        format!("{}.", item.status)
+    } else {
+        String::new()
+    }
+}
+
+/// The painted text is different; these texts are for screen readers.
+unsafe fn insert_list_line(list: HWND, position: usize, line: &Line, rows: &[UiRow]) {
+    for column in 0..COLUMNS.len() {
+        let text = match line {
+            Line::Row(index) => rows[*index].cell_text(column),
+            Line::Group(line) => match column {
+                COL_NAME => line.spoken(),
+                COL_SAFETY => line.safety().to_string(),
+                COL_SIZE => format_bytes(line.bytes()),
+                _ => line.group.summary().to_string(),
+            },
+        };
+        set_item_text(list, position, column, &text);
+    }
+    set_item_checked(list, position, line_checked(line, rows));
+}
+
+/// Adds the item if `column` is 0 and the position is new.
+unsafe fn set_item_text(list: HWND, position: usize, column: usize, text: &str) {
+    let mut text = to_wide(text);
+    let mut item: LVITEMW = std::mem::zeroed();
+    item.mask = LVIF_TEXT;
+    item.iItem = position as i32;
+    item.iSubItem = column as i32;
+    item.pszText = text.as_mut_ptr();
+    let ptr = &item as *const _ as LPARAM;
+    let count = SendMessageW(list, LVM_GETITEMCOUNT, 0, 0) as usize;
+    if position >= count {
+        SendMessageW(list, LVM_INSERTITEMW, 0, ptr);
+    } else {
+        SendMessageW(list, LVM_SETITEMTEXTW, position, ptr);
+    }
 }
 
 unsafe fn set_item_state(list: HWND, position: usize, state: u32, mask: u32) {

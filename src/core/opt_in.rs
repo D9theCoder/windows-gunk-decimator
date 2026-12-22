@@ -16,8 +16,9 @@ use crate::core::context::UserContext;
 use crate::core::diagnostics::is_fixed_drive;
 use crate::core::fs_win32::{
     canonical_path, delete_path_with, get_attributes, is_reparse_point, measure_path_with,
-    read_dir_win32, DeleteStats, ScanStats, WalkLimits,
+    read_dir_win32, recycle_path_with, DeleteStats, ScanStats, WalkLimits,
 };
+use crate::core::recycle::Trash;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -245,7 +246,7 @@ fn is_certainly_missing(project: &Path) -> bool {
         })
 }
 
-/// Deletes one opt-in folder completely or not at all.
+/// Deletes one opt-in folder completely or not at all. With `trash` it moves there instead.
 ///
 /// The folder is renamed first. Windows refuses that while a program has a file inside open, so a
 /// running app never loses only a part of its data.
@@ -256,6 +257,7 @@ pub fn delete_opt_in(
     ctx: &UserContext,
     blocklist: &HardBlocklist,
     dry_run: bool,
+    trash: Option<&dyn Trash>,
 ) -> DeleteStats {
     let mut stats = DeleteStats::default();
     let mut refuse = |reason: &str| {
@@ -279,6 +281,10 @@ pub fn delete_opt_in(
     }
     if dry_run {
         return delete_path_with(&real, true, &[], &scoped, true, &limits);
+    }
+    // This is one rename too, so an open file keeps the complete folder in its place.
+    if let Some(trash) = trash {
+        return recycle_path_with(&real, true, &[], &scoped, trash, &limits);
     }
 
     let staged = match stage(&real) {

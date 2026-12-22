@@ -13,11 +13,12 @@ use crate::core::blocklist::{normalize_for_match, HardBlocklist};
 use crate::core::context::UserContext;
 use crate::core::diagnostics::{compute_drive_deltas, query_fixed_drives, DriveSpaceDelta};
 use crate::core::fs_win32::{
-    blocked_reason, delete_path_with, get_attributes, measure_path_with, DeleteStats, ScanStats,
-    WalkLimits, MAX_ERROR_SAMPLES,
+    blocked_reason, delete_path_with, get_attributes, measure_path_with, recycle_path_with,
+    strip_extended_prefix, DeleteStats, ScanStats, WalkLimits, MAX_ERROR_SAMPLES,
 };
 use crate::core::opt_in::{delete_opt_in, find_opt_in_targets, OptInKind, OptInTarget};
 use crate::core::projects::{find_project_builds, project_root_problem, ProjectBuild};
+use crate::core::recycle::{RecycleBin, Recycled, Trash};
 use crate::core::resolvers::{
     chromium_cache_dirs, discover_signatures, inspect_wsl_vhdx, is_chromium_profile_root,
     resolve_keep_newest, resolve_keep_newest_entries, WslDiskReport,
@@ -46,6 +47,12 @@ pub struct ScanItem {
     pub checked_default: bool,
     pub status: String,
     pub notes: String,
+    /// One short sentence for people without technical knowledge.
+    #[serde(default)]
+    pub summary: String,
+    /// Move to the Recycle Bin instead of deleting. See [`plan_recycling`].
+    #[serde(default)]
+    pub recycle: bool,
     pub skipped_blocked: u64,
     pub delete_root_dirs: bool,
     /// Measured bytes of each entry in `paths`.
@@ -87,6 +94,12 @@ pub struct RuleCleanResult {
     pub skipped_locked: u64,
     pub skipped_blocked: u64,
     pub errors: Vec<String>,
+    #[serde(default)]
+    pub bytes_recycled: u64,
+    #[serde(default)]
+    pub files_recycled: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recycled: Vec<Recycled>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -106,6 +119,11 @@ pub struct CleanupReport {
     pub drive_deltas: Vec<DriveSpaceDelta>,
     #[serde(default)]
     pub canceled: bool,
+    /// Not part of `total_bytes_freed`: the space is free only when the bin is empty.
+    #[serde(default)]
+    pub total_bytes_recycled: u64,
+    #[serde(default)]
+    pub total_files_recycled: u64,
 }
 
 fn is_ignored(norm: &str, ignore_list: &HashSet<String>) -> bool {
@@ -482,8 +500,10 @@ impl ScanEnv<'_> {
         item.name = format!("Build Folders: {}", relative.display());
         item.rule_id = format!("{}:{}", rule.id, normalize_for_match(&found.project));
         item.status = match found.idle_days {
-            Some(days) if days < ACTIVE_PROJECT_DAYS => format!("IN USE, changed {days}d ago"),
-            Some(days) => format!("Idle {days} days"),
+            Some(days) if days < ACTIVE_PROJECT_DAYS => {
+                format!("In use, changed {days} day(s) ago")
+            }
+            Some(days) => format!("Not changed for {days} days"),
             None => item.status,
         };
         Some(item)
@@ -506,7 +526,8 @@ impl ScanEnv<'_> {
                 let id = format!("opt-in-webview:{}", normalize_for_match(&target.path));
                 let name = format!("Reset App Data: {}", target.label);
                 let notes = "Deletes the logins, cookies, settings, and cache of the web view in this app. You will be signed out.";
-                opt_in_item(id, name, notes, Vec::new(), vec![target])
+                let summary = "Signs you out of this app and removes its saved data.";
+                opt_in_item(id, name, notes, summary, Vec::new(), vec![target])
             })
             .collect();
         if !workspaces.is_empty() {
@@ -515,6 +536,7 @@ impl ScanEnv<'_> {
                 "opt-in-vscode-workspaces".to_string(),
                 format!("Old VS Code Workspaces ({} missing)", workspaces.len()),
                 "Deletes the workspace state and chat history of projects whose folder no longer exists.",
+                "Chats and settings of projects that no longer exist.",
                 code,
                 workspaces,
             );
@@ -544,6 +566,8 @@ impl ScanEnv<'_> {
             checked_default: false,
             status: String::new(),
             notes: rule.notes.clone(),
+            summary: rule.plain_summary(),
+            recycle: false,
             skipped_blocked: 0,
             delete_root_dirs: rule.resolver != ResolverKind::GlobPath,
             path_bytes: Vec::new(),
@@ -595,6 +619,7 @@ fn opt_in_item(
     rule_id: String,
     name: String,
     notes: &str,
+    summary: &str,
     process_check: Vec<String>,
     targets: Vec<OptInTarget>,
 ) -> ScanItem {
@@ -617,6 +642,8 @@ fn opt_in_item(
         checked_default: false,
         status: "PERSONAL DATA".to_string(),
         notes: notes.to_string(),
+        summary: summary.to_string(),
+        recycle: false,
         skipped_blocked: 0,
         delete_root_dirs: true,
         path_bytes: targets.iter().map(|t| t.stats.bytes).collect(),
@@ -763,6 +790,61 @@ fn build_status(rule: &Rule, is_elevated: bool, running_hits: &[String], bytes: 
     }
 }
 
+/// Sends each item that needs a review to the Recycle Bin, so that the user can undo it. `room` is
+/// the free space of the bin on a drive. Returns the positions of the items without enough space:
+/// they stay unmarked, and only the user can decide to delete them permanently.
+pub fn plan_recycling(items: &mut [ScanItem], room: impl Fn(char) -> u64) -> Vec<usize> {
+    let mut review: Vec<usize> = (0..items.len()).filter(|&i| items[i].tier != 1).collect();
+    // Personal data has no other copy, so it goes first. Then as many items as possible.
+    review.sort_by_key(|&i| (items[i].opt_in.is_none(), items[i].bytes));
+    let mut left: HashMap<char, u64> = HashMap::new();
+    let mut too_large = Vec::new();
+    for index in review {
+        let needed = split_by_drive(&items[index].paths, &items[index].path_bytes);
+        for (letter, _) in &needed {
+            left.entry(*letter).or_insert_with(|| room(*letter));
+        }
+        let fits = !needed.is_empty() && needed.iter().all(|(l, bytes)| *bytes < left[l]);
+        if fits {
+            for (letter, bytes) in needed {
+                *left.entry(letter).or_default() -= bytes;
+            }
+        } else {
+            too_large.push(index);
+        }
+        items[index].recycle = fits;
+    }
+    too_large.sort_unstable();
+    too_large
+}
+
+/// Bytes per drive. `path_bytes` holds the measured size of each path.
+pub fn split_by_drive(paths: &[PathBuf], path_bytes: &[u64]) -> Vec<(char, u64)> {
+    let mut split: Vec<(char, u64)> = Vec::new();
+    for (path, &bytes) in paths.iter().zip(path_bytes) {
+        let Some(letter) = drive_letter(path) else {
+            continue;
+        };
+        match split.iter_mut().find(|(l, _)| *l == letter) {
+            Some((_, total)) => *total = total.saturating_add(bytes),
+            None => split.push((letter, bytes)),
+        }
+    }
+    split
+}
+
+pub fn drive_letter(path: &Path) -> Option<char> {
+    let plain = strip_extended_prefix(path);
+    let text = plain.to_string_lossy();
+    let mut chars = text.chars();
+    match (chars.next(), chars.next()) {
+        (Some(letter), Some(':')) if letter.is_ascii_alphabetic() => {
+            Some(letter.to_ascii_uppercase())
+        }
+        _ => None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn clean_selected<C: ServiceController>(
     ctx: &UserContext,
@@ -813,6 +895,7 @@ pub fn clean_selected_with<C: ServiceController>(
         query_fixed_drives()
     };
 
+    let trash = (!dry_run && selected.iter().any(|item| item.recycle)).then(RecycleBin::open);
     let total = selected.len();
     let mut results = Vec::new();
     let mut total_bytes_freed = 0u64;
@@ -820,6 +903,8 @@ pub fn clean_selected_with<C: ServiceController>(
     let mut total_dirs_deleted = 0u64;
     let mut total_skipped_locked = 0u64;
     let mut total_skipped_blocked = 0u64;
+    let mut total_bytes_recycled = 0u64;
+    let mut total_files_recycled = 0u64;
 
     for (idx, item) in selected.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
@@ -835,6 +920,10 @@ pub fn clean_selected_with<C: ServiceController>(
         }
 
         let mut agg = DeleteStats::default();
+        let trash: Option<&dyn Trash> = match &trash {
+            Some(Ok(bin)) if item.recycle => Some(bin),
+            _ => None,
+        };
 
         // Acquire service guard only when performing real deletion on a rule with service hooks.
         let mut guard = if !dry_run && !item.service_hook.is_empty() {
@@ -848,8 +937,10 @@ pub fn clean_selected_with<C: ServiceController>(
             newer_than: WalkLimits::min_age_cutoff(item.min_age_hours),
             ..Default::default()
         };
+        if item.recycle && !dry_run && trash.is_none() {
+            agg.push_error("Kept: the Recycle Bin is not available".to_string());
         // A service that still runs would write to the folder during the deletion.
-        if guard.as_ref().is_none_or(|g| g.errors.is_empty()) {
+        } else if guard.as_ref().is_none_or(|g| g.errors.is_empty()) {
             for p in &item.paths {
                 if let Some(kind) = item.opt_in {
                     // A folder that was started is finished, so stop only between folders.
@@ -863,6 +954,18 @@ pub fn clean_selected_with<C: ServiceController>(
                         ctx,
                         &blocklist,
                         dry_run,
+                        trash,
+                    ));
+                    continue;
+                }
+                if let Some(trash) = trash {
+                    agg.merge(recycle_path_with(
+                        p,
+                        item.delete_root_dirs,
+                        &item.excludes,
+                        &blocklist,
+                        trash,
+                        &limits,
                     ));
                     continue;
                 }
@@ -889,7 +992,13 @@ pub fn clean_selected_with<C: ServiceController>(
             }
         }
         drop(guard);
+        if item.recycle && dry_run {
+            agg.bytes_recycled = std::mem::take(&mut agg.bytes_freed);
+            agg.files_recycled = std::mem::take(&mut agg.files_deleted);
+        }
 
+        total_bytes_recycled = total_bytes_recycled.saturating_add(agg.bytes_recycled);
+        total_files_recycled = total_files_recycled.saturating_add(agg.files_recycled);
         total_bytes_freed = total_bytes_freed.saturating_add(agg.bytes_freed);
         total_files_deleted = total_files_deleted.saturating_add(agg.files_deleted);
         total_dirs_deleted = total_dirs_deleted.saturating_add(agg.dirs_deleted);
@@ -906,6 +1015,9 @@ pub fn clean_selected_with<C: ServiceController>(
             skipped_locked: agg.skipped_locked,
             skipped_blocked: agg.skipped_blocked,
             errors: agg.errors,
+            bytes_recycled: agg.bytes_recycled,
+            files_recycled: agg.files_recycled,
+            recycled: agg.recycled,
         });
     }
 
@@ -929,6 +1041,8 @@ pub fn clean_selected_with<C: ServiceController>(
         log_txt_path: None,
         drive_deltas,
         canceled: cancel.load(Ordering::Relaxed),
+        total_bytes_recycled,
+        total_files_recycled,
     };
 
     if let Some(dir) = log_dir {

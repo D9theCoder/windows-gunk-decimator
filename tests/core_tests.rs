@@ -19,11 +19,14 @@ use windows_gunk_decimator::core::diagnostics::{
     audit_rules_toml, compute_drive_deltas, find_locking_processes, generate_wsl_repack_guide,
     inspect_directory_tree, load_cleanup_history, query_fixed_drives,
 };
-use windows_gunk_decimator::core::engine::{clean_selected, scan_all, CleanupReport, ScanItem};
+use windows_gunk_decimator::core::engine::{
+    clean_selected, plan_recycling, scan_all, CleanupReport, ScanItem,
+};
 use windows_gunk_decimator::core::fs_win32::{
     delete_path, delete_single_entry_win32, get_attributes, measure_path, read_dir_find_first,
-    read_dir_nt, to_extended_wide,
+    read_dir_nt, recycle_path_with, to_extended_wide, WalkLimits,
 };
+use windows_gunk_decimator::core::recycle::{Refusal, Trash};
 use windows_gunk_decimator::core::resolvers::{
     aggregate_mft_entries, discover_signatures, resolve_keep_newest, resolve_keep_newest_entries,
     scan_large_folder_radar,
@@ -531,6 +534,8 @@ fn test_09_dry_run_clean_deletes_zero_files_and_reports_expected_counts() {
         checked_default: true,
         status: "Ready".to_string(),
         notes: String::new(),
+        summary: String::new(),
+        recycle: false,
         skipped_blocked: 0,
         delete_root_dirs: false,
         path_bytes: Vec::new(),
@@ -1073,11 +1078,19 @@ fn test_18_drive_space_and_cleanup_history_loader() {
         log_txt_path: None,
         drive_deltas: deltas.clone(),
         canceled: false,
+        total_bytes_recycled: 0,
+        total_files_recycled: 0,
     };
 
-    // Logs written before `drive_deltas` existed must still load.
+    // Logs of older versions must still load.
     let mut old = serde_json::to_value(report("2026-01-01T10:00:00", 111)).unwrap();
-    old.as_object_mut().unwrap().remove("drive_deltas");
+    for new_field in [
+        "drive_deltas",
+        "total_bytes_recycled",
+        "total_files_recycled",
+    ] {
+        old.as_object_mut().unwrap().remove(new_field);
+    }
     fx.write_bytes("wgd-log-20260101-100000.json", old.to_string().as_bytes());
     let new = serde_json::to_string(&report("2026-02-01T10:00:00", 222)).unwrap();
     fx.write_bytes("wgd-log-20260201-100000.json", new.as_bytes());
@@ -1500,6 +1513,7 @@ fn test_28_disabled_rule_and_parent_ignore_prevent_signature_rediscovery() {
             process_check: Vec::new(),
             service_hook: Vec::new(),
             resolver: ResolverKind::GlobPath,
+            summary: String::new(),
             notes: String::new(),
             min_age_hours: 0,
             enabled: false,
@@ -1515,6 +1529,7 @@ fn test_28_disabled_rule_and_parent_ignore_prevent_signature_rediscovery() {
             process_check: Vec::new(),
             service_hook: Vec::new(),
             resolver: ResolverKind::SignatureDiscovery,
+            summary: String::new(),
             notes: String::new(),
             min_age_hours: 0,
             enabled: true,
@@ -1779,4 +1794,119 @@ targets = ['C:\', 'C:\Windows', '%USERPROFILE%']
         "all 3 out-of-scope discovery roots must be blocked: {:?}",
         report.blocked_targets
     );
+}
+
+/// A Recycle Bin that is a normal folder.
+struct FakeBin {
+    folder: PathBuf,
+    refuse: &'static str,
+}
+
+impl Trash for FakeBin {
+    fn take(&self, path: &Path, _length: u64) -> Result<PathBuf, Refusal> {
+        let name = path.file_name().unwrap();
+        if name == self.refuse {
+            return Err(Refusal::InUse);
+        }
+        let to = self.folder.join(name);
+        std::fs::rename(path, &to).unwrap();
+        Ok(to)
+    }
+}
+
+#[test]
+fn recycling_moves_complete_entries_and_keeps_what_a_cleanup_would_keep() {
+    let fx = TempFixture::new("recycle");
+    let ctx = UserContext::synthetic_for_test(&fx.root);
+    let blocklist = HardBlocklist::from_context(&ctx);
+    let folder = ctx.user_profile.join("Review");
+    for (path, size) in [
+        (r"whole\a.bin", 10),
+        (r"whole\sub\b.bin", 20),
+        (r"mixed\keep\c.bin", 40),
+        (r"mixed\go.bin", 80),
+        ("used.bin", 160),
+        ("single.bin", 320),
+    ] {
+        let file = folder.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, vec![0u8; size]).unwrap();
+    }
+    let bin = FakeBin {
+        folder: fx.root.join("bin"),
+        refuse: "used.bin",
+    };
+    std::fs::create_dir_all(&bin.folder).unwrap();
+    let excludes = vec![normalize_for_match(&folder.join(r"mixed\keep"))];
+    let limits = WalkLimits::default();
+
+    let recent = WalkLimits {
+        newer_than: WalkLimits::min_age_cutoff(24),
+        ..Default::default()
+    };
+    let nothing = recycle_path_with(&folder, false, &excludes, &blocklist, &bin, &recent);
+    assert_eq!((nothing.files_recycled, nothing.bytes_recycled), (0, 0));
+
+    let stats = recycle_path_with(&folder, false, &excludes, &blocklist, &bin, &limits);
+    assert_eq!((stats.files_recycled, stats.bytes_recycled), (4, 430));
+    assert_eq!((stats.files_deleted, stats.bytes_freed), (0, 0));
+    assert_eq!(stats.skipped_locked, 1);
+    // A folder is one entry, so the user restores it with one click.
+    let mut taken: Vec<&Path> = stats.recycled.iter().map(|r| r.from.as_path()).collect();
+    taken.sort();
+    assert_eq!(
+        taken,
+        [
+            folder.join(r"mixed\go.bin"),
+            folder.join("single.bin"),
+            folder.join("whole")
+        ]
+    );
+    assert!(bin.folder.join(r"whole\sub\b.bin").exists());
+    assert!(folder.join(r"mixed\keep\c.bin").exists() && folder.join("used.bin").exists());
+
+    let protected = ctx.user_profile.join(r".ssh");
+    std::fs::create_dir_all(&protected).unwrap();
+    std::fs::write(protected.join("id_rsa"), "key").unwrap();
+    let blocked = recycle_path_with(&protected, true, &[], &blocklist, &bin, &limits);
+    assert!(blocked.recycled.is_empty() && blocked.skipped_blocked > 0);
+    assert!(protected.join("id_rsa").exists());
+}
+
+#[test]
+fn only_review_items_that_fit_go_to_the_recycle_bin() {
+    let fx = TempFixture::new("plan");
+    let ctx = UserContext::synthetic_for_test(&fx.root);
+    let rules = parse_rules_toml(
+        "[[rules]]\nid = \"x\"\nname = \"X\"\ntier = 2\ntargets = ['%LOCALAPPDATA%\\X']\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(ctx.local_app_data.join("X")).unwrap();
+    std::fs::write(ctx.local_app_data.join(r"X\a.bin"), "a").unwrap();
+    let base = scan_all(&ctx, &rules, &HashSet::new(), |_, _, _| {})
+        .items
+        .remove(0);
+    assert!(!base.recycle, "a scan never decides this");
+    let item = |tier: u8, targets: &[(&str, u64)]| ScanItem {
+        tier,
+        paths: targets.iter().map(|t| PathBuf::from(t.0)).collect(),
+        path_bytes: targets.iter().map(|t| t.1).collect(),
+        bytes: targets.iter().map(|t| t.1).sum(),
+        ..base.clone()
+    };
+    let mut items = vec![
+        item(1, &[(r"C:\safe", 10)]),
+        item(2, &[(r"C:\large", 70)]),
+        item(2, &[(r"C:\small", 40)]),
+        item(2, &[(r"D:\a", 5), (r"C:\b", 5)]),
+        item(2, &[(r"E:\usb", 1)]),
+    ];
+    let room = |letter| match letter {
+        'C' => 100,
+        'D' => 6,
+        _ => 0,
+    };
+    assert_eq!(plan_recycling(&mut items, room), [1, 4]);
+    let recycle: Vec<bool> = items.iter().map(|i| i.recycle).collect();
+    assert_eq!(recycle, [false, false, true, true, false]);
 }

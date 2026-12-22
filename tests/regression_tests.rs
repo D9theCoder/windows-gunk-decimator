@@ -597,7 +597,7 @@ fn project_finder_needs_a_manifest_and_makes_one_row_per_project() {
     let shop = &scan.items[1];
     assert_eq!(shop.name, r"Build Folders: web\shop");
     assert_eq!(shop.paths.len(), 2);
-    assert_eq!(shop.status, "IN USE, changed 0d ago");
+    assert_eq!(shop.status, "In use, changed 0 day(s) ago");
     assert!(!modules.exists() && !env.exists() && !small.exists());
     for path in kept {
         assert!(path.exists(), "deleted {}", path.display());

@@ -1,9 +1,10 @@
 # windows-gunk-decimator (`wgd`)
 
-A native Windows disk cleaner in one small `.exe` (limit: 5 MB, current build: about 1.2 MB). It is written in **Rust** with the raw Win32 API and Direct2D. It has no Electron, Tauri, or WebView.
+A native Windows disk cleaner in one small `.exe` (limit: 5 MB, current build: about 1.3 MB). It is written in **Rust** with the raw Win32 API and Direct2D. It has no Electron, Tauri, or WebView.
 
-- **Preview first:** Dry Run is on by default. A real deletion always needs your confirmation.
-- **Hard Blocklist:** protected paths are set in code. No rule, rule pack, or discovery result can delete them. Two Tier 2 options can delete personal app data, but only after their own warning.
+- **Preview first:** **Preview only** is on by default. A real cleanup always needs your confirmation.
+- **Undo:** items that need your review go to the Recycle Bin, and one click puts them back.
+- **Hard Blocklist:** protected paths are set in code. No rule, rule pack, or discovery result can delete them. Two options can remove personal app data, but only after their own warning.
 - **Disk map:** see what fills a drive or folder, and which part of it the rules can clean.
 - **Read-only CLI:** the command line can scan and audit, but it cannot delete.
 
@@ -30,39 +31,41 @@ cargo build --release   # creates target\release\wgd.exe
 
 Start `wgd.exe` without options. If `wgd` is new for you, click **Tutorial** at the top. It shows what each button and menu does, in the real window.
 
-1. Click **Scan**. Tier 1 items (safe, rebuilt automatically) are checked. Tier 2 items (review first) are not checked.
-2. Click **Preview cleanup** with **Dry run** on, and read the result at the top and in the log.
-3. Turn **Dry run** off and click **Clean selected** to delete. This does not use the Recycle Bin.
+1. Click **Scan**. The result is a short list of groups, for example **Browsers** or **Games**. Click a group to see its items. **Safe** items (made again automatically) are selected. **Review** items are not selected.
+2. Click **Preview cleanup** with **Preview only** on, and read the result at the top.
+3. Turn **Preview only** off and click **Clean selected**. Safe items are deleted directly. Review items go to the Recycle Bin, so their space is free when you empty the bin. **Tools > Undo Last Cleanup** puts them back.
 
-The top of the window shows all drives at the same scale. The part of a drive that rules can clean opens into a second bar with one segment for each category. Green is Tier 1 and brass is Tier 2. A solid color is checked, and a pale color is not checked. Click a category to show only its items.
+The top of the window shows all drives at the same scale. The part of a drive that rules can clean opens into a second bar with one segment for each group. Green is safe and brass is to review. A solid color is selected, and a pale color is not selected. Click a segment to show only its group.
 
 | Feature | Description |
 | :--- | :--- |
-| **Clean up** view | The results list with size bars, tier colors, and column sorting. Filter by text, by type (Tier 1, Tier 2, Administrator required, read-only), or by category. A filter never changes which items are checked. |
-| **Disk map** view | Choose a drive or folder and click **Measure**. Each box is a folder or file, and its area shows its size. Click a box to go one level deeper. Green and brass parts can be cleaned by rules, and hatching with a lock marks protected folders. The map only reads. Right-click a box to open it in Explorer or to create a personal rule. |
+| **Clean up** view | The groups with their items, a size bar, and one plain sentence for each item. The tooltip has the technical details. The box of a group selects only its safe items. Search by text, by type (safe, review first, needs administrator, only for information), or by group. A search never changes which items are selected. |
+| **Disk map** view | Choose a drive or folder and click **Measure**. Each box is a folder or file, and its area shows its size. Click a box to go one level deeper. Green and brass parts can be cleaned by rules, and hatching with a lock marks protected folders. The map only reads. Right-click a box to open it in Explorer or to add it as your own folder. |
 | **Tutorial** (also `F1`) | A tour of the window. The explained part stays bright, and a card next to it says what it does. Use **Next** and **Back**, or click any part or menu name to jump to it. During the tour, clicks never start an action. |
-| Large folders (Radar) | After a measurement, the results list also shows the folders larger than 500 MB that no rule covers. These rows are read-only. Double-click one to open it in Explorer. |
-| Folder panel | Read-only folder sizes inside the selected row. |
-| **Select** | Checks all Tier 1 items, checks nothing, or adds the current row to the ignore list. |
+| **Large folders** group | After a measurement, the list also shows the folders larger than 500 MB that no rule covers. These items are only for information. Double-click one to open it in Explorer. |
+| **View > Folder Panel** | Read-only folder sizes inside the selected item. |
+| **Select** | Selects all safe items, selects nothing, or hides the current item in all later scans. |
 | **Stop** | Stops a scan, a measurement, a cleanup, or a download (also `Esc`). A stopped cleanup restarts the services that it paused. |
-| Personal rules | Right-click a Radar result or a box in the Disk map and choose **Create Personal Rule...**, or use **File > Create Personal Rule...** for any folder. `wgd` checks the folder against the Hard Blocklist, warns about programs, media, documents, databases, virtual disks, game saves, and Git projects inside, and saves a Tier 2 rule in `wgd-rules.toml`. |
-| Right-click menu | Open in Explorer, show the folders, copy paths, show the target paths in the log, add to the ignore list. |
+| Your own folders | Right-click a large folder or a box in the Disk map and choose **Add as My Own Folder...**, or use **File > Add My Own Folder...** for any folder. `wgd` checks the folder against the Hard Blocklist, warns about programs, media, documents, databases, virtual disks, game saves, and Git projects inside, and saves a rule with tier 2 (review) in `wgd-rules.toml`. |
+| Right-click menu | Open in Explorer, show the folders, copy paths, show the paths in the log, or hide the item. |
 | **Restart as Admin** | Starts again with Administrator rights for system items, and keeps your user profile as the target. With these rights, `wgd` can also read the folders of Windows and measure a full NTFS drive faster. |
-| **File > Import & Audit Rule Pack** | Checks a rule pack against the Hard Blocklist, then merges it into `wgd-rules.toml`. |
-| **Tools > Ignore List & Overrides** | Shows and removes ignored paths, and shows which external rule files are active. |
-| **Tools > Project Folders** | Chooses the folders to search for projects. Scan lists their build folders (`node_modules`, `.venv`, `target`, and more) with one row per project, its size, and its idle time. They are Tier 2. A build folder counts only if the file that can rebuild it (for example `package.json`) is next to it. |
+| **File > Import Rules** | Checks a rule pack against the Hard Blocklist, then merges it into `wgd-rules.toml`. |
+| **Tools > Undo Last Cleanup** | Moves the items of the last cleanup from the Recycle Bin back to their old places. It never replaces something new. |
+| **Tools > Hidden Items** | Shows the paths that you hid, makes them visible again, and shows which external rule files are active. |
+| **Tools > Project Folders** | Chooses the folders to search for projects. Scan lists their build folders (`node_modules`, `.venv`, `target`, and more) with one row per project, its size, and its idle time. They always need your review. A build folder counts only if the file that can rebuild it (for example `package.json`) is next to it. |
 | **Tools > Cleanup History** | Lists previous runs and the change in free space. |
-| **Tools > Shrink WSL Disk** | Returns the empty space in the disk file of a WSL distro to Windows. It keeps your Linux files, needs no Administrator rights, and supports Dry Run. It runs `fstrim` in the distro, then `wsl --shutdown`, which stops all distros and Docker Desktop, and then compacts the file. For a Docker disk, it shows only the manual commands. |
-| **Tools > Opt-In WSL Cache Cleanup** | Cleans caches inside WSL after two confirmations. It supports Dry Run and never deletes a `.vhdx` file. The disk file keeps its size until you shrink it. |
+| **Tools > Shrink WSL Disk** | Returns the empty space in the disk file of a WSL distro to Windows. It keeps your Linux files, needs no Administrator rights, and supports **Preview only**. It runs `fstrim` in the distro, then `wsl --shutdown`, which stops all distros and Docker Desktop, and then compacts the file. For a Docker disk, it shows only the manual commands. |
+| **Tools > Clean WSL Caches** | Cleans caches inside WSL after two confirmations. It supports **Preview only** and never deletes a `.vhdx` file. The disk file keeps its size until you shrink it. |
 | **View** | Shows or hides the folder panel, the log, and the empty items, changes the theme, and refreshes the drives. |
-| **Help > Audit Embedded Rules** | Checks the built-in rules against the Hard Blocklist. |
+| **Help > Check the Built-in Rules** | Checks the built-in rules against the Hard Blocklist. |
 
 | Keys | Action |
 | :--- | :--- |
 | `F1` | Tutorial |
 | `F5` | Scan |
 | `Esc` | Stop the current operation |
-| `Ctrl+F` | Go to the filter |
+| `Ctrl+F` | Go to the search box |
+| Left, Right | Close or open a group in the list |
 | `Ctrl+1`, `Ctrl+2` | Show the **Clean up** or the **Disk map** view |
 | `Ctrl+L` | Show or hide the log |
 | Arrow keys, `Home`, `End` | Select a box in the Disk map |
@@ -121,7 +124,7 @@ targets = ['%LOCALAPPDATA%\go-build']
 ```
 
 1. Check the pack: `.\wgd.exe --audit-rules .\my-rules.toml | Out-String`
-2. Install it with **File > Import & Audit Rule Pack...**. A pack with a blocked target is refused.
+2. Install it with **File > Import Rules...**. A pack with a blocked target is refused.
 
 You can also let an AI agent write the rules. The skill [`create-personal-rules`](.agents/skills/create-personal-rules/SKILL.md) tells it how to find candidates, reject unsafe folders, and check the pack without deleting anything. Agents that use `.agents/skills` find it there. For Claude Code, `.claude/skills` has a symbolic link to it. If Git made a text file instead of a link, turn on Developer Mode in Windows, run `git config core.symlinks true`, delete that file, and run `git checkout -- .claude`.
 
@@ -135,11 +138,12 @@ A rule with the `id` of an existing rule replaces the full rule. Set `enabled = 
 
 - **Hard Blocklist:** protects system folders, `C:\Windows\Installer`, `pagefile.sys`, `*.vhdx`, browser logins, cookies and bookmarks, app user data, AI tool sessions, and more. It applies during the scan and again before each deletion, and it checks the real location of a target behind short names, junctions, and network shares.
 - **Browser and WebView2 profiles:** rules clean only the cache folders inside a profile.
-- **Personal data (opt-in):** two kinds of Tier 2 items delete more than caches. They are never checked for you, a second warning lists what is lost, and rule packs cannot use them.
+- **Recycle Bin:** Windows deletes an entry permanently, without a question, if it is larger than the bin, and it removes older entries from a full bin. So `wgd` measures the free space of the bin first. If an item does not fit, `wgd` asks you if it may delete the item permanently. An item that is in use stays complete.
+- **Personal data (opt-in):** two kinds of items remove more than caches. They always need your review, a second warning lists what is lost, and rule packs cannot use them.
   - **Reset App Data** removes the full WebView2 profile of one app, which signs you out of it. Browsers and shared Windows profiles are not offered.
   - **Old VS Code Workspaces** removes the state and chat history of projects whose folder no longer exists on a local fixed drive. Remote, WSL, network, and removable-drive projects are kept.
   - An app that is still open is skipped completely, so its data is never deleted in part.
-- **Game shader caches:** NVIDIA, AMD, Intel, and DirectX shader caches are Tier 2, because games stutter until they have compiled the shaders again.
+- **Game shader caches:** NVIDIA, AMD, Intel, and DirectX shader caches need your review, because games stutter until they have compiled the shaders again.
 - **Links:** `wgd` never follows symbolic links or junctions.
 - **Services:** for the Windows Update cache, it stops `wuauserv` and `bits` only if they run, and starts them again after success or failure.
 - **No background work:** there is no service, no scheduled task, and no automatic deletion. While the window is open, it asks GitHub for a new version at most once a day. [You can turn this off](#updates).

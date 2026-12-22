@@ -62,6 +62,8 @@ pub struct DriveBar {
     pub drive: DriveSpaceInfo,
     pub cleanable: u64,
     pub checked: u64,
+    /// A part of `checked` goes to the Recycle Bin first.
+    pub uses_bin: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -140,10 +142,10 @@ impl SummaryData {
             } else {
                 (bytes.review, bytes.review_on) = (all, on);
             }
-            match categories.iter_mut().find(|c| c.name == row.category) {
+            match categories.iter_mut().find(|c| c.name == row.group.name()) {
                 Some(category) => category.bytes.merge(&bytes),
                 None => categories.push(Category {
-                    name: row.category.clone(),
+                    name: row.group.name().to_string(),
                     bytes,
                 }),
             }
@@ -169,6 +171,7 @@ impl SummaryData {
                         .map(|r| checked_bytes.bytes_on(r, letter))
                         .sum::<u64>()
                         .min(cleanable),
+                    uses_bin: checked().any(|r| r.tier != 1 && r.bytes > 0),
                 }
             };
             list.iter().map(bar).collect()
@@ -198,7 +201,7 @@ impl SummaryData {
                 .map(|c| format!("{} {}", c.name, format_bytes(c.bytes.total())))
                 .collect();
             if !list.is_empty() {
-                out.push_str(&format!("Categories: {}. ", list.join(", ")));
+                out.push_str(&format!("Groups: {}. ", list.join(", ")));
             }
         } else {
             out.push_str("Scan to see what can be cleaned. ");
@@ -233,22 +236,38 @@ pub fn capacity_label(bytes: u64) -> String {
 /// Result of the last cleanup, shown until the next scan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Outcome {
-    pub bytes: u64,
+    pub freed: u64,
+    /// In the Recycle Bin. This space is free only when the bin is empty.
+    pub recycled: u64,
     pub dry_run: bool,
     pub stopped: bool,
 }
 
 impl Outcome {
-    fn words(&self) -> &'static str {
-        match (self.dry_run, self.stopped) {
-            (true, _) => "would be freed (dry run)",
-            (false, false) => "freed",
-            (false, true) => "freed before the stop",
+    /// Amounts with the words after them.
+    fn parts(&self) -> Vec<(u64, &'static str)> {
+        let (freed, recycled) = match (self.dry_run, self.stopped) {
+            (true, _) => ("would be freed", "would go to the Recycle Bin"),
+            (false, false) => ("freed", "in the Recycle Bin"),
+            (false, true) => ("freed before the stop", "in the Recycle Bin"),
+        };
+        let mut parts = Vec::new();
+        if self.freed > 0 || self.recycled == 0 {
+            parts.push((self.freed, freed));
         }
+        if self.recycled > 0 {
+            parts.push((self.recycled, recycled));
+        }
+        parts
     }
 
     fn sentence(&self) -> String {
-        format!("{} {}", format_bytes(self.bytes), self.words())
+        let parts = self.parts();
+        let parts: Vec<String> = parts
+            .iter()
+            .map(|(bytes, words)| format!("{} {words}", format_bytes(*bytes)))
+            .collect();
+        parts.join(", ")
     }
 }
 
@@ -475,14 +494,12 @@ impl Summary {
                 Align::Left,
                 v.palette.safe,
             );
-            x = v.p.run(
-                &format_bytes(outcome.bytes),
-                line(v.scale.px(24.0)),
-                big,
-                v.palette.safe,
-            );
-            x =
-                v.p.run(outcome.words(), line(x + gap), body, v.palette.text) + 4.0 * gap;
+            x = v.scale.px(24.0);
+            for (bytes, words) in outcome.parts() {
+                x = v.p.run(&format_bytes(bytes), line(x), big, v.palette.safe);
+                x = v.p.run(words, line(x + gap), body, v.palette.text) + 3.0 * gap;
+            }
+            x += gap;
         } else if !data.scanned {
             let title = v.scale.figures(22.0, 350);
             let text = "Scan to see what can be cleaned";
@@ -538,7 +555,12 @@ impl Summary {
             let small = v.scale.small();
             let mut caption = drive_caption(bar);
             let after = capacity_label(bar.drive.free_bytes.saturating_add(bar.checked));
-            let long = format!("{caption}, {after} after a cleanup");
+            let when = if bar.uses_bin {
+                "after a cleanup and with an empty Recycle Bin"
+            } else {
+                "after a cleanup"
+            };
+            let long = format!("{caption}, {after} {when}");
             let changes = after != capacity_label(bar.drive.free_bytes);
             if changes && v.p.text_width(&long, small) <= label.w {
                 caption = long;
@@ -707,6 +729,7 @@ mod tests {
             },
             cleanable: 0,
             checked: 0,
+            uses_bin: false,
         }
     }
 

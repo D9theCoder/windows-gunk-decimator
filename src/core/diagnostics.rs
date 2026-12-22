@@ -68,6 +68,7 @@ pub fn inspect_directory_tree(
         } else {
             file_size_exact(root).unwrap_or(0)
         },
+        len: 0,
         mtime: 0,
         ctime: 0,
         attrs,
@@ -399,6 +400,7 @@ pub struct CleanupHistoryEntry {
     pub dry_run: bool,
     pub is_elevated: bool,
     pub total_bytes_freed: u64,
+    pub total_bytes_recycled: u64,
     pub total_files_deleted: u64,
     pub total_skipped_locked: u64,
     pub total_skipped_blocked: u64,
@@ -409,7 +411,27 @@ pub struct CleanupHistoryEntry {
 /// Loads `wgd-log-*.json` reports from `state_dir`, newest first.
 /// Unreadable or malformed files are skipped.
 pub fn load_cleanup_history(state_dir: &Path) -> Vec<CleanupHistoryEntry> {
-    let mut history: Vec<CleanupHistoryEntry> = read_dir_win32(state_dir)
+    load_cleanup_reports(state_dir)
+        .into_iter()
+        .map(|report| CleanupHistoryEntry {
+            path: report.log_json_path.unwrap_or_default(),
+            timestamp: report.timestamp,
+            dry_run: report.dry_run,
+            is_elevated: report.is_elevated,
+            total_bytes_freed: report.total_bytes_freed,
+            total_bytes_recycled: report.total_bytes_recycled,
+            total_files_deleted: report.total_files_deleted,
+            total_skipped_locked: report.total_skipped_locked,
+            total_skipped_blocked: report.total_skipped_blocked,
+            rule_count: report.results.len(),
+            drive_deltas: report.drive_deltas,
+        })
+        .collect()
+}
+
+/// Like [`load_cleanup_history`], with all details. `log_json_path` is the file of the report.
+pub fn load_cleanup_reports(state_dir: &Path) -> Vec<CleanupReport> {
+    let mut history: Vec<(PathBuf, CleanupReport)> = read_dir_win32(state_dir)
         .unwrap_or_default()
         .into_iter()
         .filter(|entry| {
@@ -419,26 +441,21 @@ pub fn load_cleanup_history(state_dir: &Path) -> Vec<CleanupHistoryEntry> {
         .filter_map(|entry| {
             let content = std::fs::read_to_string(&entry.path).ok()?;
             let report: CleanupReport = serde_json::from_str(&content).ok()?;
-            Some(CleanupHistoryEntry {
-                path: entry.path,
-                timestamp: report.timestamp,
-                dry_run: report.dry_run,
-                is_elevated: report.is_elevated,
-                total_bytes_freed: report.total_bytes_freed,
-                total_files_deleted: report.total_files_deleted,
-                total_skipped_locked: report.total_skipped_locked,
-                total_skipped_blocked: report.total_skipped_blocked,
-                rule_count: report.results.len(),
-                drive_deltas: report.drive_deltas,
-            })
+            Some((entry.path, report))
         })
         .collect();
-    history.sort_by(|a, b| {
+    history.sort_by(|(path_a, a), (path_b, b)| {
         b.timestamp
             .cmp(&a.timestamp)
-            .then_with(|| b.path.cmp(&a.path))
+            .then_with(|| path_b.cmp(path_a))
     });
     history
+        .into_iter()
+        .map(|(path, report)| CleanupReport {
+            log_json_path: Some(path),
+            ..report
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -197,6 +197,19 @@ pub unsafe fn open_folder(owner: HWND, dir: &Path) {
     );
 }
 
+pub unsafe fn open_recycle_bin(owner: HWND) {
+    let verb = to_wide("open");
+    let folder = to_wide("shell:RecycleBinFolder");
+    ShellExecuteW(
+        owner,
+        verb.as_ptr(),
+        folder.as_ptr(),
+        null(),
+        null(),
+        SW_SHOWNORMAL,
+    );
+}
+
 /// Opens a web page in the standard browser. Only for fixed addresses.
 pub unsafe fn open_url(owner: HWND, url: &'static str) {
     let verb = to_wide("open");

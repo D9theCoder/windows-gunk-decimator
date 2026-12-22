@@ -28,6 +28,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 use crate::core::blocklist::{normalize_for_match, HardBlocklist};
 use crate::core::diagnostics::find_locking_processes;
+use crate::core::recycle::{Recycled, Refusal, Trash};
 
 pub const MAX_ERROR_SAMPLES: usize = 25;
 
@@ -63,7 +64,9 @@ pub struct DirEntryInfo {
     pub path: PathBuf,
     pub is_dir: bool,
     pub is_reparse: bool,
+    /// Space on the disk. `len` is larger for a compressed or sparse file.
     pub size: u64,
+    pub len: u64,
     pub mtime: u64,
     pub ctime: u64,
     pub attrs: u32,
@@ -98,6 +101,12 @@ pub struct DeleteStats {
     pub errors: Vec<String>,
     /// Something below was kept, so the parent folders cannot be empty.
     pub preserved: bool,
+    /// Entries that are now in the Recycle Bin. They are not part of the deleted numbers.
+    pub recycled: Vec<Recycled>,
+    pub bytes_recycled: u64,
+    pub files_recycled: u64,
+    /// Length of all files. The Recycle Bin compares it with its own size.
+    pub length: u64,
 }
 
 impl DeleteStats {
@@ -108,6 +117,10 @@ impl DeleteStats {
         self.skipped_locked = self.skipped_locked.saturating_add(other.skipped_locked);
         self.skipped_blocked = self.skipped_blocked.saturating_add(other.skipped_blocked);
         self.preserved |= other.preserved;
+        self.recycled.extend(other.recycled);
+        self.bytes_recycled = self.bytes_recycled.saturating_add(other.bytes_recycled);
+        self.files_recycled = self.files_recycled.saturating_add(other.files_recycled);
+        self.length = self.length.saturating_add(other.length);
         for err in other.errors {
             if self.errors.len() < MAX_ERROR_SAMPLES {
                 self.errors.push(err);
@@ -479,6 +492,7 @@ pub fn read_dir_nt(dir: &Path) -> Result<Vec<DirEntryInfo>, u32> {
                         is_dir,
                         is_reparse,
                         size,
+                        len: if is_dir { 0 } else { end_of_file.max(0) as u64 },
                         mtime,
                         ctime: creation_time as u64,
                         attrs,
@@ -548,6 +562,7 @@ pub fn read_dir_find_first(dir: &Path) -> Result<Vec<DirEntryInfo>, u32> {
                 is_dir,
                 is_reparse,
                 size,
+                len: size,
                 mtime: filetime_u64(data.ftLastWriteTime),
                 ctime: filetime_u64(data.ftCreationTime),
                 attrs,
@@ -1074,6 +1089,7 @@ pub fn delete_path_with(
         if dry_run {
             stats.files_deleted += 1;
             stats.bytes_freed = stats.bytes_freed.saturating_add(size);
+            stats.length = size;
             return stats;
         }
         match delete_entry(path, false) {
@@ -1108,6 +1124,79 @@ pub fn delete_path_with(
         &lock_lookups_used,
         limits,
     )
+}
+
+/// Moves to `trash` what [`delete_path_with`] would delete. A folder moves as one entry if all of it
+/// may go. Otherwise its content moves entry by entry. An entry that `trash` refuses stays.
+pub fn recycle_path_with(
+    path: &Path,
+    take_root_dir: bool,
+    excludes: &[String],
+    blocklist: &HardBlocklist,
+    trash: &dyn Trash,
+    limits: &WalkLimits,
+) -> DeleteStats {
+    let plan = delete_path_with(path, take_root_dir, excludes, blocklist, true, limits);
+    if plan.files_deleted == 0 && plan.dirs_deleted == 0 {
+        return plan;
+    }
+    let (path, excludes) = canonical_walk(path, excludes);
+    let Some(attrs) = get_attributes(&path) else {
+        return DeleteStats::default();
+    };
+    // Removing a link never touches its target, and a link has no content to restore.
+    if is_reparse_point(attrs) {
+        return delete_path_with(&path, take_root_dir, &excludes, blocklist, false, limits);
+    }
+    let is_dir = attrs & FILE_ATTRIBUTE_DIRECTORY != 0;
+    if !is_dir || (take_root_dir && !plan.preserved) {
+        return recycle_entry(path, &plan, trash);
+    }
+
+    let mut stats = DeleteStats {
+        preserved: true,
+        ..Default::default()
+    };
+    match read_dir_win32(&path) {
+        Ok(entries) => {
+            for entry in entries {
+                if limits.canceled() {
+                    break;
+                }
+                let whole = !limits.keeps(entry.ctime, entry.mtime);
+                stats.merge(recycle_path_with(
+                    &entry.path,
+                    whole,
+                    &excludes,
+                    blocklist,
+                    trash,
+                    limits,
+                ));
+            }
+        }
+        Err(err) => {
+            stats.skipped_locked += u64::from(is_lock_or_perm_error(err));
+            stats.push_error(format!("Cannot read dir {} (err={err})", path.display()));
+        }
+    }
+    stats
+}
+
+fn recycle_entry(path: PathBuf, plan: &DeleteStats, trash: &dyn Trash) -> DeleteStats {
+    let mut stats = DeleteStats::default();
+    match trash.take(&path, plan.length) {
+        Ok(to) => {
+            stats.bytes_recycled = plan.bytes_freed;
+            stats.files_recycled = plan.files_deleted;
+            stats.recycled.push(Recycled { from: path, to });
+        }
+        Err(e) => {
+            stats.preserved = true;
+            stats.skipped_locked += u64::from(e == Refusal::InUse);
+            stats.push_error(format!("Kept {}: {e}", path.display()));
+        }
+    }
+    stats
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1186,6 +1275,7 @@ fn delete_dir_inner(
                 if dry_run {
                     s.files_deleted = 1;
                     s.bytes_freed = entry.size;
+                    s.length = entry.len;
                     return s;
                 }
                 match delete_entry(&entry.path, false) {

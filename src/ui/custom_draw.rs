@@ -28,10 +28,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_NCPAINT, WM_NOTIFY, WM_PAINT, WM_QUERYUISTATE, WM_SETFOCUS,
 };
 
-use super::gfx::{faded, mix, Align, Graphics, Painter, Rect, Scale};
+use super::gfx::{faded, mix, Align, Font, Graphics, Painter, Rect, Scale};
+use super::groups::{Check, GroupLine};
 use super::theme::{Palette, Theme};
 use super::win::{scale, window_dpi, window_text};
-use super::{tree, UiRow, COLUMNS, COL_CATEGORY, COL_FILES, COL_NAME, COL_SIZE, COL_TIER};
+use super::{UiRow, COLUMNS, COL_NAME, COL_NOTE, COL_SAFETY, COL_SIZE};
 use crate::core::engine::format_bytes;
 
 pub const ROW_HEIGHT: i32 = 32;
@@ -291,7 +292,7 @@ fn paint_toggle(
     } else {
         let size = scale.px(CHECK_SIZE);
         let outer = Rect::new(left, ((bounds.h - size) / 2.0).round(), size, size);
-        check_box(p, outer, state.checked, palette, scale);
+        check_box(p, outer, single_check(state.checked), palette, scale);
         outer.right() + scale.px(8.0)
     };
     let label = Rect::new(text_x, 0.0, bounds.w - text_x, bounds.h);
@@ -302,20 +303,35 @@ fn paint_toggle(
     }
 }
 
-fn check_box(p: &Painter, outer: Rect, checked: bool, palette: &Palette, scale: Scale) {
+fn check_box(p: &Painter, outer: Rect, check: Check, palette: &Palette, scale: Scale) {
     let radius = scale.px(3.0);
+    match check {
+        Check::None => {}
+        Check::Empty => p.stroke_round(outer, radius, 1.0, palette.muted),
+        Check::Partly => {
+            p.fill_round(outer, radius, palette.safe);
+            let mark = outer.inset(scale.px(4.0), scale.px(7.0));
+            p.fill_rect(mark, palette.on_safe);
+        }
+        Check::Full => {
+            p.fill_round(outer, radius, palette.safe);
+            let mark = icon::CHECK.to_string();
+            p.text(
+                &mark,
+                outer,
+                scale.icon(11.0),
+                Align::Center,
+                palette.on_safe,
+            );
+        }
+    }
+}
+
+fn single_check(checked: bool) -> Check {
     if checked {
-        p.fill_round(outer, radius, palette.safe);
-        let mark = icon::CHECK.to_string();
-        p.text(
-            &mark,
-            outer,
-            scale.icon(11.0),
-            Align::Center,
-            palette.on_safe,
-        );
+        Check::Full
     } else {
-        p.stroke_round(outer, radius, 1.0, palette.muted);
+        Check::Empty
     }
 }
 
@@ -341,13 +357,23 @@ impl BarScale {
         result
     }
 
-    pub fn bar_width(&self, row: &UiRow, full_width: f32) -> f32 {
-        let max = if row.read_only {
+    /// A row has the same scale as its group, so its bar is a part of the bar of the group.
+    pub fn include(&mut self, line: &GroupLine) {
+        let slot = if line.is_read_only() {
+            &mut self.read_only
+        } else {
+            &mut self.cleanable
+        };
+        *slot = (*slot).max(line.bytes());
+    }
+
+    pub fn bar_width(&self, bytes: u64, read_only: bool, full_width: f32) -> f32 {
+        let max = if read_only {
             self.read_only
         } else {
             self.cleanable
         };
-        proportional_width(row.bytes, max, full_width)
+        proportional_width(bytes, max, full_width)
     }
 }
 
@@ -411,16 +437,22 @@ unsafe fn clear_empty_area(cd: &NMLVCUSTOMDRAW, color: u32) {
     DeleteObject(brush);
 }
 
-/// Handles `NM_CUSTOMDRAW` of the results list. Draws each row completely, with its check box.
+#[derive(Clone, Copy)]
+pub enum Content<'a> {
+    Group(&'a GroupLine),
+    Row(&'a UiRow),
+}
+
+/// Handles `NM_CUSTOMDRAW` of the results list. Draws each line completely, with its check box.
 pub unsafe fn draw_list_row(
     cd: &NMLVCUSTOMDRAW,
-    row: Option<&UiRow>,
+    content: Option<Content>,
     bars: BarScale,
     elevated: bool,
     gfx: &Graphics,
     theme: &Theme,
 ) -> LRESULT {
-    match (cd.nmcd.dwDrawStage, row) {
+    match (cd.nmcd.dwDrawStage, content) {
         (CDDS_PREPAINT, _) => return (CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT) as LRESULT,
         (CDDS_POSTPAINT, _) => {
             clear_empty_area(cd, theme.palette().surface);
@@ -429,7 +461,7 @@ pub unsafe fn draw_list_row(
         (CDDS_ITEMPREPAINT, Some(_)) => {}
         _ => return CDRF_DODEFAULT as LRESULT,
     }
-    let Some(row) = row else {
+    let Some(content) = content else {
         return CDRF_DODEFAULT as LRESULT;
     };
     let list = cd.nmcd.hdr.hwndFrom;
@@ -473,7 +505,18 @@ pub unsafe fn draw_list_row(
                     palette.muted
                 },
             };
-            paint_row(p, row, &columns, bars, elevated, ink, &palette, scale);
+            let line = LinePainter {
+                p,
+                columns: &columns,
+                bars,
+                ink,
+                palette: &palette,
+                scale,
+            };
+            match content {
+                Content::Group(group) => line.paint_group(group),
+                Content::Row(row) => line.paint_row(row, elevated),
+            }
             if focus_ring {
                 let width = (cd.nmcd.rc.right - cd.nmcd.rc.left) as f32;
                 let bounds = Rect::new(0.0, 0.0, width, columns[0].h);
@@ -489,106 +532,182 @@ struct RowInk {
     muted: u32,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn paint_row(
-    p: &Painter,
-    row: &UiRow,
-    columns: &[Rect],
+struct LinePainter<'a> {
+    p: &'a Painter<'a>,
+    columns: &'a [Rect],
     bars: BarScale,
-    elevated: bool,
     ink: RowInk,
-    palette: &Palette,
+    palette: &'a Palette,
     scale: Scale,
-) {
-    let height = columns[COL_NAME].h;
-    let check = scale.px(CHECK_SIZE);
-    let outer = Rect::new(
-        scale.px(8.0),
-        ((height - check) / 2.0).round(),
-        check,
-        check,
-    );
-    if row.read_only {
-        let mark = icon::LOCK.to_string();
-        p.text(&mark, outer, scale.icon(12.0), Align::Center, ink.muted);
-    } else {
-        check_box(p, outer, row.checked, palette, scale);
+}
+
+impl LinePainter<'_> {
+    fn px(&self, value: f32) -> f32 {
+        self.scale.px(value)
     }
 
-    let cell = |index: usize| columns[index].inset(scale.px(6.0), 0.0);
-    let body = scale.body();
-    let name_x = scale.px(CHECK_CELL_WIDTH as f32 + 4.0);
-    let mut name = Rect::new(
-        name_x,
-        0.0,
-        columns[COL_NAME].right() - name_x - scale.px(6.0),
-        height,
-    );
-    let shield = scale.px(18.0);
-    let needs_admin = row.requires_admin && !elevated;
-    if needs_admin {
-        name.w -= shield;
-    }
-    let end = p.run(&row.name, name, body, ink.text);
-    if needs_admin {
-        let mark = Rect::new(end + scale.px(4.0), 0.0, shield, height);
-        let shield = icon::SHIELD.to_string();
-        p.text(&shield, mark, scale.icon(12.0), Align::Left, ink.muted);
+    fn cell(&self, index: usize) -> Rect {
+        self.columns[index].inset(self.px(6.0), 0.0)
     }
 
-    let tier = cell(COL_TIER);
-    let key = scale.px(8.0);
-    let square = Rect::new(tier.x, ((height - key) / 2.0).round(), key, key);
-    if tier.w > 0.0 {
-        p.fill_round(square, scale.px(2.0), tier_color(row, palette));
-        let label = Rect::new(
-            square.right() + scale.px(6.0),
-            0.0,
-            tier.right() - square.right() - scale.px(6.0),
-            height,
+    fn middle(&self, x: f32, w: f32, h: f32) -> Rect {
+        Rect::new(x, ((self.columns[COL_NAME].h - h) / 2.0).round(), w, h)
+    }
+
+    /// Space for a name that starts `indent` after the check box.
+    fn name_cell(&self, indent: f32) -> Rect {
+        let name = self.columns[COL_NAME];
+        let x = self.px(CHECK_CELL_WIDTH as f32 + indent);
+        Rect::new(x, 0.0, name.right() - x - self.px(6.0), name.h)
+    }
+
+    fn check(&self, check: Check) {
+        let size = self.px(CHECK_SIZE);
+        let outer = self.middle(self.px(8.0), size, size);
+        check_box(self.p, outer, check, self.palette, self.scale);
+    }
+
+    fn icon(&self, icon: char, cell: Rect, size: f32) {
+        let font = self.scale.icon(size);
+        let text = icon.to_string();
+        self.p
+            .text(&text, cell, font, Align::Center, self.ink.muted);
+    }
+
+    /// One square for each color, and the word.
+    fn safety(&self, colors: &[u32], word: &str) {
+        let cell = self.cell(COL_SAFETY);
+        if cell.w <= 0.0 {
+            return;
+        }
+        let key = self.px(8.0);
+        let square = self.middle(cell.x, key, key);
+        self.p.fill_round(square, self.px(2.0), colors[0]);
+        if let Some(color) = colors.get(1) {
+            let half = Rect {
+                x: square.x + square.w / 2.0,
+                w: square.w / 2.0,
+                ..square
+            };
+            self.p.fill_rect(half, *color);
+        }
+        let x = square.right() + self.px(6.0);
+        let label = Rect::new(x, 0.0, cell.right() - x, cell.h);
+        let body = self.scale.body();
+        self.p.text(word, label, body, Align::Left, self.ink.text);
+    }
+
+    /// `parts` are drawn one after the other in one bar.
+    fn size(&self, parts: &[(u64, u32)], read_only: bool, font: Font) {
+        let cell = self.cell(COL_SIZE);
+        let total = parts.iter().map(|part| part.0).sum();
+        let text = format_bytes(total);
+        self.p.text(&text, cell, font, Align::Right, self.ink.text);
+        let track = cell.w - self.px(72.0);
+        let bar = self.middle(
+            cell.x,
+            self.bars.bar_width(total, read_only, track),
+            self.px(6.0),
         );
-        p.text(&row.tier_label, label, body, Align::Left, ink.text);
+        let mut x = bar.x;
+        for &(bytes, color) in parts.iter().filter(|part| part.0 > 0) {
+            let w = (bytes as f64 / total as f64) as f32 * bar.w;
+            self.p.fill_rect(Rect { x, w, ..bar }, color);
+            x += w;
+        }
     }
-    p.text(
-        &row.category,
-        cell(COL_CATEGORY),
-        body,
-        Align::Left,
-        ink.muted,
-    );
 
-    let size = cell(COL_SIZE);
-    let figures = scale.figures(14.0, 400);
-    let number_w = scale.px(68.0);
-    p.text(
-        &format_bytes(row.bytes),
-        size,
-        figures,
-        Align::Right,
-        ink.text,
-    );
-    let bar_h = scale.px(6.0);
-    let track = Rect::new(
-        size.x,
-        ((height - bar_h) / 2.0).round(),
-        size.w - number_w,
-        bar_h,
-    );
-    let bar = Rect {
-        w: bars.bar_width(row, track.w),
-        ..track
-    };
-    p.fill_round(bar, scale.px(1.0), tier_color(row, palette));
+    fn paint_group(&self, group: &GroupLine) {
+        let palette = self.palette;
+        let line = Rect::new(0.0, 0.0, self.columns[COL_NOTE].right(), 1.0);
+        self.p.fill_rect(line, palette.line);
+        self.check(group.check);
+        let arrow = if group.open {
+            icon::CHEVRON_DOWN
+        } else {
+            icon::CHEVRON_RIGHT
+        };
+        let arrow_x = self.px(CHECK_CELL_WIDTH as f32 + 2.0);
+        let arrow_cell = Rect::new(arrow_x, 0.0, self.px(16.0), self.columns[COL_NAME].h);
+        self.icon(arrow, arrow_cell, 10.0);
 
-    let files = tree::group_digits(row.files);
-    p.text(&files, cell(COL_FILES), figures, Align::Right, ink.muted);
-    p.text(
-        &row.status,
-        cell(columns.len() - 1),
-        body,
-        Align::Left,
-        ink.muted,
-    );
+        let name = self.name_cell(22.0);
+        let end = self
+            .p
+            .run(group.group.name(), name, self.scale.strong(), self.ink.text);
+        let mut count = group.count();
+        if group.checked > 0 {
+            count.push_str(&format!(", {} selected", group.checked));
+        }
+        let x = end + self.px(8.0);
+        let rest = Rect::new(x, 0.0, (name.right() - x).max(0.0), name.h);
+        let body = self.scale.body();
+        // A cut number, for example 1 instead of 16, would be wrong.
+        if self.p.text_width(&count, body) > rest.w {
+            count = group.count();
+        }
+        if self.p.text_width(&count, body) <= rest.w {
+            self.p.text(&count, rest, body, Align::Left, self.ink.muted);
+        }
+
+        let figures = self.scale.figures(14.0, 600);
+        if group.is_read_only() {
+            self.safety(&[palette.steel], group.safety());
+            self.size(&[(group.read_only, palette.steel)], true, figures);
+        } else {
+            let mut colors = Vec::new();
+            if group.safe > 0 || group.review == 0 {
+                colors.push(palette.safe);
+            }
+            if group.review > 0 {
+                colors.push(palette.review);
+            }
+            self.safety(&colors, group.safety());
+            let parts = [(group.safe, palette.safe), (group.review, palette.review)];
+            self.size(&parts, false, figures);
+        }
+        let note = self.cell(COL_NOTE);
+        let text = group.group.summary();
+        self.p.text(text, note, body, Align::Left, self.ink.muted);
+    }
+
+    fn paint_row(&self, row: &UiRow, elevated: bool) {
+        let body = self.scale.body();
+        if row.read_only {
+            let size = self.px(CHECK_SIZE);
+            self.icon(icon::LOCK, self.middle(self.px(8.0), size, size), 12.0);
+        } else {
+            self.check(single_check(row.checked));
+        }
+
+        let mut name = self.name_cell(34.0);
+        let shield = self.px(18.0);
+        let needs_admin = row.requires_admin && !elevated;
+        if needs_admin {
+            name.w -= shield;
+        }
+        let end = self.p.run(&row.name, name, body, self.ink.text);
+        if needs_admin {
+            let cell = Rect::new(end + self.px(4.0), 0.0, shield, name.h);
+            self.icon(icon::SHIELD, cell, 12.0);
+        }
+
+        let color = tier_color(row, self.palette);
+        self.safety(&[color], row.safety());
+        let figures = self.scale.figures(14.0, 400);
+        self.size(&[(row.bytes, color)], row.read_only, figures);
+
+        let mut note = self.cell(COL_NOTE);
+        if note.w <= 0.0 {
+            return;
+        }
+        if !row.status.is_empty() {
+            let end = self.p.run(&row.status, note, body, self.ink.text) + self.px(5.0);
+            note = Rect::new(end, 0.0, (note.right() - end).max(0.0), note.h);
+        }
+        self.p
+            .text(&row.summary, note, body, Align::Left, self.ink.muted);
+    }
 }
 
 /// Empty images: the small image sets the row height, and the state image reserves the space where
@@ -629,7 +748,7 @@ pub unsafe fn install_row_images(listview: HWND, dpi: u32) {
     }
 }
 
-const FILTER_HINT: &str = "Filter by name, category, or path";
+const FILTER_HINT: &str = "Search by name or folder";
 
 /// Gives the filter box a frame, an icon, and a hint. The standard cue banner is almost unreadable
 /// in dark mode, and an EDIT control always writes at the top of its client area.

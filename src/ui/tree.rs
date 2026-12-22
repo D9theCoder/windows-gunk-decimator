@@ -53,10 +53,8 @@ struct FlatNode {
 pub struct TreePanel {
     header: Cell<HWND>,
     tree: Cell<HWND>,
-    /// `None` follows the window width; the View menu sets an explicit choice.
-    preference: Cell<Option<bool>>,
     visible: Cell<bool>,
-    /// Shown in the view that has the panel.
+    /// The choice of the user. The panel is visible only on the page with the list.
     wanted: Cell<bool>,
     /// Monotonic id of the newest request. Workers and results with another id are stale.
     tree_req_id: Arc<AtomicU64>,
@@ -64,13 +62,12 @@ pub struct TreePanel {
 }
 
 impl TreePanel {
-    pub fn new() -> Self {
+    pub fn new(wanted: bool) -> Self {
         Self {
             header: Cell::new(null_mut()),
             tree: Cell::new(null_mut()),
-            preference: Cell::new(None),
             visible: Cell::new(false),
-            wanted: Cell::new(false),
+            wanted: Cell::new(wanted),
             tree_req_id: Arc::new(AtomicU64::new(0)),
             nodes: RefCell::new(Vec::new()),
         }
@@ -113,13 +110,11 @@ impl TreePanel {
     }
 
     pub fn set_preference(&self, show: bool) {
-        self.preference.set(Some(show));
+        self.wanted.set(show);
     }
 
-    /// Shows or hides the panel for the current window width and returns the result.
-    pub unsafe fn update_visibility(&self, wide_window: bool, in_view: bool) -> bool {
-        self.wanted
-            .set(self.preference.get().unwrap_or(wide_window));
+    /// Shows or hides the panel and returns the result.
+    pub unsafe fn update_visibility(&self, in_view: bool) -> bool {
         let show = in_view && self.wanted.get();
         if show != self.visible.replace(show) {
             let cmd = if show { SW_SHOWNA } else { SW_HIDE };
