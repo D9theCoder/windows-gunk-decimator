@@ -55,6 +55,9 @@ fn main() {
 
     if target_os == "windows" && target_env == "msvc" {
         println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
+        // Loads imported DLLs from System32 only. wgd may run elevated from a user-writable folder,
+        // where the default search order would load a planted winhttp.dll or d2d1.dll.
+        println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
         println!(
             "cargo:rustc-link-arg-bins=/MANIFESTINPUT:{}",
             manifest_path.display()
