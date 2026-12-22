@@ -29,7 +29,7 @@ cargo build --release   # creates target\release\wgd.exe
 
 ## GUI
 
-Start `wgd.exe` without options. If `wgd` is new for you, click **Tutorial** at the top. It shows what each button and menu does, in the real window.
+Start `wgd.exe` without options. At the first start, `wgd` offers a tour. You can also click **Tutorial** at the top at any time. It shows what each button and menu does, in the real window.
 
 1. Click **Scan**. The result is a short list of groups, for example **Browsers** or **Games**. Click a group to see its items. **Safe** items (made again automatically) are selected. **Review** items are not selected.
 2. Click **Preview cleanup** with **Preview only** on, and read the result at the top.

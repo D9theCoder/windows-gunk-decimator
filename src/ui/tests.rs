@@ -774,6 +774,15 @@ fn exercise_window(direct2d: bool) {
         snapshot(hwnd, "map-empty");
         state.show_view(View::Clean);
 
+        let offer = || state.offer_tutorial();
+        with_dialog(&state, "WgdPromptCard", offer, |main, card| {
+            assert_eq!(window_text(card), "New here?");
+            snapshot(main, "new-here");
+        });
+        assert!(UserState::load_settings(&state.state_dir).tutorial_offered);
+        // The second time, it does not open a card that would block this test.
+        state.offer_tutorial();
+
         const MB: u64 = 1024 * 1024;
         let mut rows = sample_rows();
         for row in &mut rows {

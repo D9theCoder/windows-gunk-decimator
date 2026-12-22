@@ -319,6 +319,8 @@ pub struct UiSettings {
     pub project_folders: Vec<PathBuf>,
     pub show_log: bool,
     pub show_folders: bool,
+    /// The window asks only once if the user wants the tutorial.
+    pub tutorial_offered: bool,
     /// Ask GitHub for a new version when the window opens, at most once a day.
     pub check_updates: bool,
     /// Unix time in seconds of the last automatic check, also if it failed.
@@ -337,6 +339,7 @@ impl Default for UiSettings {
             project_folders: Vec::new(),
             show_log: false,
             show_folders: false,
+            tutorial_offered: false,
             check_updates: true,
             last_update_check: 0,
         }

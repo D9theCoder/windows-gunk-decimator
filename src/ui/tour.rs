@@ -423,6 +423,7 @@ pub fn stop_count() -> usize {
 
 /// Runs the tour and then shows the page from before.
 pub unsafe fn show(state: &WindowState) {
+    state.tutorial_offered.set(true);
     let view = state.view.get();
     let tour = Tour {
         state,

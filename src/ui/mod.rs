@@ -114,6 +114,7 @@ use win::{
 const WINDOW_CLASS: &str = "WgdMainWindowClass";
 const WM_APP_WORKER_EVENT: u32 = WM_APP + 1;
 const WM_APP_TOGGLE_GROUP: u32 = WM_APP + 2;
+const WM_APP_OFFER_TUTORIAL: u32 = WM_APP + 3;
 
 const IDC_BTN_SCAN: usize = 1001;
 const IDC_BTN_CLEAN: usize = 1002;
@@ -560,6 +561,7 @@ struct WindowState {
     drives_before: RefCell<Option<Vec<DriveBar>>>,
     check_updates: Cell<bool>,
     last_update_check: Cell<u64>,
+    tutorial_offered: Cell<bool>,
     checking_updates: Cell<bool>,
     update: RefCell<Option<Update>>,
     icon_big: HICON,
@@ -649,6 +651,7 @@ pub fn run_gui(ctx: UserContext, exe_dir: Option<PathBuf>, updated_by: Option<u3
             state.log(&format!("Updated to wgd {}.", env!("CARGO_PKG_VERSION")));
         }
         updater::start_daily_check(&state);
+        PostMessageW(hwnd, WM_APP_OFFER_TUTORIAL, 0, 0);
 
         let mut msg: MSG = std::mem::zeroed();
         loop {
@@ -760,6 +763,7 @@ unsafe fn create_main_window(
         drives_before: RefCell::default(),
         check_updates: Cell::new(settings.check_updates),
         last_update_check: Cell::new(settings.last_update_check),
+        tutorial_offered: Cell::new(settings.tutorial_offered),
         checking_updates: Cell::new(false),
         update: RefCell::default(),
         enumeration_engine,
@@ -1056,6 +1060,10 @@ impl WindowState {
                 }
                 0
             }
+            WM_APP_OFFER_TUTORIAL => {
+                self.offer_tutorial();
+                0
+            }
             WM_APP_WORKER_EVENT => {
                 self.drain_worker_events();
                 0
@@ -1203,6 +1211,7 @@ impl WindowState {
             project_folders: self.project_folders.borrow().clone(),
             show_log: self.show_log.get(),
             show_folders: self.tree.is_wanted(),
+            tutorial_offered: self.tutorial_offered.get(),
             check_updates: self.check_updates.get(),
             last_update_check: self.last_update_check.get(),
             ..settings
@@ -3590,6 +3599,25 @@ impl WindowState {
         }
         text.push_str("\n\nClick Scan to see the new sizes.");
         self.tell("Undo complete", &text, Tone::Info);
+    }
+
+    /// Asked once, at the first start.
+    unsafe fn offer_tutorial(&self) {
+        if self.has_modal() || self.busy.get() || self.tutorial_offered.replace(true) {
+            return;
+        }
+        self.save_settings();
+        let text = "A short tour shows you what each button does. It takes about three minutes, and it changes nothing on your PC.\n\nYou can start it at any time with the Tutorial button.";
+        let answer = self.ask(
+            "New here?",
+            text,
+            Tone::Question,
+            "Take the tour",
+            "Not now",
+        );
+        if answer == Answer::Accepted {
+            tour::show(self);
+        }
     }
 
     unsafe fn start_wsl_cleanup(&self) {
