@@ -10,7 +10,7 @@
     "architecture": {
         "64bit": {
             "url": "https://github.com/D9theCoder/windows-gunk-decimator/releases/download/v0.2.0/wgd-x86_64-windows.exe",
-            "hash": "0000000000000000000000000000000000000000000000000000000000000000"
+            "hash": "df9d570aed24badaae46e7c54980f4d21ea97428611f36269d4476c9c266edca"
         }
     },
     "bin": [

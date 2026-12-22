@@ -23,7 +23,7 @@ Installers:
   - Architecture: x64
     InstallerType: portable
     InstallerUrl: https://github.com/D9theCoder/windows-gunk-decimator/releases/download/v0.2.0/wgd-x86_64-windows.exe
-    InstallerSha256: '0000000000000000000000000000000000000000000000000000000000000000'
+    InstallerSha256: 'df9d570aed24badaae46e7c54980f4d21ea97428611f36269d4476c9c266edca'
     Commands:
       - wgd
 ManifestType: singleton
