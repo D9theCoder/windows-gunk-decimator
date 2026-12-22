@@ -139,7 +139,7 @@ $actual = (Get-FileHash .\wgd-x86_64-windows.exe -Algorithm SHA256).Hash
 if ($actual -eq $expected) { 'OK' } else { 'MISMATCH: do not run this file' }
 ```
 
-The hash detects a damaged or replaced download. It does not prove who made the file, because the hash comes from the same release page. For a signed release, also check the publisher:
+The hash detects a damaged or replaced download. It does not prove who made the file, because the hash comes from the same release page. The updater in `wgd` makes the same hash check, so it has the same limit. For a signed release, also check the publisher:
 
 ```powershell
 Get-AuthenticodeSignature .\wgd-x86_64-windows.exe | Format-List Status, SignerCertificate, TimeStamperCertificate

@@ -81,4 +81,4 @@ that you rejected, and why. Then tell the user how to use the pack:
 2. **Scan** shows the new rules. They stay unchecked until the user selects them.
 
 For one folder that the user already knows, the app can do this without a file: right-click a Radar
-result, or use **File > Create Personal Rule...**.
+result or a box in the Disk map, or use **File > Create Personal Rule...**.

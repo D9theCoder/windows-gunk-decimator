@@ -18,4 +18,6 @@ Free code signing is provided by [SignPath.io](https://signpath.io/), certificat
 - **Team & Review Roles:**
   - **Committers / Reviewers:** Repository maintainers (`D9theCoder`).
   - **Approvers:** Release signing requests are triggered only by commits on the `main` branch that pass the automated test suite and `--audit-rules` Hard Blocklist check.
-- **Privacy & Telemetry:** `wgd` does not collect telemetry, does not phone home, does not run background services, and performs no network requests at runtime.
+- **Privacy & Telemetry:** `wgd` does not collect telemetry and does not run background services. This program will not transfer any information to other networked systems unless specifically requested by the user, with one exception: when the window opens, it asks `api.github.com` for a new version, at most once a day. As with each web request, GitHub sees the IP address of the PC and the version of `wgd`. The user can turn this check off with **Help > Check Automatically Each Day**. The command line modes never use the network.
+- **Updates:** `wgd` downloads a new version only after a click, only over HTTPS, and only from the GitHub release of this repository. It checks the SHA-256 digest of the release. The digest comes from the same release, so it does not prove the publisher.
+- **DLL loading:** the Windows loader searches for the DLLs that `wgd` imports only in the Windows system folder, not in the folder of `wgd.exe`.

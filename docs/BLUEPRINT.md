@@ -1,19 +1,22 @@
 # windows-gunk-decimator (`wgd`) — Architecture & Engineering Blueprint
 
-> **Goal:** A single-file, <5 MB native Windows disk cleaner built in Rust with raw Win32 APIs (`windows-sys` from `microsoft/windows-rs`), combining deterministic safety with fast Windows-native scanning and deletion.
+> **Goal:** A single-file, <5 MB native Windows disk cleaner built in Rust with raw Win32 APIs and Direct2D (`microsoft/windows-rs`), combining deterministic safety with fast Windows-native scanning and deletion.
 
 ---
 
 ## 1. Hard Constraints & Core Principles
 
 1. **Binary Size:** Strictly **< 5 MB** release `.exe` (`opt-level = "z"`, `lto = true`, `codegen-units = 1`, `strip = true`, `panic = "abort"`). Target footprint: **~0.5–1.5 MB**.
-2. **Native Win32 UI:** Raw Win32 via `windows-sys` (`microsoft/windows-rs`) + Common Controls v6 (`SysListView32`, `SysTreeView32`, `msctls_progress32`, `msctls_statusbar32`). No Electron, Tauri, WebView, GPUI, or GPU font stack.
+2. **Native Win32 UI:** Raw Win32 via `windows-sys` + Common Controls v6 (`SysListView32`, `SysTreeView32`, `BUTTON`, `EDIT`, `COMBOBOX`). The controls are real Win32 controls with custom drawing, so keyboard, focus, and screen readers work as usual. Direct2D and DirectWrite draw the pictures; both are part of Windows. No Electron, Tauri, WebView, WinUI, GPUI, or bundled fonts.
+   - Every picture must also work with GDI alone (remote session, virtual machine, lost device, Windows 10 without Mica).
+   - No timer runs while nothing changes, so the idle window uses no CPU or GPU.
 3. **Safety First:**
    - Always scan / dry-run first; **never** auto-delete on startup.
    - Code-enforced **Hard Blocklist** always overrides embedded rules, external overrides, and discovery results.
    - No background daemon, no persistent discovered-path cache, and no blind heuristic deletion.
    - Reparse points (symlinks/junctions) are **never** traversed during sizing or deletion.
-   - Tests run exclusively on isolated synthetic temp fixtures — never against real user/system paths or real Windows services.
+   - Tests run exclusively on isolated synthetic temp fixtures — never against real user/system paths, real Windows services, or the network.
+4. **Network:** Only the updater uses the network, only in the GUI, and only over HTTPS to GitHub. The automatic check runs at most once a day, has a visible switch, and never downloads or installs a file without a click.
 
 ---
 
@@ -46,6 +49,8 @@
 
 Both `windows-sys` and `windows` are official crates from `microsoft/windows-rs` (`v0.101.0`).
 - `windows-sys` exposes raw Win32 C-ABI bindings with zero proc-macros, zero COM/WinRT projection overhead, fast incremental builds, and minimal binary footprint.
+- `windows` and `windows-core` are used only for COM: Direct2D, DirectWrite, and UI Automation (`src/ui/gfx.rs`, `src/ui/access.rs`). All other code stays on `windows-sys`.
+- `windows-canvas` was rejected: it needs a D3D11 swap chain for each window, and it has no GDI fallback.
 - Paired with minimal crates (`serde`, `serde_json`, `toml`, `rayon`) and MSVC linker manifest embedding (`/MANIFEST:EMBED /MANIFESTINPUT:...` in `build.rs` with zero extra build-dependencies), total release size stays well under 5 MB.
 
 ---
@@ -57,8 +62,8 @@ Both `windows-sys` and `windows` are official crates from `microsoft/windows-rs`
 ```text
 +-------------------------------------------------------------------+
 |                     Win32 Native GUI (src/ui)                     |
-|  Menu | Toolbar | Drive Gauges | Filter | ListView | Tree | Log   |
-|  Dialogs: Rule Audit, Ignore List, History, WSL Disk Shrinker     |
+|  Menu | Views | Summary | Filter | ListView | Folders | Disk map  |
+|  Dialogs: Rule Audit, Ignore List, History, WSL Shrinker, Update  |
 |  (Posts commands to background std::thread; receives WM_APP msgs) |
 +---------------------------------+---------------------------------+
                                   |
@@ -72,9 +77,10 @@ Both `windows-sys` and `windows` are official crates from `microsoft/windows-rs`
 |     - SignatureDiscovery (scoped depths 1-4 in AppData/Packages)  |
 |     - KeepNewestResolver (SemVer + symlink-aware version pruning) |
 |     - WslReporter (read-only .vhdx stats + opt-in cache targets)  |
-|  4. LargeFolderRadar (manual, time-capped, strictly read-only)    |
+|  4. DiskMap + LargeFolderRadar (manual, strictly read-only)       |
 |  5. Diagnostics (tree inspector, lock owners, drive space,        |
 |     cleanup history, rule audit, WSL repack guide; read-only)     |
+|  6. Updater (GitHub release check, SHA-256, replace, roll back)   |
 +----------------+----------------------------------+---------------+
                  |                                  |
                  v                                  v
@@ -104,6 +110,7 @@ Both `windows-sys` and `windows` are official crates from `microsoft/windows-rs`
 | `src/core/context.rs` | User profile, environment paths, elevation state |
 | `src/core/rules.rs` | Rule schema, layered loading, merging, rule pack installation |
 | `src/core/resolvers.rs` | `keep_newest`, signature discovery, WSL disk report, Radar (Win32 and `$MFT`) |
+| `src/core/disk_map.rs` | Size tree of one folder for the Disk map, and the Radar results from it (Win32 and `$MFT`) |
 | `src/core/engine.rs` | Scan and cleanup orchestration |
 | `src/core/fs_win32.rs` | Directory enumeration, measurement, deletion |
 | `src/core/system.rs` | Process list, `ServiceGuard`, ignore list, cleanup logs |
@@ -113,11 +120,19 @@ Both `windows-sys` and `windows` are official crates from `microsoft/windows-rs`
 | `src/core/projects.rs` | Project finder: build folders with a manifest, and the idle time of each project |
 | `src/core/opt_in.rs` | Opt-in deletion of WebView2 profiles and orphaned VS Code workspaces; the only code that may relax the browser-data rules, for one verified folder |
 | `src/core/diagnostics.rs` | Tree inspector, Restart Manager lock owners, drive space, history, rule audit, WSL repack guide |
+| `src/core/update.rs` | Finds a newer release, checks SHA-256 and version, replaces the executable, and restores the old one if the new one does not start. The network is behind the `Download` trait |
+| `src/core/http.rs` | WinHTTP download: HTTPS only, GitHub hosts only, with a size limit |
 | `src/ui/mod.rs` | Main window, worker thread events, commands |
-| `src/ui/{custom_draw,dialogs,theme,tree,win}.rs` | Size bars and gauges, modal dialogs, dark mode, tree panel, Win32 helpers |
+| `src/ui/gfx.rs` | Drawing primitives and type scale: Direct2D and DirectWrite, with a GDI fallback |
+| `src/ui/theme.rs` | Colors (light, dark, contrast themes), Mica header, dark mode |
+| `src/ui/summary.rs` | Header picture: what can be cleaned, drives, categories |
+| `src/ui/{map,treemap}.rs` | Disk map window and its layout |
+| `src/ui/access.rs` | UI Automation elements for the boxes of the Disk map |
+| `src/ui/updater.rs` | Update notice, dialog, and installation |
+| `src/ui/{custom_draw,dialogs,tree,win}.rs` | Drawing of buttons and list rows, modal dialogs, folder panel, Win32 helpers |
 | `src/ui/tests.rs`, `tests/core_tests.rs` | UI tests and core tests on temporary fixtures |
 | `rules/default_rules.toml` | Embedded rule bank |
-| `build.rs`, `app.manifest`, `wgd.rc`, `assets/wgd.ico` | Application manifest and icon |
+| `build.rs`, `app.manifest`, `wgd.rc`, `assets/wgd.ico` | Application manifest, icon, and the linker flag that loads DLLs only from the system folder |
 | `.github/workflows/{ci,release}.yml`, `.github/scripts/` | CI checks, and a release for each push to `main` |
 | `packaging/` | Scoop and WinGet templates, example rule pack |
 | `.agents/skills/` | Skills for AI agents. `.claude/skills/` has a symbolic link for each skill |
@@ -164,6 +179,8 @@ notes = "Stops Windows Update & BITS briefly, clears downloaded update cache, re
 Stored next to the executable (or in `%LOCALAPPDATA%\wgd` if exe directory is not writable):
 1. `wgd-ignore.json`: List of normalized folder paths the user chose to always skip.
 2. `wgd-log-YYYYMMDD-HHMMSS.json` & `.txt`: Cleanup execution report containing timestamp, admin status, dry-run flag, per-rule deleted paths, bytes freed, files deleted, locked/skipped counts, and error samples.
+
+3. `wgd-settings.json`: Theme, window size, sort order, project folders, and the update setting with the time of the last check.
 
 No discovered-path cache is persisted across runs.
 
@@ -224,30 +241,47 @@ Enforced in `src/core/blocklist.rs` at **both** resolution time and right before
 
 ## 7. Native Win32 GUI Wireframe
 
+**Clean up** view:
+
 ```text
 +----------------------------------------------------------------------------------+
-| windows-gunk-decimator (wgd) v0.3.1                                      _ [] X  |
-| File   Tools   View   Help                                                       |
+| wgd - user                                                               _ [] X  |
+| File   Select   Tools   View   Help                                              |
+| Clean up   Disk map                      (o) Dry run  [Scan]  [Preview cleanup]  |
+| 14.7 GB safe to clean   12.6 GB to review first      Selected: 14.7 GB in 86 ... |
+| C: 141 GB free of 475 GB, 155 GB after a cleanup   D: 305 GB free of 873 GB      |
+| [##################::==.........]   [########################...............]    |
+|                    /   \____________________________________________             |
+| [ Dev                     | GPU       | AI     | User  | 8 others    ]           |
 +----------------------------------------------------------------------------------+
-| [Scan] [Clean Selected] [Large Folder Radar] [x] Dry Run      [Restart as Admin] |
-| [Select Tier 1] [Select None] [Ignore Selected] [WSL Cleanup...] [Theme: Dark]   |
-| Radar Root: [C:\Users\user                                                  v]   |
-| C: [##########=====.....] 82 GB free (+6 GB)    D: [####............] 310 GB     |
+| [Filter by name, category...] [All        v]   [Select v] | Folders: npm Cache   |
+| [x] Name                  Tier 1  System   =      28 MB   | v _cacache   410 MB  |
+| [x] Gradle Build Cache    Tier 1  Dev      =====  5.5 GB  |   > content  390 MB  |
+| [ ] NVIDIA Shader Caches  Tier 2  GPU      ===    3.7 GB  |                      |
 +----------------------------------------------------------------------------------+
-| Filter: [Name, category, or path ] [All          v]  | Directory Inspector       |
-| [x] Name                  | Tier | Category |    Size | v Temp           1.42 GB |
-| [x] Windows & User Temp   | T1   | System   | 1.42 GB |   > installer    900 MB  |
-| [x] Cargo Registry Cache  | T1   | Dev      | 2.10 GB |   > logs         310 MB  |
-| [ ] Downloads (Review)    | T2   | User     | 14.3 GB |                          |
-| [ ] [Radar] D:\Games\Old  | Rdr  | Radar    | 4.90 GB |                          |
-+----------------------------------------------------------------------------------+
-| Scanning [NtQueryDirectoryFileEx]: 12/60 - Cargo Registry & Git Cache            |
-| [=================                                                             ] |
-| Log: Scan complete ...                                                           |
-+----------------------------------------------------------------------------------+
-| Standard User | Selected: 3.52 GB (2 items)            | Hard Blocklist: Active  |
+| ^ Log   113 of 123 items shown     [Update to x.y.z]  Restart as Admin  Blocklist |
 +----------------------------------------------------------------------------------+
 ```
+
+**Disk map** view (same header, without the category bar):
+
+```text
+| [^ Up]  [C:\Users\user                        v]  [Measure]                      |
+| C:\Users\user > AppData                          at least 128 GB in 801,503 files |
+| +-lock-Local 104 GB-----------------------+-lock-Roaming 23 GB---+-------------+ |
+| | +wsl 54 GB-------++Programs 6 GB+...    | +Claude 9 GB-------+ | LocalLow    | |
+| | |                ||             |       | |                  | |             | |
+| | +----------------++-------------+       | +------------------+ |             | |
+| +=====----------------------------------- +==--------------------+-------------+ |
+| # Safe to clean  # Review first  / Protected  # Other folders     (details)      |
+```
+
+- **Two colors have one meaning in the full window:** green (verdigris) is Tier 1, and brass is Tier 2. Red is not used, because nothing in the list is an error.
+- **Summary:** all drives have one scale. The part that rules can clean is a thin slice, so a lens opens it into a second bar with one segment for each category. It opens once after a scan. After a cleanup, the freed part moves into the free space.
+- **Disk map:** each top folder has its own hue (blue, violet, rose), and each level inside has a stronger tone. A strip at the bottom shows how much of a folder the rules can clean. While a measurement runs, the map grows, but it shows no cleanable parts, because they need the final sizes.
+- **Shared files:** if two rules cover the same files, the totals count them once, for the rule with the lower tier.
+- **Type:** Bahnschrift for measurements and map names, the Windows UI font for words, and Segoe Fluent Icons (Segoe MDL2 Assets on Windows 10).
+- **Accessibility:** contrast themes use only system colors. A test checks that all text has a contrast of at least 4.5:1. The Windows setting "Animation effects" turns all motion off.
 
 - **CLI Flags (Headless Support):**
   - `--scan-only` / `--dry-run`: Attaches to parent console (if present), runs a read-only scan of all rules + resolvers, prints summary table (or `--json`), and exits with code 0. Never deletes anything.
@@ -257,6 +291,16 @@ Enforced in `src/core/blocklist.rs` at **both** resolution time and right before
   - `--user-profile <DIR>`: Overrides target user profile (used automatically on UAC relaunch).
 
 ---
+
+### 7.1 Updater
+
+1. `GET /repos/D9theCoder/windows-gunk-decimator/releases` finds the newest release that is newer than the running version and has both files. The notes of all versions in between are shown. Only a version with a new feature or a fix shows the notice.
+2. After **Update and Restart**, `wgd` downloads `SHA256SUMS.txt` and the executable, and compares the SHA-256.
+3. It writes the new file into its own folder, because other users can change a shared temporary folder. It runs the file with `--version` and refuses a version that is not newer.
+4. It renames `wgd.exe` to `wgd.exe.wgd-old`, moves the new file into place, and starts it with `--updated-by <pid>`.
+5. The new window sets a named event. Then the old process exits and the new one deletes the old file. If the event does not arrive in 30 seconds, or the new process exits, the old file goes back into place.
+
+A copy from Scoop or WinGet is never replaced. An update cannot start while a scan, a cleanup, or a shrink runs.
 
 ## 8. Phased Roadmap
 
@@ -293,7 +337,7 @@ All phases are complete.
 ### Phase 3.5 — UI Cosmetics & Live Activity Transparency (Completed)
 - Expandable native directory tree (`SysTreeView32`) split pane showing subfolder sizes before cleaning.
 - Inline proportional size bars (`NM_CUSTOMDRAW`) behind the `Size` column (WizTree-style visual scan).
-- Drive free-space gauges (`C:`, `D:`) showing live projected space freed as checkboxes toggle.
+- Drive free-space gauges (`C:`, `D:`) showing live projected space freed as checkboxes toggle (replaced by the summary in Phase 5).
 - Single-line live activity strip displaying the active engine path (`NtQueryDirectoryFileEx`, `MFT Fast-Path`, `ServiceGuard` step).
 - Subtle color-coded Tier/Status badges plus instant client-side rule search & filter chips.
 
@@ -303,3 +347,9 @@ All phases are complete.
 - Scoop and WinGet manifest templates (`packaging/scoop/wgd.json`, `packaging/winget/D9theCoder.wgd.yaml`). The release workflow fills in the version and hash and attaches both files to the release.
 - Community/team `wgd-rules.toml` pack import with a Hard Blocklist audit report, and a tested example pack (`packaging/example-rule-pack.toml`).
 - Read-only guided WSL `.vhdx` repack command generator (`wsl --export` → `--unregister` → `--import`), later extended with an in-place compaction of WSL distro disks.
+
+### Phase 5 — Modern UI, Disk Map & Updater (Completed)
+- New window with a summary of drives and categories, two views, Mica header, light, dark, and contrast themes.
+- Direct2D and DirectWrite drawing with a GDI fallback.
+- Disk map: treemap of any drive or folder with cleanable and protected parts, keyboard control, and UI Automation.
+- Updater with SHA-256 check and automatic return to the old version.

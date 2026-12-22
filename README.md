@@ -1,9 +1,10 @@
 # windows-gunk-decimator (`wgd`)
 
-A native Windows disk cleaner in one small `.exe` (limit: 5 MB, current build: about 0.8 MB). It is written in **Rust** with the raw Win32 API (`windows-sys`). It has no Electron, Tauri, or WebView.
+A native Windows disk cleaner in one small `.exe` (limit: 5 MB, current build: about 1.2 MB). It is written in **Rust** with the raw Win32 API and Direct2D. It has no Electron, Tauri, or WebView.
 
 - **Preview first:** Dry Run is on by default. A real deletion always needs your confirmation.
 - **Hard Blocklist:** protected paths are set in code. No rule, rule pack, or discovery result can delete them. Two Tier 2 options can delete personal app data, but only after their own warning.
+- **Disk map:** see what fills a drive or folder, and which part of it the rules can clean.
 - **Read-only CLI:** the command line can scan and audit, but it cannot delete.
 
 See [docs/BLUEPRINT.md](docs/BLUEPRINT.md) for the architecture, the research, and the full Hard Blocklist.
@@ -12,7 +13,7 @@ See [docs/BLUEPRINT.md](docs/BLUEPRINT.md) for the architecture, the research, a
 
 Download `wgd-x86_64-windows.exe` and `SHA256SUMS.txt` from the [Releases](https://github.com/D9theCoder/windows-gunk-decimator/releases) page. No installer is necessary. [docs/SIGNING.md](docs/SIGNING.md#6-verify-a-download) shows how to verify the GitHub build provenance attestation and SHA-256 hash.
 
-With [Scoop](https://scoop.sh), this command installs the latest release, and `scoop update wgd` updates it:
+With [Scoop](https://scoop.sh), this command installs the latest release, and `scoop update wgd` updates it. [Updates](#updates) describes how a downloaded copy updates itself:
 
 ```powershell
 scoop install https://github.com/D9theCoder/windows-gunk-decimator/releases/latest/download/wgd.json
@@ -30,35 +31,59 @@ cargo build --release   # creates target\release\wgd.exe
 Start `wgd.exe` without options.
 
 1. Click **Scan**. Tier 1 items (safe, rebuilt automatically) are checked. Tier 2 items (review first) are not checked.
-2. Click **Clean Selected** with **Dry Run (Preview)** on, and read the result in the log.
-3. Turn **Dry Run (Preview)** off and click **Clean Selected** again to delete. This does not use the Recycle Bin.
+2. Click **Preview cleanup** with **Dry run** on, and read the result at the top and in the log.
+3. Turn **Dry run** off and click **Clean selected** to delete. This does not use the Recycle Bin.
+
+The top of the window shows all drives at the same scale. The part of a drive that rules can clean opens into a second bar with one segment for each category. Green is Tier 1 and brass is Tier 2. A solid color is checked, and a pale color is not checked. Click a category to show only its items.
 
 | Feature | Description |
 | :--- | :--- |
-| Results list | Size bars, tier colors, and column sorting. Filter by text or by type (Tier 1, Tier 2, Admin Required, Read-Only / Radar). A filter never changes which items are checked. |
-| Drive gauges | Free space of each fixed drive, and the projected gain of the checked items. |
-| Directory tree panel | Read-only folder sizes inside the selected row. |
-| Activity line | The current operation, or the full notes of the selected row. |
-| Stop | Stops a scan, a Radar run, or a cleanup (also `Esc`). A stopped cleanup restarts the services that it paused. |
-| Shortcuts | `F5` scans, `Ctrl+F` goes to the filter, `Esc` stops. |
-| Large Folder Radar | Finds folders larger than 500 MB that no rule covers. Protected folders are shown and marked. Results are read-only. Double-click a result to open it in Explorer. |
-| Personal rules | Right-click a Radar result and choose **Create Personal Rule...**, or use **File > Create Personal Rule...** for any folder. `wgd` checks the folder against the Hard Blocklist, warns about programs, media, documents, databases, virtual disks, game saves, and Git projects inside, and saves a Tier 2 rule in `wgd-rules.toml`. |
-| Right-click menu | Open in Explorer, inspect the directory tree, copy paths, show the target paths in the log, add to the ignore list. |
-| Restart as Admin | Starts again with Administrator rights for system items, and keeps your user profile as the target. |
+| **Clean up** view | The results list with size bars, tier colors, and column sorting. Filter by text, by type (Tier 1, Tier 2, Administrator required, read-only), or by category. A filter never changes which items are checked. |
+| **Disk map** view | Choose a drive or folder and click **Measure**. Each box is a folder or file, and its area shows its size. Click a box to go one level deeper. Green and brass parts can be cleaned by rules, and hatching with a lock marks protected folders. The map only reads. Right-click a box to open it in Explorer or to create a personal rule. |
+| Large folders (Radar) | After a measurement, the results list also shows the folders larger than 500 MB that no rule covers. These rows are read-only. Double-click one to open it in Explorer. |
+| Folder panel | Read-only folder sizes inside the selected row. |
+| **Select** | Checks all Tier 1 items, checks nothing, or adds the current row to the ignore list. |
+| **Stop** | Stops a scan, a measurement, a cleanup, or a download (also `Esc`). A stopped cleanup restarts the services that it paused. |
+| Personal rules | Right-click a Radar result or a box in the Disk map and choose **Create Personal Rule...**, or use **File > Create Personal Rule...** for any folder. `wgd` checks the folder against the Hard Blocklist, warns about programs, media, documents, databases, virtual disks, game saves, and Git projects inside, and saves a Tier 2 rule in `wgd-rules.toml`. |
+| Right-click menu | Open in Explorer, show the folders, copy paths, show the target paths in the log, add to the ignore list. |
+| **Restart as Admin** | Starts again with Administrator rights for system items, and keeps your user profile as the target. With these rights, `wgd` can also read the folders of Windows and measure a full NTFS drive faster. |
 | **File > Import & Audit Rule Pack** | Checks a rule pack against the Hard Blocklist, then merges it into `wgd-rules.toml`. |
 | **Tools > Ignore List & Overrides** | Shows and removes ignored paths, and shows which external rule files are active. |
 | **Tools > Project Folders** | Chooses the folders to search for projects. Scan lists their build folders (`node_modules`, `.venv`, `target`, and more) with one row per project, its size, and its idle time. They are Tier 2. A build folder counts only if the file that can rebuild it (for example `package.json`) is next to it. |
 | **Tools > Cleanup History** | Lists previous runs and the change in free space. |
 | **Tools > Shrink WSL Disk** | Returns the empty space in the disk file of a WSL distro to Windows. It keeps your Linux files, needs no Administrator rights, and supports Dry Run. It runs `fstrim` in the distro, then `wsl --shutdown`, which stops all distros and Docker Desktop, and then compacts the file. For a Docker disk, it shows only the manual commands. |
 | **Tools > Opt-In WSL Cache Cleanup** | Cleans caches inside WSL after two confirmations. It supports Dry Run and never deletes a `.vhdx` file. The disk file keeps its size until you shrink it. |
-| **View** | Shows or hides the tree panel and the empty items, changes the dark or light theme, and refreshes the drive gauges. |
+| **View** | Shows or hides the folder panel, the log, and the empty items, changes the theme, and refreshes the drives. |
 | **Help > Audit Embedded Rules** | Checks the built-in rules against the Hard Blocklist. |
+
+| Keys | Action |
+| :--- | :--- |
+| `F5` | Scan |
+| `Esc` | Stop the current operation |
+| `Ctrl+F` | Go to the filter |
+| `Ctrl+1`, `Ctrl+2` | Show the **Clean up** or the **Disk map** view |
+| `Ctrl+L` | Show or hide the log |
+| Arrow keys, `Home`, `End` | Select a box in the Disk map |
+| `Enter` or `Space` | Open the selected box |
+| `Backspace` or `Alt+Up` | Go one level up |
+
+`wgd` follows the Windows settings for contrast themes, animations, and display scaling. It uses Direct2D, and GDI if Direct2D is not available. If the window has drawing errors, set the environment variable `WGD_NO_GPU=1` to always use GDI.
 
 If a file is locked, `wgd` skips it, shows which program uses it when Windows can tell, and continues.
 
+## Updates
+
+When the window opens, `wgd` asks GitHub for a new version, at most once a day. If a new version has a new feature or a fix, a small **Update to ...** button appears at the bottom. `wgd` never downloads or installs a version until you click **Update and Restart**. If the check fails, you see no message.
+
+- **Turn it off:** clear **Help > Check Automatically Each Day**. **Help > Check for Updates...** always works.
+- **What an update does:** `wgd` downloads the new file from the GitHub release into its own folder, compares its SHA-256 with `SHA256SUMS.txt`, checks its version, replaces `wgd.exe`, and starts again. If the new version does not start, the old version comes back. An older version is never installed.
+- **What the check does not prove:** the checksum comes from the same release page as the file, and the file has no code signature. The check finds a damaged download, but it cannot prove who made the file. For that, [verify the build provenance attestation](docs/SIGNING.md#6-verify-a-download).
+- **Scoop and WinGet:** `wgd` does not replace these copies. It shows the command to run, for example `scoop update wgd`.
+- **Folder without write access:** `wgd` changes nothing and tells you what you can do.
+
 ## Command line
 
-All CLI modes are read-only.
+All CLI modes are read-only, and they never use the network.
 
 | Option | Description |
 | :--- | :--- |
@@ -115,7 +140,8 @@ A rule with the `id` of an existing rule replaces the full rule. Set `enabled = 
 - **Game shader caches:** NVIDIA, AMD, Intel, and DirectX shader caches are Tier 2, because games stutter until they have compiled the shaders again.
 - **Links:** `wgd` never follows symbolic links or junctions.
 - **Services:** for the Windows Update cache, it stops `wuauserv` and `bits` only if they run, and starts them again after success or failure.
-- **No background work:** there is no service, no scheduled task, and no automatic deletion.
+- **No background work:** there is no service, no scheduled task, and no automatic deletion. While the window is open, it asks GitHub for a new version at most once a day. [You can turn this off](#updates).
+- **No telemetry:** `wgd` sends no data about you or your PC. The update check is its only network connection, and the command line modes never use the network.
 
 ## Release and packaging
 
