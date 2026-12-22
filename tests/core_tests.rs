@@ -1340,7 +1340,8 @@ fn test_23_scoop_manifest_is_valid_json_for_the_release_asset() {
             manifest["homepage"].as_str().unwrap()
         )
     );
-    assert_eq!(release["hash"].as_str().unwrap().len(), 64);
+    assert_eq!(version, "{{VERSION}}");
+    assert_eq!(release["hash"], "{{SHA256}}");
     assert_eq!(manifest["bin"], serde_json::json!([[asset, "wgd"]]));
     assert_eq!(manifest["checkver"], "github");
     let autoupdate_url = &manifest["autoupdate"]["architecture"]["64bit"]["url"];

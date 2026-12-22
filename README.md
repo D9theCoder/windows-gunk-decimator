@@ -12,6 +12,12 @@ See [docs/BLUEPRINT.md](docs/BLUEPRINT.md) for the architecture, the research, a
 
 Download `wgd-x86_64-windows.exe` and `SHA256SUMS.txt` from the [Releases](https://github.com/D9theCoder/windows-gunk-decimator/releases) page. No installer is necessary. [docs/SIGNING.md](docs/SIGNING.md#6-verify-a-download) shows how to verify the GitHub build provenance attestation and SHA-256 hash.
 
+With [Scoop](https://scoop.sh), this command installs the latest release, and `scoop update wgd` updates it:
+
+```powershell
+scoop install https://github.com/D9theCoder/windows-gunk-decimator/releases/latest/download/wgd.json
+```
+
 To build from source, you need Rust (MSVC toolchain) and the Windows SDK:
 
 ```powershell
@@ -113,7 +119,7 @@ A rule with the `id` of an existing rule replaces the full rule. Set `enabled = 
 
 ## Release and packaging
 
-Each push to `main` publishes a release with [`release.yml`](.github/workflows/release.yml). The workflow runs all CI checks, builds the binary, checks the size limit, creates the tag, and publishes `wgd-x86_64-windows.exe` with `SHA256SUMS.txt`. If a check fails, there is no release.
+Each push to `main` publishes a release with [`release.yml`](.github/workflows/release.yml). The workflow runs all CI checks, builds the binary, checks the size limit, creates the tag, and publishes `wgd-x86_64-windows.exe`, `SHA256SUMS.txt`, and the Scoop and WinGet manifests. The release notes list the commit messages. If a check fails, there is no release.
 
 The commits since the last release decide the version:
 
@@ -128,8 +134,8 @@ A manual run (`workflow_dispatch`) uploads the same files as workflow artifacts 
 
 | File | Purpose |
 | :--- | :--- |
-| [`packaging/scoop/wgd.json`](packaging/scoop/wgd.json) | Scoop manifest template |
-| [`packaging/winget/D9theCoder.wgd.yaml`](packaging/winget/D9theCoder.wgd.yaml) | WinGet manifest template (portable, schema 1.6.0) |
+| [`packaging/scoop/wgd.json`](packaging/scoop/wgd.json) | Scoop manifest template. The workflow fills in the version and hash |
+| [`packaging/winget/D9theCoder.wgd.yaml`](packaging/winget/D9theCoder.wgd.yaml) | WinGet manifest template (portable, schema 1.6.0), filled in the same way |
 | [`docs/SIGNING.md`](docs/SIGNING.md) | Free SignPath Foundation setup, GitHub attestation, SmartScreen, and hash checks |
 | [`SECURITY.md`](SECURITY.md) | Security reporting and SignPath Foundation Code Signing Policy |
 | [`LICENSE`](LICENSE) | MIT License |

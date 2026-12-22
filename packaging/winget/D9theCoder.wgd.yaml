@@ -1,12 +1,12 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.singleton.1.6.0.schema.json
 #
-# Template. For each release, set PackageVersion, the version in InstallerUrl, and InstallerSha256
-# (the value in SHA256SUMS.txt). Check the result with: winget validate --manifest <this file>
+# The release workflow fills packaging/winget/D9theCoder.wgd.yaml and attaches the result to each
+# release. Check it with: winget validate --manifest <this file>
 #
 # Singleton manifests are for local and private use. The public microsoft/winget-pkgs repository
 # needs the multi-file format, which `wingetcreate new <InstallerUrl>` generates.
 PackageIdentifier: D9theCoder.wgd
-PackageVersion: 0.2.0
+PackageVersion: {{VERSION}}
 PackageLocale: en-US
 Publisher: D9theCoder
 PublisherUrl: https://github.com/D9theCoder
@@ -22,8 +22,8 @@ Tags:
 Installers:
   - Architecture: x64
     InstallerType: portable
-    InstallerUrl: https://github.com/D9theCoder/windows-gunk-decimator/releases/download/v0.2.0/wgd-x86_64-windows.exe
-    InstallerSha256: 'df9d570aed24badaae46e7c54980f4d21ea97428611f36269d4476c9c266edca'
+    InstallerUrl: https://github.com/D9theCoder/windows-gunk-decimator/releases/download/v{{VERSION}}/wgd-x86_64-windows.exe
+    InstallerSha256: '{{SHA256}}'
     Commands:
       - wgd
 ManifestType: singleton

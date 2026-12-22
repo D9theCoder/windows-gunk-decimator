@@ -300,6 +300,6 @@ All phases are complete.
 ### Phase 4 — Distribution, Signing & Extensibility (Completed)
 - A GitHub Release for each push to `main` (`.github/workflows/release.yml`): runs the CI checks, gets the version from the commits since the last tag, runs the 5 MB size gate, and the read-only smoke checks, then publishes `wgd-x86_64-windows.exe` and `SHA256SUMS.txt`. A manual run uploads workflow artifacts only.
 - Optional Authenticode signing in the release workflow (skipped without the `CODESIGN_PFX_*` secrets), plus a signing and SmartScreen guide (`docs/SIGNING.md`).
-- Scoop and WinGet manifest templates (`packaging/scoop/wgd.json`, `packaging/winget/D9theCoder.wgd.yaml`). The version and hash are set after each release.
+- Scoop and WinGet manifest templates (`packaging/scoop/wgd.json`, `packaging/winget/D9theCoder.wgd.yaml`). The release workflow fills in the version and hash and attaches both files to the release.
 - Community/team `wgd-rules.toml` pack import with a Hard Blocklist audit report, and a tested example pack (`packaging/example-rule-pack.toml`).
 - Read-only guided WSL `.vhdx` repack command generator (`wsl --export` → `--unregister` → `--import`), later extended with an in-place compaction of WSL distro disks.

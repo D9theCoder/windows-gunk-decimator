@@ -61,6 +61,8 @@ jobs:
       HAS_PFX_CODESIGN: ${{ secrets.CODESIGN_PFX_BASE64 != '' && secrets.CODESIGN_PFX_PASSWORD != '' }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -159,6 +161,12 @@ jobs:
           Set-Content dist\SHA256SUMS.txt "$hash  $name`n" -NoNewline -Encoding ascii
           Get-Content dist\SHA256SUMS.txt
 
+      - name: Create the package manifests and release notes
+        run: |
+          ./.github/scripts/package-manifests.ps1 $env:VERSION dist/wgd-x86_64-windows.exe dist
+          ./.github/scripts/release-notes.ps1 $env:VERSION $env:GITHUB_REPOSITORY | Set-Content notes.md
+          Get-Content notes.md
+
       # Free cryptographic SLSA build provenance attestation on public repositories.
       - name: Generate GitHub Build Provenance Attestation
         uses: actions/attest-build-provenance@v4
@@ -170,7 +178,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "v$env:VERSION" dist/wgd-x86_64-windows.exe dist/SHA256SUMS.txt --target $env:GITHUB_SHA --title "wgd v$env:VERSION" --generate-notes
+          gh release create "v$env:VERSION" dist/wgd-x86_64-windows.exe dist/SHA256SUMS.txt dist/wgd.json dist/D9theCoder.wgd.yaml --target $env:GITHUB_SHA --title "wgd v$env:VERSION" --notes-file notes.md
           if ($LASTEXITCODE -ne 0) { throw "gh release create exited with $LASTEXITCODE" }
 
       - name: Upload workflow artifacts
@@ -181,4 +189,7 @@ jobs:
           path: |
             dist/wgd-x86_64-windows.exe
             dist/SHA256SUMS.txt
+            dist/wgd.json
+            dist/D9theCoder.wgd.yaml
+            notes.md
           if-no-files-found: error
