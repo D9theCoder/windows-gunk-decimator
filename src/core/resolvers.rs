@@ -335,7 +335,7 @@ pub fn resolve_keep_newest_entries(paths: &[PathBuf], blocklist: &HardBlocklist)
     out
 }
 
-fn is_covered(norm: &str, covered: &HashSet<String>) -> bool {
+pub(crate) fn is_covered(norm: &str, covered: &HashSet<String>) -> bool {
     if covered.contains(norm) {
         return true;
     }
@@ -751,6 +751,53 @@ fn is_canceled(cancel: Option<&AtomicBool>) -> bool {
     cancel.is_some_and(|c| c.load(Ordering::Relaxed))
 }
 
+/// Streams every file below `root` from the `$MFT` of a local NTFS drive as
+/// `(path relative to root, bytes)`. Needs Administrator rights. Returns `None` if the `$MFT`
+/// cannot be read, so callers fall back to Win32 traversal, and `Some(false)` if `stopped` ended it.
+pub(crate) fn read_mft_files(
+    root: &Path,
+    stopped: &dyn Fn() -> bool,
+    on_file: &mut dyn FnMut(&Path, u64),
+) -> Option<bool> {
+    let vol_path = extract_local_volume_path(root)?;
+    let volume = ntfs_reader::Volume::new(&vol_path).ok()?;
+    let mut scan = ntfs_reader::MftScan::new(volume).ok()?;
+    let mut cache = ntfs_reader::DefaultPathCache::new();
+    let clean_root = strip_device_or_extended_prefix(root);
+
+    while let Some(chunk) = scan.next_chunk().ok()? {
+        for (idx, file) in chunk.files().enumerate() {
+            if (idx & 4095) == 0 && stopped() {
+                return Some(false);
+            }
+            let info = ntfs_reader::FileInfo::with_cache(&file, &mut cache);
+            if info.is_directory || (info.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                continue;
+            }
+            let Some(path) = &info.path else {
+                continue;
+            };
+            let path = strip_device_or_extended_prefix(path);
+            if let Some(relative) = strip_prefix_ci(&path, &clean_root) {
+                on_file(&relative, info.size);
+            }
+        }
+    }
+    Some(true)
+}
+
+/// The user can type the root in another case than NTFS stores it.
+fn strip_prefix_ci(path: &Path, root: &Path) -> Option<PathBuf> {
+    let mut parts = path.components();
+    for expected in root.components() {
+        let part = parts.next()?;
+        if !part.as_os_str().eq_ignore_ascii_case(expected.as_os_str()) {
+            return None;
+        }
+    }
+    Some(parts.as_path().to_path_buf())
+}
+
 /// Attempts an elevated streaming `$MFT` scan for a single local NTFS drive root.
 /// Returns `None` if unprivileged, non-NTFS, or non-local so callers fall back to Win32 traversal.
 pub fn try_scan_radar_mft(
@@ -763,56 +810,27 @@ pub fn try_scan_radar_mft(
 ) -> Option<RadarReport> {
     let start = Instant::now();
     let deadline = start + time_budget;
-    let vol_path = extract_local_volume_path(root)?;
-
-    let volume = ntfs_reader::Volume::new(&vol_path).ok()?;
-    let mut scan = ntfs_reader::MftScan::new(volume).ok()?;
-    let mut cache = ntfs_reader::DefaultPathCache::new();
-
     let clean_root = strip_device_or_extended_prefix(root);
     let root_norm = normalize_for_match(&clean_root);
     let mut buckets: RadarBuckets = HashMap::new();
-    let mut timed_out = false;
-    let stopped = || Instant::now() >= deadline || is_canceled(cancel);
-
-    while let Some(chunk) = scan.next_chunk().ok()? {
-        if stopped() {
-            timed_out = true;
-            break;
-        }
-        for (idx, file) in chunk.files().enumerate() {
-            if (idx & 4095) == 0 && stopped() {
-                timed_out = true;
-                break;
-            }
-            let info = ntfs_reader::FileInfo::with_cache(&file, &mut cache);
-            if info.is_directory {
-                continue;
-            }
-            if (info.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-                continue;
-            }
-            if let Some(ref p) = info.path {
-                accumulate_mft_entry(
-                    root,
-                    &clean_root,
-                    &root_norm,
-                    p,
-                    info.size,
-                    covered_paths,
-                    &mut buckets,
-                );
-            }
-        }
-        if timed_out {
-            break;
-        }
-    }
-
-    let entries = finalize_mft_buckets(buckets, threshold_bytes, blocklist);
+    let complete = read_mft_files(
+        root,
+        &|| Instant::now() >= deadline || is_canceled(cancel),
+        &mut |relative, bytes| {
+            accumulate_mft_entry(
+                root,
+                &clean_root,
+                &root_norm,
+                &clean_root.join(relative),
+                bytes,
+                covered_paths,
+                &mut buckets,
+            )
+        },
+    )?;
     Some(RadarReport {
-        entries,
-        timed_out,
+        entries: finalize_mft_buckets(buckets, threshold_bytes, blocklist),
+        timed_out: !complete,
         elapsed_ms: start.elapsed().as_millis() as u64,
         threshold_bytes,
         used_mft: true,
