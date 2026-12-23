@@ -15,13 +15,14 @@ use windows_sys::Win32::UI::Controls::{
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, IsWindowEnabled};
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, GetCursorPos, GetWindowLongPtrW, GetWindowRect, SendMessageW, SetWindowLongPtrW,
-    CB_ERR, CB_GETDROPPEDSTATE, CB_GETLBTEXT, CB_GETLBTEXTLEN, CB_SETCURSEL, CB_SETITEMHEIGHT,
-    CB_SHOWDROPDOWN, EC_LEFTMARGIN, GWLP_USERDATA, LB_GETCOUNT, LB_GETCURSEL, LB_GETITEMHEIGHT,
-    LB_GETTEXT, LB_GETTEXTLEN, LB_GETTOPINDEX, LB_SETITEMHEIGHT, LB_SETTOPINDEX, SWP_SHOWWINDOW,
-    WINDOWPOS, WM_CAPTURECHANGED, WM_COMMAND, WM_ENABLE, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_NCPAINT, WM_PAINT,
-    WM_SETFOCUS, WM_SETTEXT, WM_SIZE, WM_TIMER, WM_WINDOWPOSCHANGING,
+    GetClientRect, GetCursorPos, GetWindowLongPtrW, GetWindowRect, IsWindowVisible, SendMessageW,
+    SetWindowLongPtrW, CB_ERR, CB_GETDROPPEDSTATE, CB_GETLBTEXT, CB_GETLBTEXTLEN, CB_SETCURSEL,
+    CB_SETITEMHEIGHT, CB_SHOWDROPDOWN, EC_LEFTMARGIN, GWLP_USERDATA, LB_GETCOUNT, LB_GETCURSEL,
+    LB_GETITEMHEIGHT, LB_GETTEXT, LB_GETTEXTLEN, LB_GETTOPINDEX, LB_SETITEMHEIGHT, LB_SETTOPINDEX,
+    SWP_HIDEWINDOW, SWP_NOSIZE, SWP_SHOWWINDOW, WINDOWPOS, WM_CAPTURECHANGED, WM_COMMAND,
+    WM_ENABLE, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCDESTROY, WM_NCPAINT, WM_PAINT, WM_SETFOCUS, WM_SETTEXT, WM_SIZE, WM_TIMER,
+    WM_WINDOWPOSCHANGING,
 };
 
 use super::custom_draw::{focus_frame, icon, redraw, shows_focus, HeaderStyle};
@@ -45,6 +46,7 @@ struct ComboData {
 
 struct ListData {
     style: HeaderStyle,
+    combo: HWND,
     /// Row that was selected when the list opened. The selection follows the pointer.
     chosen: Cell<isize>,
     grab: Cell<Option<Grab>>,
@@ -63,6 +65,7 @@ pub unsafe fn install(combo: HWND, style: HeaderStyle) {
     let list = combo_info(combo).hwndList;
     let data = Box::new(ListData {
         style,
+        combo,
         chosen: Cell::new(-1),
         grab: Cell::new(None),
         in_strip: Cell::new(false),
@@ -390,6 +393,11 @@ unsafe fn scroll_wheel(list: HWND, wparam: WPARAM) {
     scroll_list(list, list_range(list).pos - rows);
 }
 
+unsafe fn is_opening(list: HWND, data: &ListData, place: &WINDOWPOS) -> bool {
+    let gets_size = place.flags & (SWP_NOSIZE | SWP_HIDEWINDOW) == 0;
+    IsWindowVisible(list) == 0 && gets_size && is_open(data.combo)
+}
+
 unsafe extern "system" fn list_subclass(
     hwnd: HWND,
     msg: u32,
@@ -411,7 +419,10 @@ unsafe extern "system" fn list_subclass(
             paint_list_frame(hwnd, data);
             return 0;
         }
-        WM_WINDOWPOSCHANGING if (*(lparam as *const WINDOWPOS)).flags & SWP_SHOWWINDOW != 0 => {
+        // Windows gives the opening list its place and then slides it in. During the slide, the rest
+        // of its frame shows the window below. A list that is visible already does not slide.
+        WM_WINDOWPOSCHANGING if is_opening(hwnd, data, &*(lparam as *const WINDOWPOS)) => {
+            (*(lparam as *mut WINDOWPOS)).flags |= SWP_SHOWWINDOW;
             data.chosen.set(SendMessageW(hwnd, LB_GETCURSEL, 0, 0));
             data.grab.set(None);
             data.in_strip.set(false);

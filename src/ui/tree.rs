@@ -337,6 +337,11 @@ fn node_label(node: &TreeNode) -> String {
     }
 }
 
+pub fn file_count(files: u64) -> String {
+    let unit = if files == 1 { "file" } else { "files" };
+    format!("{} {unit}", group_digits(files))
+}
+
 pub fn group_digits(value: u64) -> String {
     let digits = value.to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);

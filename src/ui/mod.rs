@@ -1,9 +1,11 @@
 //! Main window: menu bar, layout, filterable master-row model, worker queue, and actions.
 
 mod access;
+mod cover;
 mod custom_draw;
 mod dialogs;
 mod dropdown;
+mod frames;
 mod gfx;
 mod groups;
 mod map;
@@ -30,7 +32,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 
 use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{DeleteObject, InvalidateRect, UpdateWindow, HDC, HFONT};
+use windows_sys::Win32::Graphics::Gdi::{
+    DeleteObject, InvalidateRect, RedrawWindow, UpdateWindow, HDC, HFONT, RDW_ALLCHILDREN,
+    RDW_ERASE, RDW_FRAME, RDW_INVALIDATE, RDW_UPDATENOW,
+};
 use windows_sys::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows_sys::Win32::System::SystemServices::{SS_NOTIFY, SS_OWNERDRAW};
 use windows_sys::Win32::UI::Controls::{
@@ -57,25 +62,25 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CheckMenuItem, CreateMenu, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, EnableMenuItem, EnumChildWindows,
     GetClientRect, GetCursorPos, GetMenu, GetMessageW, GetWindowLongPtrW, GetWindowPlacement,
-    GetWindowRect, IsDialogMessageW, IsIconic, IsWindowVisible, KillTimer, LoadCursorW, LoadImageW,
+    GetWindowRect, IsDialogMessageW, IsIconic, IsWindowVisible, LoadCursorW, LoadImageW,
     MenuItemFromPoint, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage,
-    BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_AUTORADIOBUTTON, CBN_SELCHANGE, CBS_AUTOHSCROLL,
-    CBS_DROPDOWN, CBS_DROPDOWNLIST, CBS_HASSTRINGS, CBS_OWNERDRAWFIXED, CB_ADDSTRING,
-    CB_FINDSTRINGEXACT, CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL, CB_SETDROPPEDWIDTH,
-    CB_SETEDITSEL, CREATESTRUCTW, CW_USEDEFAULT, EN_CHANGE, ES_AUTOHSCROLL, ES_AUTOVSCROLL,
-    ES_MULTILINE, ES_READONLY, GWLP_USERDATA, GWL_STYLE, HICON, HMENU, HTBORDER, HTMENU, ICON_BIG,
-    ICON_SMALL, IDCANCEL, IDC_ARROW, IDC_HAND, IMAGE_ICON, LR_DEFAULTCOLOR, MB_ICONWARNING, MB_OK,
-    MF_CHECKED, MF_ENABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MINMAXINFO,
-    MSG, SC_KEYMENU, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOWMAXIMIZED,
-    SW_SHOWNA, SW_SHOWNORMAL, TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_RIGHTBUTTON, WA_INACTIVE,
-    WINDOWPLACEMENT, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN,
-    WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM,
-    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_NCACTIVATE, WM_NCDESTROY, WM_NCHITTEST,
-    WM_NCLBUTTONDOWN, WM_NCPAINT, WM_NOTIFY, WM_SETCURSOR, WM_SETFONT, WM_SETICON, WM_SETREDRAW,
-    WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE, WM_SYSCOMMAND, WM_THEMECHANGED, WM_TIMER,
-    WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_GROUP, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE,
-    WS_VSCROLL,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, BM_GETCHECK,
+    BM_SETCHECK, BS_AUTOCHECKBOX, BS_AUTORADIOBUTTON, CBN_SELCHANGE, CBS_AUTOHSCROLL, CBS_DROPDOWN,
+    CBS_DROPDOWNLIST, CBS_HASSTRINGS, CBS_OWNERDRAWFIXED, CB_ADDSTRING, CB_FINDSTRINGEXACT,
+    CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL, CB_SETDROPPEDWIDTH, CB_SETEDITSEL, CREATESTRUCTW,
+    CW_USEDEFAULT, EN_CHANGE, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY,
+    GWLP_USERDATA, GWL_STYLE, HICON, HMENU, HTBORDER, HTMENU, ICON_BIG, ICON_SMALL, IDCANCEL,
+    IDC_ARROW, IDC_HAND, IMAGE_ICON, LR_DEFAULTCOLOR, MB_ICONWARNING, MB_OK, MF_CHECKED,
+    MF_ENABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MINMAXINFO, MSG,
+    SC_KEYMENU, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWNA,
+    SW_SHOWNORMAL, TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_RIGHTBUTTON, WA_INACTIVE, WINDOWPLACEMENT,
+    WM_ACTIVATE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLOREDIT,
+    WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM,
+    WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN, WM_NCACTIVATE,
+    WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCPAINT, WM_NOTIFY, WM_SETCURSOR, WM_SETFONT,
+    WM_SETICON, WM_SETREDRAW, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE, WM_SYSCOMMAND,
+    WM_THEMECHANGED, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_GROUP, WS_OVERLAPPEDWINDOW,
+    WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 use crate::core::blocklist::{normalize_for_match, HardBlocklist};
@@ -101,6 +106,7 @@ use crate::core::wsl::{
 };
 use crate::core::wsl_disk::{shrink_wsl_disk, trim_step, ShrinkReport, WslDistro};
 use custom_draw::{icon, look, BarScale, ButtonKind, ButtonLook};
+use frames::{FrameClock, WM_FRAME};
 use gfx::{Align, Graphics, Rect, Scale};
 use groups::{Check, Group, GroupLine, Line, GROUPS};
 use map::DiskMapView;
@@ -181,8 +187,10 @@ const IDM_AUTO_UPDATES: usize = 2117;
 const IDM_TUTORIAL: usize = 2118;
 const IDM_UNDO: usize = 2119;
 
-const TIMER_ANIMATION: usize = 1;
-const ANIMATION_INTERVAL_MS: u32 = 10;
+/// Part of the missing way that the progress line goes in one second, as a rate.
+const PROGRESS_RATE: f32 = 14.0;
+/// Ways across the window in one second while the end is unknown.
+const SWEEP_RATE: f32 = 0.5;
 
 const MIN_WINDOW_WIDTH: i32 = 690;
 const MIN_WINDOW_HEIGHT: i32 = 480;
@@ -568,6 +576,12 @@ struct WindowState {
     progress: Cell<Progress>,
     /// Visible end of the progress line. It follows `progress` smoothly.
     progress_shown: Cell<f32>,
+    frames: FrameClock,
+    /// The window shows an old picture until a change is complete.
+    covered: Cell<bool>,
+    /// The user drags the window or its frame.
+    dragging_frame: Cell<bool>,
+    small_header: Cell<bool>,
     /// The drives before a live cleanup, until the new sizes are known.
     drives_before: RefCell<Option<Vec<DriveBar>>>,
     check_updates: Cell<bool>,
@@ -788,6 +802,10 @@ unsafe fn create_main_window(
         old_checks: RefCell::default(),
         progress: Cell::new(Progress::Idle),
         progress_shown: Cell::new(0.0),
+        frames: FrameClock::default(),
+        covered: Cell::new(false),
+        dragging_frame: Cell::new(false),
+        small_header: Cell::new(false),
         drives_before: RefCell::default(),
         check_updates: Cell::new(settings.check_updates),
         last_update_check: Cell::new(settings.last_update_check),
@@ -1023,8 +1041,12 @@ impl WindowState {
                 info.ptMinTrackSize.y = min.bottom - min.top;
                 0
             }
+            WM_ENTERSIZEMOVE | WM_EXITSIZEMOVE => {
+                self.dragging_frame.set(msg == WM_ENTERSIZEMOVE);
+                0
+            }
             WM_SIZE => {
-                self.layout();
+                self.layout_at_once();
                 self.place_modals();
                 0
             }
@@ -1108,8 +1130,8 @@ impl WindowState {
             WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORBTN | WM_CTLCOLORLISTBOX => self
                 .theme
                 .control_color(msg, wparam as HDC, lparam as HWND, true),
-            WM_TIMER if wparam == TIMER_ANIMATION => {
-                self.on_animation_timer();
+            WM_FRAME => {
+                self.frames.tick(|step| self.draw_frame(step));
                 0
             }
             WM_SETCURSOR if self.is_summary(wparam as HWND) => {
@@ -1643,6 +1665,31 @@ impl WindowState {
         self.layout();
     }
 
+    /// Moves all controls and then draws them one time. While the user drags the frame of the window,
+    /// the controls would otherwise leave copies of themselves behind.
+    unsafe fn layout_at_once(&self) {
+        let Some(c) = self.controls.get() else {
+            return;
+        };
+        let small = self.has_small_header();
+        let new_header = self.small_header.replace(small) != small;
+        // A cover for each step of a drag would be too slow, and the steps are small.
+        let _cover = (new_header || !self.dragging_frame.get())
+            .then(|| {
+                // The screen must show the new size before the cover copies it.
+                theme::wait_for_composition();
+                self.cover()
+            })
+            .flatten();
+        let frozen = scroll::freeze(c.listview);
+        win::place_quietly(|| self.layout());
+        if frozen {
+            scroll::thaw_later(c.listview);
+        }
+        const FLAGS: u32 = RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW;
+        RedrawWindow(self.hwnd.get(), null(), null_mut(), FLAGS);
+    }
+
     unsafe fn layout(&self) {
         let Some(c) = self.controls.get() else {
             return;
@@ -1753,6 +1800,12 @@ impl WindowState {
         SendMessageW(c.cmb_filter, CB_SETDROPPEDWIDTH, px(240) as WPARAM, 0);
         let select_x = margin + list_w - select_w;
         place(c.btn_select, select_x, tools_y, select_w, row_h);
+        let mut old: RECT = std::mem::zeroed();
+        GetWindowRect(c.listview, &mut old);
+        if list_w < old.right - old.left {
+            // Columns that are too wide for the list would show its horizontal scroll bar.
+            self.layout_columns(list_w);
+        }
         place(c.listview, margin, content_y, list_w, content_h);
         place(self.tree.header(), tree_x, tools_y, tree_w, row_h);
         place(self.tree.tree(), tree_x, content_y, tree_w, content_h);
@@ -1831,7 +1884,9 @@ impl WindowState {
 
     unsafe fn show_view(&self, view: View) {
         let c = self.controls();
-        if self.view.replace(view) != view {
+        let is_new = self.view.replace(view) != view;
+        let _cover = is_new.then(|| self.cover()).flatten();
+        if is_new {
             let check = |on: bool| if on { BST_CHECKED as WPARAM } else { 0 };
             SendMessageW(c.view_clean, BM_SETCHECK, check(view == View::Clean), 0);
             SendMessageW(c.view_map, BM_SETCHECK, check(view == View::Map), 0);
@@ -1867,6 +1922,7 @@ impl WindowState {
         if self.show_log.replace(show) == show {
             return;
         }
+        let _cover = self.cover();
         if !show && GetFocus() == self.controls().log {
             SetFocus(self.controls().btn_log);
         }
@@ -1990,12 +2046,7 @@ impl WindowState {
     }
 
     unsafe fn start_animation(&self) {
-        SetTimer(
-            self.hwnd.get(),
-            TIMER_ANIMATION,
-            ANIMATION_INTERVAL_MS,
-            None,
-        );
+        self.frames.start(self.hwnd.get());
     }
 
     unsafe fn set_progress(&self, progress: Progress) {
@@ -2010,34 +2061,32 @@ impl WindowState {
         }
     }
 
-    /// The timer runs only while something moves.
-    unsafe fn on_animation_timer(&self) {
+    /// Moves everything by `step` seconds. Returns `false` if nothing moves anymore.
+    unsafe fn draw_frame(&self, step: f32) -> bool {
         let c = self.controls();
         let mut moving = false;
-        if self.summary.is_animating() {
-            moving = true;
+        if self.summary.needs_frame() {
+            moving = self.summary.is_animating();
+            custom_draw::redraw_now(c.summary);
         }
-        custom_draw::redraw(c.summary);
         match self.progress.get() {
             Progress::Idle => {}
             Progress::Part(target) => {
                 let shown = self.progress_shown.get();
-                let next = shown + (target - shown) * 0.2;
+                let next = target + (shown - target) * (-PROGRESS_RATE * step).exp();
                 let done = (target - next).abs() < 0.002;
                 self.progress_shown.set(if done { target } else { next });
                 moving |= !done;
-                custom_draw::redraw(c.progress);
+                custom_draw::redraw_now(c.progress);
             }
             Progress::Unknown => {
                 self.progress_shown
-                    .set((self.progress_shown.get() + 0.008) % 1.0);
+                    .set((self.progress_shown.get() + SWEEP_RATE * step) % 1.0);
                 moving = true;
-                custom_draw::redraw(c.progress);
+                custom_draw::redraw_now(c.progress);
             }
         }
-        if !moving {
-            KillTimer(self.hwnd.get(), TIMER_ANIMATION);
-        }
+        moving
     }
 
     unsafe fn draw_progress(&self, dis: &DRAWITEMSTRUCT) {
@@ -2242,6 +2291,7 @@ impl WindowState {
 
     unsafe fn apply_theme(&self) {
         let hwnd = self.hwnd.get();
+        let cover = self.cover();
         let direct2d = self.gfx.has_direct2d();
         self.theme
             .apply_backdrop(hwnd, self.header_height.get(), direct2d);
@@ -2251,6 +2301,9 @@ impl WindowState {
         self.place_modals();
         if let Some(card) = self.top_card() {
             SendMessageW(card, WM_THEMECHANGED, 0, 0);
+        }
+        if let Some(cover) = cover {
+            cover.fade();
         }
     }
 
@@ -2324,19 +2377,7 @@ impl WindowState {
             }
             opened
         };
-        self.rebuild_list(Some(group_uid(group)));
-        if !opened {
-            return;
-        }
-        // Show as many of the new lines as possible, but never without their group.
-        let position = self.selected_position().unwrap_or(0);
-        let count = match self.lines.borrow().get(position) {
-            Some(Line::Group(line)) => line.items,
-            _ => 0,
-        };
-        let list = self.controls().listview;
-        SendMessageW(list, LVM_ENSUREVISIBLE, position + count, 0);
-        SendMessageW(list, LVM_ENSUREVISIBLE, position, 0);
+        self.rebuild_list_around(Some(group_uid(group)), opened);
     }
 
     fn group_at(&self, position: usize) -> Option<GroupLine> {
@@ -2380,12 +2421,18 @@ impl WindowState {
     /// Refills the ListView from the master rows with the current filter and sort order.
     /// `selected` must be read before the master rows change, because positions are remapped.
     unsafe fn rebuild_list(&self, selected: Option<u64>) {
+        self.rebuild_list_around(selected, false);
+    }
+
+    /// With `show_items`, the list also scrolls to the items of the selected group.
+    unsafe fn rebuild_list_around(&self, selected: Option<u64>, show_items: bool) {
         let list = self.controls().listview;
         let sort = self.sort.get();
         let visible = compute_visible(&self.rows.borrow(), &self.filter.borrow(), sort);
         let top = SendMessageW(list, LVM_GETTOPINDEX, 0, 0).max(0) as usize;
 
         self.updating_list.set(true);
+        let frozen = scroll::freeze(list);
         SendMessageW(list, WM_SETREDRAW, 0, 0);
         SendMessageW(list, LVM_DELETEALLITEMS, 0, 0);
         self.visible_indices.replace(visible);
@@ -2406,13 +2453,20 @@ impl WindowState {
                 SendMessageW(list, LVM_ENSUREVISIBLE, top.min(last), 0);
             }
         }
+        // All scrolling happens before the list draws again. If not, the old lines jump.
         if let Some(position) = self.selected_position() {
+            if let Some(line) = self.group_at(position).filter(|_| show_items) {
+                // As many of the new lines as possible, but never without their group.
+                SendMessageW(list, LVM_ENSUREVISIBLE, position + line.items, 0);
+            }
             SendMessageW(list, LVM_ENSUREVISIBLE, position, 0);
         }
         SendMessageW(list, WM_SETREDRAW, 1, 0);
         self.updating_list.set(false);
+        if frozen {
+            scroll::thaw(list);
+        }
 
-        custom_draw::redraw(list);
         self.update_sort_arrow();
         self.update_totals();
         self.update_activity();
@@ -2693,8 +2747,8 @@ impl WindowState {
         if capacity == 0 || info.pszText.is_null() {
             return;
         }
-        let files = tree::group_digits(row.files);
-        let mut text = format!("{} ({files} files)\r\n{}", row.name, row.note());
+        let files = tree::file_count(row.files);
+        let mut text = format!("{} ({files})\r\n{}", row.name, row.note());
         if !row.notes.is_empty() {
             text.push_str(&format!("\r\n{}", row.notes));
         }
@@ -2786,6 +2840,7 @@ impl WindowState {
     }
 
     unsafe fn show_tree(&self, show: bool) {
+        let _cover = self.cover();
         self.tree.set_preference(show);
         self.layout();
         self.sync_menu_checks();

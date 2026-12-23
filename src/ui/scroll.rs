@@ -6,7 +6,10 @@ use std::cell::Cell;
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{BeginPaint, EndPaint, ScreenToClient, PAINTSTRUCT};
+use windows_sys::Win32::Graphics::Gdi::{
+    BeginPaint, EndPaint, RedrawWindow, ScreenToClient, PAINTSTRUCT, RDW_ALLCHILDREN, RDW_FRAME,
+    RDW_INVALIDATE, RDW_UPDATENOW,
+};
 use windows_sys::Win32::UI::Controls::{
     EM_GETFIRSTVISIBLELINE, EM_LINESCROLL, EM_REPLACESEL, LVM_GETITEMRECT, LVM_GETTOPINDEX,
     LVM_SCROLL, STATE_SYSTEM_UNAVAILABLE, WM_MOUSELEAVE,
@@ -14,7 +17,9 @@ use windows_sys::Win32::UI::Controls::{
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetCapture, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
-use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+use windows_sys::Win32::UI::Shell::{
+    DefSubclassProc, GetWindowSubclass, RemoveWindowSubclass, SetWindowSubclass,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GetClientRect, GetParent, GetScrollBarInfo, GetScrollInfo,
     GetWindow, GetWindowLongPtrW, IsWindowVisible, LoadCursorW, RegisterClassExW, SendMessageW,
@@ -23,8 +28,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SCROLLBARINFO, SCROLLINFO, SIF_ALL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SW_HIDE, SW_SHOWNA, WM_CAPTURECHANGED, WM_ERASEBKGND, WM_HSCROLL, WM_KEYDOWN, WM_LBUTTONDBLCLK,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_NCPAINT, WM_PAINT,
-    WM_SIZE, WM_STYLECHANGED, WM_USER, WM_VSCROLL, WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_CHILD,
-    WS_CLIPSIBLINGS, WS_HSCROLL, WS_VSCROLL,
+    WM_SETREDRAW, WM_SIZE, WM_STYLECHANGED, WM_USER, WM_VSCROLL, WM_WINDOWPOSCHANGED, WNDCLASSEXW,
+    WS_CHILD, WS_CLIPSIBLINGS, WS_HSCROLL, WS_VISIBLE, WS_VSCROLL,
 };
 
 use super::custom_draw::{redraw, HeaderStyle};
@@ -151,7 +156,11 @@ struct Bar {
 }
 
 /// Window handles of the two bars of one control.
-struct Bars([HWND; 2]);
+struct Bars {
+    hwnds: [HWND; 2],
+    /// The control does not draw at the moment, see `freeze`.
+    frozen: Cell<bool>,
+}
 
 unsafe fn register_class() {
     let class = to_wide(BAR_CLASS);
@@ -208,9 +217,48 @@ pub unsafe fn install(target: HWND, style: HeaderStyle, background: fn(&Palette)
     // Without this style, the control would paint its native bar over the thin one.
     let old = GetWindowLongPtrW(target, GWL_STYLE);
     SetWindowLongPtrW(target, GWL_STYLE, old | WS_CLIPSIBLINGS as isize);
-    let data = Box::into_raw(Box::new(Bars(bars))) as usize;
+    let data = Box::into_raw(Box::new(Bars {
+        hwnds: bars,
+        frozen: Cell::new(false),
+    })) as usize;
     SetWindowSubclass(target, Some(target_subclass), SUBCLASS_ID, data);
     sync_all(&bars);
+}
+
+unsafe fn bars_of<'a>(target: HWND) -> Option<&'a Bars> {
+    let mut data = 0;
+    let found = GetWindowSubclass(target, Some(target_subclass), SUBCLASS_ID, &mut data) != 0;
+    found.then(|| &*(data as *const Bars))
+}
+
+/// Keeps the picture of a control with thin scroll bars until `thaw`. A list view obeys
+/// `WM_SETREDRAW` only for its items: it still moves pixels and shows its native bar. The default
+/// procedure stops all of that. Returns `false` if the control is hidden, which `thaw` would show.
+pub unsafe fn freeze(target: HWND) -> bool {
+    if GetWindowLongPtrW(target, GWL_STYLE) as u32 & WS_VISIBLE == 0 {
+        return false;
+    }
+    if let Some(bars) = bars_of(target) {
+        bars.frozen.set(true);
+    }
+    DefWindowProcW(target, WM_SETREDRAW, 0, 0);
+    true
+}
+
+pub unsafe fn thaw(target: HWND) {
+    thaw_later(target);
+    const FLAGS: u32 = RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW;
+    RedrawWindow(target, null(), null_mut(), FLAGS);
+}
+
+/// Like `thaw`, but the caller draws the control.
+pub unsafe fn thaw_later(target: HWND) {
+    DefWindowProcW(target, WM_SETREDRAW, 1, 0);
+    // The thin bars must cover the native ones before those draw.
+    if let Some(bars) = bars_of(target) {
+        bars.frozen.set(false);
+        sync_all(&bars.hwnds);
+    }
 }
 
 unsafe fn sync_all(bars: &[HWND; 2]) {
@@ -240,21 +288,23 @@ unsafe extern "system" fn target_subclass(
         return DefSubclassProc(hwnd, msg, wparam, lparam);
     }
     let result = DefSubclassProc(hwnd, msg, wparam, lparam);
-    if matches!(
-        msg,
-        WM_PAINT
-            | WM_NCPAINT
-            | WM_SIZE
-            | WM_WINDOWPOSCHANGED
-            | WM_STYLECHANGED
-            | WM_VSCROLL
-            | WM_HSCROLL
-            | WM_MOUSEWHEEL
-            | WM_KEYDOWN
-            | EM_REPLACESEL
-            | EM_LINESCROLL
-    ) {
-        sync_all(&(*bars).0);
+    if !(*bars).frozen.get()
+        && matches!(
+            msg,
+            WM_PAINT
+                | WM_NCPAINT
+                | WM_SIZE
+                | WM_WINDOWPOSCHANGED
+                | WM_STYLECHANGED
+                | WM_VSCROLL
+                | WM_HSCROLL
+                | WM_MOUSEWHEEL
+                | WM_KEYDOWN
+                | EM_REPLACESEL
+                | EM_LINESCROLL
+        )
+    {
+        sync_all(&(*bars).hwnds);
     }
     result
 }

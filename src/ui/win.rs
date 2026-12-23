@@ -1,5 +1,6 @@
 //! Small raw Win32 helpers shared by the UI modules.
 
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::path::Path;
 use std::ptr::{null, null_mut};
@@ -30,7 +31,8 @@ use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, GetClassNameW, GetCursorPos, GetWindowTextLengthW, GetWindowTextW,
-    MessageBoxW, MoveWindow, SendMessageW, SetWindowTextW, SW_SHOWNORMAL, WM_SETFONT,
+    MessageBoxW, SendMessageW, SetWindowPos, SetWindowTextW, SWP_NOACTIVATE, SWP_NOCOPYBITS,
+    SWP_NOREDRAW, SWP_NOZORDER, SW_SHOWNORMAL, WM_SETFONT,
 };
 
 const CF_UNICODETEXT: u32 = 13;
@@ -176,7 +178,25 @@ pub unsafe fn create_control(
 }
 
 pub unsafe fn place(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) {
-    MoveWindow(hwnd, x, y, w, h, 1);
+    let quiet = if PLACE_QUIETLY.get() {
+        SWP_NOREDRAW | SWP_NOCOPYBITS
+    } else {
+        0
+    };
+    let flags = SWP_NOZORDER | SWP_NOACTIVATE | quiet;
+    SetWindowPos(hwnd, null_mut(), x, y, w, h, flags);
+}
+
+thread_local! {
+    static PLACE_QUIETLY: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs `layout` without drawing. `place` then does not copy old pixels to the new places, so the
+/// caller must draw everything again.
+pub unsafe fn place_quietly(layout: impl FnOnce()) {
+    let before = PLACE_QUIETLY.replace(true);
+    layout();
+    PLACE_QUIETLY.set(before);
 }
 
 pub unsafe fn set_text(hwnd: HWND, text: &str) {

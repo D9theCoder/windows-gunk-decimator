@@ -7,9 +7,9 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleBitmap, CreateCompatibleDC, CreateSolidBrush, DeleteDC, DeleteObject,
     DrawTextW, ExcludeClipRect, FillRect, GetDC, GetWindowDC, InvalidateRect, OffsetRect,
-    RedrawWindow, ReleaseDC, SelectObject, SetBkMode, SetTextColor, DT_END_ELLIPSIS, DT_LEFT,
-    DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HFONT, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE,
-    TRANSPARENT,
+    RedrawWindow, ReleaseDC, SelectObject, SetBkMode, SetTextColor, UpdateWindow, DT_END_ELLIPSIS,
+    DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HFONT, RDW_ALLCHILDREN, RDW_ERASE,
+    RDW_INVALIDATE, TRANSPARENT,
 };
 use windows_sys::Win32::UI::Controls::{
     ImageList_AddMasked, ImageList_Create, ImageList_Destroy, BST_CHECKED, CDDS_ITEMPREPAINT,
@@ -62,6 +62,12 @@ pub mod icon {
 
 pub unsafe fn redraw(hwnd: HWND) {
     InvalidateRect(hwnd, null(), 0);
+}
+
+/// Does not wait until the message queue is empty. For frames of a motion.
+pub unsafe fn redraw_now(hwnd: HWND) {
+    redraw(hwnd);
+    UpdateWindow(hwnd);
 }
 
 /// Draws `hwnd` and its controls again, with the background.
@@ -856,7 +862,8 @@ pub struct HeaderStyle {
     pub theme: *const Theme,
 }
 
-/// The header control reports to the ListView, not to the main window.
+/// The header control reports to the ListView, not to the main window. The tooltip does this too, and
+/// must keep its own look.
 pub unsafe fn install_header_style(listview: HWND, style: HeaderStyle) {
     let data = Box::into_raw(Box::new(style)) as usize;
     SetWindowSubclass(listview, Some(listview_subclass), 1, data);
@@ -871,7 +878,12 @@ unsafe extern "system" fn listview_subclass(
     data: usize,
 ) -> LRESULT {
     let style = data as *mut HeaderStyle;
-    if msg == WM_NOTIFY && (*(lparam as *const NMHDR)).code == NM_CUSTOMDRAW {
+    let is_header_draw = msg == WM_NOTIFY && {
+        let from = &*(lparam as *const NMHDR);
+        from.code == NM_CUSTOMDRAW
+            && from.hwndFrom == SendMessageW(hwnd, LVM_GETHEADER, 0, 0) as HWND
+    };
+    if is_header_draw {
         let (gfx, theme) = (&*(*style).gfx, &*(*style).theme);
         let cd = &*(lparam as *const NMCUSTOMDRAW);
         match cd.dwDrawStage {

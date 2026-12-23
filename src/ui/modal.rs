@@ -4,7 +4,7 @@
 use std::cell::Cell;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::Variant::VARIANT;
@@ -23,16 +23,17 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetDlgCtrlID, GetDlgItem, GetMessageW, GetParent, GetWindowLongPtrW, IsChild,
     IsDialogMessageW, IsIconic, IsWindow, IsWindowVisible, LoadCursorW, PostQuitMessage,
     RegisterClassExW, SendMessageW, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
-    TranslateMessage, UpdateLayeredWindow, BS_PUSHBUTTON, CREATESTRUCTW, DC_HASDEFID, DLGC_BUTTON,
-    DM_GETDEFID, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, GWLP_USERDATA, HWND_TOP, IDCANCEL,
-    IDC_ARROW, IDNO, IDYES, LWA_ALPHA, MSG, OBJID_CLIENT, SB_VERT, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, ULW_ALPHA, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE,
-    WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_ERASEBKGND, WM_GETDLGCODE,
-    WM_LBUTTONDOWN, WM_NCDESTROY, WM_NOTIFY, WM_SIZE, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN,
-    WS_EX_CONTROLPARENT, WS_EX_LAYERED, WS_TABSTOP, WS_VISIBLE,
+    ShowWindow, TranslateMessage, UpdateLayeredWindow, BS_PUSHBUTTON, CREATESTRUCTW, DC_HASDEFID,
+    DLGC_BUTTON, DM_GETDEFID, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, GWLP_USERDATA, HWND_TOP,
+    IDCANCEL, IDC_ARROW, IDNO, IDYES, LWA_ALPHA, MSG, OBJID_CLIENT, SB_VERT, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, ULW_ALPHA, WM_APP, WM_CLOSE,
+    WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_ERASEBKGND,
+    WM_GETDLGCODE, WM_LBUTTONDOWN, WM_NCDESTROY, WM_NOTIFY, WM_SIZE, WNDCLASSEXW, WS_CHILD,
+    WS_CLIPCHILDREN, WS_EX_CONTROLPARENT, WS_EX_LAYERED, WS_TABSTOP, WS_VISIBLE,
 };
 
 use super::custom_draw::{self, icon, look, ButtonKind, HeaderStyle};
+use super::frames::wait_for_frame;
 use super::gfx::{Align, Family, Font, Rect, Scale};
 use super::theme::{animations_enabled, Theme};
 use super::win::{
@@ -62,8 +63,7 @@ const CARD_RADIUS: f32 = 8.0;
 /// The window of a card is smaller than its frame, so that its corners stay inside the round ones.
 const CARD_INSET: i32 = 3;
 const CARD_MARGIN: i32 = 12;
-const FADE_STEPS: u32 = 6;
-const FADE_STEP: Duration = Duration::from_millis(14);
+const FADE: Duration = Duration::from_millis(90);
 const ROLE_SYSTEM_DIALOG: i32 = 18;
 
 /// One open dialog.
@@ -191,6 +191,19 @@ impl WindowState {
         self.restore_focus(focus_before);
     }
 
+    /// Closes a card together with its frame, which would stay as an empty box for a moment.
+    pub unsafe fn close_card(&self, card: HWND) {
+        let dim = {
+            let layers = self.modals.borrow();
+            let layer = layers.iter().find(|layer| layer.card == card);
+            layer.map(|layer| layer.dim)
+        };
+        if let Some(dim) = dim {
+            ShowWindow(dim, SW_HIDE);
+        }
+        DestroyWindow(card);
+    }
+
     /// Gives the focus back to `wanted`, or to the open card.
     pub unsafe fn restore_focus(&self, wanted: HWND) {
         let usable = !wanted.is_null()
@@ -234,10 +247,12 @@ impl WindowState {
         // Paints before the card becomes visible.
         UpdateWindow(layer.card);
         if fade {
-            for step in 1..=FADE_STEPS {
-                let rest = 1.0 - step as f32 / FADE_STEPS as f32;
+            let start = Instant::now();
+            let mut rest = 1.0;
+            while rest > 0.0 {
+                wait_for_frame();
+                rest = (1.0 - start.elapsed().as_secs_f32() / FADE.as_secs_f32()).max(0.0);
                 set_opacity(1.0 - rest * rest);
-                std::thread::sleep(FADE_STEP);
             }
         }
     }
@@ -662,7 +677,7 @@ impl Prompt<'_> {
 
     unsafe fn close(&self, answer: Answer) {
         self.answer.set(answer);
-        DestroyWindow(self.hwnd.get());
+        self.state.close_card(self.hwnd.get());
     }
 }
 

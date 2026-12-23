@@ -5,9 +5,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, GetDC, GetDIBits, RedrawWindow,
-    ReleaseDC, SelectObject, BITMAPINFO, BI_RGB, DIB_RGB_COLORS, RDW_ALLCHILDREN, RDW_INVALIDATE,
-    RDW_UPDATENOW,
+    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
+    RedrawWindow, ReleaseDC, SelectObject, BITMAPINFO, BI_RGB, DIB_RGB_COLORS, RDW_ALLCHILDREN,
+    RDW_INVALIDATE, RDW_UPDATENOW, SRCCOPY,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetGuiResources, GR_GDIOBJECTS};
 use windows_sys::Win32::UI::HiDpi::{
@@ -15,8 +15,8 @@ use windows_sys::Win32::UI::HiDpi::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{IsWindowEnabled, VK_BACK, VK_RETURN};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, GetDlgItem, IsWindow, IsWindowVisible, PeekMessageW, SetWindowTextW, PM_REMOVE,
-    SWP_NOMOVE, SWP_NOSIZE, SW_SHOWNOACTIVATE,
+    FindWindowExW, GetDlgItem, IsWindow, IsWindowVisible, PeekMessageW, SetWindowTextW,
+    CB_SHOWDROPDOWN, PM_REMOVE, SWP_NOMOVE, SWP_NOSIZE, SW_SHOWNOACTIVATE,
 };
 
 use super::summary::SummaryData;
@@ -673,6 +673,93 @@ unsafe fn controls_do_not_overlap(state: &WindowState, what: &str) {
     assert!(seen.len() > 8, "{what}: only {} controls", seen.len());
 }
 
+/// The colors that `hwnd` really has on the screen at the moment, without a new paint.
+unsafe fn shown_pixels(hwnd: HWND) -> Vec<u32> {
+    use windows_sys::Win32::Graphics::Gdi::GetPixel;
+    let mut rc: RECT = std::mem::zeroed();
+    GetClientRect(hwnd, &mut rc);
+    let screen = GetDC(null_mut());
+    let dc = CreateCompatibleDC(screen);
+    let bitmap = CreateCompatibleBitmap(screen, rc.right, rc.bottom);
+    let old = SelectObject(dc, bitmap);
+    let source = GetDC(hwnd);
+    BitBlt(dc, 0, 0, rc.right, rc.bottom, source, 0, 0, SRCCOPY);
+    ReleaseDC(hwnd, source);
+    let points = (0..rc.bottom).flat_map(|y| (0..rc.right).map(move |x| (x, y)));
+    let pixels = points.map(|(x, y)| GetPixel(dc, x, y)).collect();
+    SelectObject(dc, old);
+    DeleteObject(bitmap);
+    DeleteDC(dc);
+    ReleaseDC(null_mut(), screen);
+    pixels
+}
+
+/// The list of a combo box must not slide in, because its frame shows other parts of the window.
+unsafe fn open_the_filter(state: &WindowState) {
+    use windows_sys::Win32::UI::Controls::{GetComboBoxInfo, COMBOBOXINFO};
+    let combo = state.controls().cmb_filter;
+    let mut info: COMBOBOXINFO = std::mem::zeroed();
+    info.cbSize = size_of::<COMBOBOXINFO>() as u32;
+    GetComboBoxInfo(combo, &mut info);
+    for _ in 0..2 {
+        let start = Instant::now();
+        SendMessageW(combo, CB_SHOWDROPDOWN, 1, 0);
+        // The slide of Windows takes 200 ms and blocks.
+        let time = start.elapsed();
+        assert!(time < Duration::from_millis(120), "opened in {time:?}");
+        assert_ne!(IsWindowVisible(info.hwndList), 0);
+        SendMessageW(combo, CB_SHOWDROPDOWN, 0, 0);
+        assert_eq!(IsWindowVisible(info.hwndList), 0);
+    }
+    // A new layout moves the closed list, which must stay closed.
+    state.layout();
+    assert_eq!(IsWindowVisible(info.hwndList), 0);
+}
+
+/// The list and the page stop drawing during a change, and must draw again after it.
+unsafe fn change_without_a_flash(state: &WindowState) {
+    let list = state.controls().listview;
+    for (view, visible) in [(View::Map, false), (View::Clean, true)] {
+        state.show_view(view);
+        assert!(!state.covered.get());
+        state.toggle_group(Group::Developer);
+        state.toggle_group(Group::Developer);
+        assert_eq!(IsWindowVisible(list) != 0, visible);
+    }
+    let cover = state.cover().unwrap();
+    assert!(state.cover().is_none(), "only one cover at a time");
+    drop(cover);
+    assert!(!state.covered.get());
+    snapshot(state.hwnd.get(), "after-changes");
+}
+
+/// The tooltip of a row sends the same messages to the list as the column header.
+unsafe fn show_a_tooltip(state: &WindowState) {
+    use windows_sys::Win32::UI::Controls::{
+        LVM_GETTOOLTIPS, TTF_ABSOLUTE, TTF_TRACK, TTM_ADDTOOLW, TTM_DELTOOLW, TTM_TRACKACTIVATE,
+        TTM_TRACKPOSITION, TTTOOLINFOW,
+    };
+    let list = state.controls().listview;
+    let tooltip = SendMessageW(list, LVM_GETTOOLTIPS, 0, 0) as HWND;
+    let mut text = to_wide("Name of the item\r\nIts folder");
+    let mut tool: TTTOOLINFOW = std::mem::zeroed();
+    tool.cbSize = size_of::<TTTOOLINFOW>() as u32;
+    tool.uFlags = TTF_TRACK | TTF_ABSOLUTE;
+    tool.hwnd = list;
+    tool.uId = 4711;
+    tool.lpszText = text.as_mut_ptr();
+    let tool = &tool as *const _ as LPARAM;
+    assert_ne!(SendMessageW(tooltip, TTM_ADDTOOLW, 0, tool), 0);
+    let corner = -19_000i16 as u16 as LPARAM;
+    SendMessageW(tooltip, TTM_TRACKPOSITION, 0, corner << 16 | corner);
+    SendMessageW(tooltip, TTM_TRACKACTIVATE, 1, tool);
+    RedrawWindow(tooltip, null(), null_mut(), RDW_INVALIDATE | RDW_UPDATENOW);
+    let colors: HashSet<u32> = shown_pixels(tooltip).into_iter().collect();
+    SendMessageW(tooltip, TTM_TRACKACTIVATE, 0, tool);
+    SendMessageW(tooltip, TTM_DELTOOLW, 0, tool);
+    assert!(colors.len() > 2, "the tooltip has no text: {colors:?}");
+}
+
 /// Clicks the action button of a question.
 unsafe fn accept_prompt(card: HWND) {
     use windows_sys::Win32::UI::WindowsAndMessaging::IDYES;
@@ -1067,6 +1154,9 @@ fn exercise_window(direct2d: bool) {
         assert!(!state.theme.is_high_contrast());
         snapshot(hwnd, "main-150-percent");
 
+        open_the_filter(&state);
+        show_a_tooltip(&state);
+        change_without_a_flash(&state);
         let gdi_objects = || GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
         let churn = |rounds: usize| {
             for round in 0..rounds {

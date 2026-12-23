@@ -12,11 +12,11 @@ use windows_sys::Win32::UI::Controls::{NMCUSTOMDRAW, NMHDR, NM_CUSTOMDRAW};
 use windows_sys::Win32::UI::HiDpi::{GetDpiForSystem, GetSystemMetricsForDpi};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, SetFocus};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, DestroyWindow, DrawMenuBar, GetClientRect, GetDlgItem, GetMenu,
-    GetMenuItemRect, GetScrollInfo, GetWindowLongPtrW, GetWindowRect, IsWindowVisible,
-    SendMessageW, SetWindowLongPtrW, CREATESTRUCTW, DM_GETDEFID, ES_MULTILINE, ES_READONLY,
-    GWLP_USERDATA, IDCANCEL, SB_VERT, SCROLLINFO, SIF_RANGE, SM_CXVSCROLL, WM_CLOSE, WM_COMMAND,
-    WM_CREATE, WM_ERASEBKGND, WM_NCDESTROY, WM_NOTIFY, WM_SIZE, WM_THEMECHANGED, WM_USER, WS_CHILD,
+    DefWindowProcW, DrawMenuBar, GetClientRect, GetDlgItem, GetMenu, GetMenuItemRect,
+    GetScrollInfo, GetWindowLongPtrW, GetWindowRect, IsWindowVisible, SendMessageW,
+    SetWindowLongPtrW, CREATESTRUCTW, DM_GETDEFID, ES_MULTILINE, ES_READONLY, GWLP_USERDATA,
+    IDCANCEL, SB_VERT, SCROLLINFO, SIF_RANGE, SM_CXVSCROLL, WM_CLOSE, WM_COMMAND, WM_CREATE,
+    WM_ERASEBKGND, WM_NCDESTROY, WM_NOTIFY, WM_SIZE, WM_THEMECHANGED, WM_USER, WS_CHILD,
     WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
@@ -527,6 +527,9 @@ impl Tour<'_> {
 
     unsafe fn show_stop(&self, index: usize) {
         let state = self.state;
+        // The first stop fades in instead.
+        let is_open = IsWindowVisible(self.hwnd.get()) != 0;
+        let _cover = is_open.then(|| state.cover()).flatten();
         self.current.set(index);
         let stop = self.stop();
         self.fill_text();
@@ -717,7 +720,7 @@ impl Tour<'_> {
             IDD_BACK => self.show_stop(index.saturating_sub(1)),
             IDD_NEXT if index + 1 < STOPS.len() => self.show_stop(index + 1),
             IDD_NEXT | IDD_END => {
-                DestroyWindow(self.hwnd.get());
+                self.state.close_card(self.hwnd.get());
             }
             _ => {}
         }
@@ -767,7 +770,7 @@ unsafe extern "system" fn tour_proc(
             0
         }
         WM_CLOSE => {
-            DestroyWindow(hwnd);
+            tour.state.close_card(hwnd);
             0
         }
         DM_GETDEFID => modal::focused_button(hwnd),

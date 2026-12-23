@@ -1,9 +1,10 @@
 //! Drawing surface for every custom part of the window. Direct2D and DirectWrite draw into a memory
 //! bitmap, which is then copied to the control. The copy keeps the alpha channel, so Mica stays
 //! visible behind the header, and `PrintWindow`, remote desktop, and child windows work as usual.
-//! Direct2D uses the GPU if there is one. If Direct2D fails, GDI draws the same shapes.
+//! Direct2D uses the GPU for large pictures if there is one, and the CPU for small ones. If Direct2D
+//! fails, GDI draws the same shapes.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ptr::null_mut;
 
@@ -16,7 +17,8 @@ use windows::Win32::Graphics::Direct2D::Common::{
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, ID2D1SolidColorBrush,
     D2D1_ANTIALIAS_MODE_ALIASED, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_FEATURE_LEVEL_DEFAULT, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
+    D2D1_FEATURE_LEVEL_DEFAULT, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE,
+    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_TYPE_SOFTWARE,
     D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::DirectWrite::{
@@ -38,8 +40,8 @@ use windows_sys::Win32::Graphics::Gdi::{
     LineTo, MoveToEx, Polygon, RestoreDC, RoundRect, SaveDC, SelectObject, SetBkMode, SetTextColor,
     ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
     DEFAULT_PITCH, DIB_RGB_COLORS, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
-    DT_RIGHT, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, HDC, HFONT, NULL_BRUSH, NULL_PEN,
-    OUT_DEFAULT_PRECIS, PS_SOLID, SRCCOPY, TRANSPARENT,
+    DT_RIGHT, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, HBITMAP, HDC, HFONT, HGDIOBJ, NULL_BRUSH,
+    NULL_PEN, OUT_DEFAULT_PRECIS, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -254,10 +256,10 @@ struct Direct2d {
 }
 
 impl Direct2d {
-    unsafe fn new() -> Result<Self> {
+    unsafe fn new(kind: D2D1_RENDER_TARGET_TYPE) -> Result<Self> {
         let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
         let properties = D2D1_RENDER_TARGET_PROPERTIES {
-            r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            r#type: kind,
             pixelFormat: D2D1_PIXEL_FORMAT {
                 format: DXGI_FORMAT_B8G8R8A8_UNORM,
                 alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
@@ -354,8 +356,65 @@ impl Direct2d {
     }
 }
 
+/// The way from the GPU back to the memory bitmap takes about 1 ms for each picture, also for a small
+/// one. A list has one picture for each row, so the CPU is some times faster there.
+const MAX_CPU_PIXELS: i32 = 300_000;
+
+/// Memory bitmap that all pictures use one after the other.
+struct Canvas {
+    dc: HDC,
+    bitmap: HBITMAP,
+    old: HGDIOBJ,
+    width: i32,
+    height: i32,
+}
+
+impl Canvas {
+    unsafe fn new(width: i32, height: i32) -> Option<Self> {
+        let mut info: BITMAPINFO = std::mem::zeroed();
+        info.bmiHeader = BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            biHeight: -height,
+            biPlanes: 1,
+            biBitCount: 32,
+            ..std::mem::zeroed()
+        };
+        let mut bits = null_mut();
+        let bitmap = CreateDIBSection(null_mut(), &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        if bitmap.is_null() {
+            return None;
+        }
+        let dc = CreateCompatibleDC(null_mut());
+        let old = SelectObject(dc, bitmap);
+        Some(Self {
+            dc,
+            bitmap,
+            old,
+            width,
+            height,
+        })
+    }
+
+    fn fits(&self, width: i32, height: i32) -> bool {
+        self.width >= width && self.height >= height
+    }
+}
+
+impl Drop for Canvas {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.old);
+            DeleteObject(self.bitmap);
+            DeleteDC(self.dc);
+        }
+    }
+}
+
 pub struct Graphics {
+    canvas: Cell<Option<Canvas>>,
     gpu: RefCell<Option<Direct2d>>,
+    cpu: RefCell<Option<Direct2d>>,
     names: Names,
     gdi_fonts: RefCell<HashMap<Font, HFONT>>,
 }
@@ -364,7 +423,12 @@ impl Graphics {
     /// `WGD_NO_GPU=1` selects the GDI drawing, for a driver that shows wrong pictures.
     pub fn new() -> Self {
         let wanted = std::env::var_os("WGD_NO_GPU").is_none();
-        let gpu = wanted.then(|| unsafe { Direct2d::new() }.ok()).flatten();
+        let gpu = wanted
+            .then(|| unsafe { Direct2d::new(D2D1_RENDER_TARGET_TYPE_DEFAULT) }.ok())
+            .flatten();
+        let cpu = gpu
+            .as_ref()
+            .and_then(|_| unsafe { Direct2d::new(D2D1_RENDER_TARGET_TYPE_SOFTWARE) }.ok());
         let has = |name| gpu.as_ref().is_some_and(|g| unsafe { g.has_family(name) });
         let names = Names {
             text: if has("Segoe UI Variable Text") {
@@ -384,7 +448,9 @@ impl Graphics {
             },
         };
         Self {
+            canvas: Cell::new(None),
             gpu: RefCell::new(gpu),
+            cpu: RefCell::new(cpu),
             names,
             gdi_fonts: RefCell::default(),
         }
@@ -398,6 +464,7 @@ impl Graphics {
     #[cfg(test)]
     pub fn drop_direct2d(&self) {
         self.gpu.replace(None);
+        self.cpu.replace(None);
     }
 
     pub fn text_family(&self) -> &'static str {
@@ -419,23 +486,19 @@ impl Graphics {
         if width <= 0 || height <= 0 {
             return;
         }
-        let mut info: BITMAPINFO = std::mem::zeroed();
-        info.bmiHeader = BITMAPINFOHEADER {
-            biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: width,
-            biHeight: -height,
-            biPlanes: 1,
-            biBitCount: 32,
-            ..std::mem::zeroed()
+        // Taken out while in use, so that a picture inside of a picture gets its own one.
+        let cached = self.canvas.take();
+        let canvas = match cached {
+            Some(canvas) if canvas.fits(width, height) => canvas,
+            smaller => {
+                let (w, h) = smaller.map_or((0, 0), |c| (c.width, c.height));
+                let Some(canvas) = Canvas::new(width.max(w), height.max(h)) else {
+                    return;
+                };
+                canvas
+            }
         };
-        let mut bits = null_mut();
-        let bitmap = CreateDIBSection(null_mut(), &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
-        if bitmap.is_null() {
-            return;
-        }
-        let dc = CreateCompatibleDC(null_mut());
-        let old = SelectObject(dc, bitmap);
-
+        let dc = canvas.dc;
         if !self.paint_with_direct2d(dc, width, height, background, draw) {
             let color = background.unwrap_or(solid);
             fill(dc, &Rect::new(0.0, 0.0, width as f32, height as f32), color);
@@ -451,9 +514,9 @@ impl Graphics {
             GdiFlush();
         }
         BitBlt(hdc, area.left, area.top, width, height, dc, 0, 0, SRCCOPY);
-        SelectObject(dc, old);
-        DeleteObject(bitmap);
-        DeleteDC(dc);
+        // GDI can delay the copy, but the next picture uses the same bitmap.
+        GdiFlush();
+        self.canvas.set(Some(canvas));
     }
 
     unsafe fn paint_with_direct2d(
@@ -464,6 +527,15 @@ impl Graphics {
         background: Option<u32>,
         draw: &dyn Fn(&Painter),
     ) -> bool {
+        let is_small = width * height <= MAX_CPU_PIXELS;
+        if let Some(cpu) = self.cpu.borrow().as_ref().filter(|_| is_small) {
+            if self
+                .draw_frame(cpu, dc, width, height, background, draw)
+                .is_ok()
+            {
+                return true;
+            }
+        }
         // The second attempt uses a new device, because the first one can be lost.
         for attempt in 0..2 {
             let done = match self.gpu.borrow().as_ref() {
@@ -473,8 +545,11 @@ impl Graphics {
             if done.is_ok() {
                 return true;
             }
-            self.gpu
-                .replace((attempt == 0).then(|| Direct2d::new().ok()).flatten());
+            self.gpu.replace(
+                (attempt == 0)
+                    .then(|| Direct2d::new(D2D1_RENDER_TARGET_TYPE_DEFAULT).ok())
+                    .flatten(),
+            );
         }
         false
     }
@@ -844,6 +919,30 @@ mod tests {
                     assert!(p.text_width("x", font) > 0.0);
                 });
                 DeleteDC(dc);
+            }
+            gfx.drop_direct2d();
+        }
+    }
+
+    #[test]
+    fn a_small_picture_after_a_large_one_keeps_its_own_background() {
+        use windows_sys::Win32::Graphics::Gdi::GetPixel;
+        let gfx = Graphics::new();
+        let area = |right, bottom| RECT {
+            left: 0,
+            top: 0,
+            right,
+            bottom,
+        };
+        for _ in 0..2 {
+            unsafe {
+                let target = Canvas::new(40, 40).unwrap();
+                gfx.paint(target.dc, &area(40, 40), Some(0x0000FF), 0, &|_| {});
+                gfx.paint(target.dc, &area(10, 10), Some(0x00FF00), 0, &|p| {
+                    p.fill_rect(Rect::new(0.0, 0.0, 5.0, 40.0), 0xFF0000);
+                });
+                let colors = [(2, 2), (7, 7), (2, 20)].map(|(x, y)| GetPixel(target.dc, x, y));
+                assert_eq!(colors, [0xFF0000, 0x00FF00, 0x0000FF]);
             }
             gfx.drop_direct2d();
         }

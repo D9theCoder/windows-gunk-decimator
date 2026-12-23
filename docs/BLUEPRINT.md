@@ -127,6 +127,8 @@ Both `windows-sys` and `windows` are official crates from `microsoft/windows-rs`
 | `src/core/http.rs` | WinHTTP download: HTTPS only, GitHub hosts only, with a size limit |
 | `src/ui/mod.rs` | Main window, worker thread events, commands |
 | `src/ui/gfx.rs` | Drawing primitives and type scale: Direct2D and DirectWrite, with a GDI fallback |
+| `src/ui/frames.rs` | Clock for animations that follows the refresh rate of the screen |
+| `src/ui/cover.rs` | Keeps the old picture of the window until a change with more than one step is complete |
 | `src/ui/theme.rs` | Colors (light, dark, contrast themes), Mica header, dark mode |
 | `src/ui/summary.rs` | Header picture: what can be cleaned, drives, groups |
 | `src/ui/groups.rs` | Plain groups of the list instead of the categories of the rules, and what their check boxes do |

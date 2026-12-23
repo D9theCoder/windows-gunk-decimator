@@ -498,6 +498,7 @@ pub fn detect_system_dark_mode() -> bool {
 
 type DwmSetWindowAttributeFn = unsafe extern "system" fn(HWND, u32, *const c_void, u32) -> i32;
 type DwmExtendFrameFn = unsafe extern "system" fn(HWND, *const MARGINS) -> i32;
+type DwmFlushFn = unsafe extern "system" fn() -> i32;
 type SetWindowThemeFn = unsafe extern "system" fn(HWND, *const u16, *const u16) -> i32;
 type SetPreferredAppModeFn = unsafe extern "system" fn(i32) -> i32;
 type FlushMenuThemesFn = unsafe extern "system" fn();
@@ -515,6 +516,7 @@ const FIRST_DARK_MODE_BUILD: u32 = 17763;
 struct ThemeApis {
     dwm_set_window_attribute: Option<DwmSetWindowAttributeFn>,
     dwm_extend_frame: Option<DwmExtendFrameFn>,
+    dwm_flush: Option<DwmFlushFn>,
     set_window_theme: Option<SetWindowThemeFn>,
     set_app_mode: Option<SetPreferredAppModeFn>,
     flush_menu_themes: Option<FlushMenuThemesFn>,
@@ -546,6 +548,8 @@ fn apis() -> &'static ThemeApis {
                 .map(|f| std::mem::transmute::<RawProc, DwmSetWindowAttributeFn>(f)),
             dwm_extend_frame: find(dwm, c"DwmExtendFrameIntoClientArea".as_ptr().cast())
                 .map(|f| std::mem::transmute::<RawProc, DwmExtendFrameFn>(f)),
+            dwm_flush: find(dwm, c"DwmFlush".as_ptr().cast())
+                .map(|f| std::mem::transmute::<RawProc, DwmFlushFn>(f)),
             set_window_theme: find(ux, c"SetWindowTheme".as_ptr().cast())
                 .map(|f| std::mem::transmute::<RawProc, SetWindowThemeFn>(f)),
             set_app_mode: ordinal(ORDINAL_SET_PREFERRED_APP_MODE)
@@ -554,6 +558,13 @@ fn apis() -> &'static ThemeApis {
                 .map(|f| std::mem::transmute::<RawProc, FlushMenuThemesFn>(f)),
         }
     })
+}
+
+/// Waits until the desktop shows the next picture. `false` if Windows cannot tell.
+pub fn wait_for_composition() -> bool {
+    apis()
+        .dwm_flush
+        .is_some_and(|flush| unsafe { flush() } >= 0)
 }
 
 /// `None` restores the default style; `Some("")` turns visual styles off for the control.

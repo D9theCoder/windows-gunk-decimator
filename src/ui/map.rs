@@ -24,11 +24,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::access::{self, AccessTile, MapAccess};
-use super::custom_draw::{focus_frame, icon, redraw, shows_focus};
+use super::custom_draw::{focus_frame, icon, redraw, redraw_now, shows_focus};
+use super::frames::{FrameClock, WM_FRAME};
 use super::gfx::{faded, Align, Painter, Rect, Scale};
 use super::summary::ease;
 use super::theme::{animations_enabled, Palette};
-use super::tree::group_digits;
+use super::tree::{file_count, group_digits};
 use super::treemap::{neighbor, readable_count, squarify, Direction};
 use super::win::{instance, set_text, to_wide, window_dpi};
 use super::{get_state, UiRow, WindowState};
@@ -39,8 +40,7 @@ use crate::core::last_scan::plain_time;
 use crate::core::system::UserState;
 
 pub const MAP_CLASS: &str = "WgdDiskMap";
-const TIMER_MOTION: usize = 1;
-const TIMER_LIVE: usize = 2;
+const TIMER_LIVE: usize = 1;
 const MOTION: Duration = Duration::from_millis(220);
 const LIVE_INTERVAL_MS: u32 = 400;
 
@@ -246,7 +246,7 @@ impl Tile {
     pub fn details(&self) -> String {
         let mut out = format!("{}, {}", self.name, self.size_label());
         if self.kind == TileKind::Folder && self.files > 0 {
-            out.push_str(&format!(", {} files", group_digits(self.files)));
+            out.push_str(&format!(", {}", file_count(self.files)));
         }
         out.push_str(&self.share.words());
         if self.shows_protection() {
@@ -483,6 +483,7 @@ pub struct DiskMapView {
     /// Clickable path parts of the last painted picture.
     crumb_rects: RefCell<Vec<(Rect, usize)>>,
     motion: Cell<Option<Instant>>,
+    frames: FrameClock,
     access: Arc<MapAccess>,
 }
 
@@ -527,6 +528,7 @@ impl DiskMapView {
             hover: Cell::new(None),
             crumb_rects: RefCell::default(),
             motion: Cell::new(None),
+            frames: FrameClock::default(),
             access: Arc::default(),
         }
     }
@@ -675,7 +677,7 @@ impl DiskMapView {
     unsafe fn start_motion(&self) {
         if animations_enabled() {
             self.motion.set(Some(Instant::now()));
-            SetTimer(self.hwnd.get(), TIMER_MOTION, 10, None);
+            self.frames.start(self.hwnd.get());
         }
         redraw(self.hwnd.get());
     }
@@ -802,13 +804,14 @@ impl DiskMapView {
                 EndPaint(hwnd, &paint);
             }
             WM_SIZE => self.rebuild(state),
-            WM_TIMER if wparam == TIMER_MOTION => {
-                if self.motion.get().is_none_or(|m| m.elapsed() >= MOTION) {
+            WM_FRAME => self.frames.tick(|_| {
+                let moving = self.motion.get().is_some_and(|m| m.elapsed() < MOTION);
+                if !moving {
                     self.motion.set(None);
-                    KillTimer(hwnd, TIMER_MOTION);
                 }
-                redraw(hwnd);
-            }
+                redraw_now(hwnd);
+                moving
+            }),
             WM_TIMER if wparam == TIMER_LIVE => self.rebuild_with_motion(state),
             WM_GETDLGCODE => {
                 let mut code = DLGC_WANTARROWS;
@@ -1020,7 +1023,7 @@ impl DiskMapView {
         } else {
             let size = size_label(level.bytes, level.at_least);
             if level.files > 0 {
-                format!("{size} in {} files", group_digits(level.files))
+                format!("{size} in {}", file_count(level.files))
             } else {
                 size
             }
@@ -1457,10 +1460,7 @@ mod tests {
     fn details_say_what_the_colors_show() {
         let mut tile = level(&sample(), &[], &CleanIndex::default()).tiles[1].clone();
         tile.at_least = true;
-        assert_eq!(
-            tile.details(),
-            ".ssh, at least 293.0 KB, 1 files, protected"
-        );
+        assert_eq!(tile.details(), ".ssh, at least 293.0 KB, 1 file, protected");
         tile.share.whole = true;
         assert!(tile.details().ends_with(", safe to clean"));
         tile.share.review = 1;

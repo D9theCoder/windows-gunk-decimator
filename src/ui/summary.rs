@@ -422,6 +422,11 @@ impl Summary {
         self.data.borrow().drives.clone()
     }
 
+    /// Also `true` for the last picture, which `is_animating` does not count anymore.
+    pub fn needs_frame(&self) -> bool {
+        self.opened.get().is_some() || self.drained.borrow().is_some()
+    }
+
     pub fn is_animating(&self) -> bool {
         let running = |start: Instant| start.elapsed() < ANIMATION;
         if !self.opened.get().is_some_and(running) {
