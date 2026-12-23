@@ -2,6 +2,26 @@
 
 All important changes of `wgd`, newest first. The release page of a version shows its section from this file.
 
+## 1.1.0 (2026-12-23)
+
+The window is smoother, and parts of it no longer flash or leave copies behind.
+
+### New features
+
+- Animations follow the refresh rate of your screen, for example 144 Hz. Before, they stopped at about 60 pictures per second.
+- The list draws faster. In our test, one row took 0.3 milliseconds instead of 1.2.
+- A change between the light and the dark theme is one smooth fade.
+
+### Fixes
+
+- The filter list opens complete, and no longer shows the rows behind it.
+- The tooltip of an item shows its text again. It was an empty white box.
+- The list no longer jumps when you open a group.
+- The tutorial, the two pages, and the log and folder panels change in one step, without old pictures in between.
+- A closed dialog no longer leaves an empty card for a moment.
+- The controls no longer leave copies behind when the size of the window changes.
+- The Disk map and the tooltips say "1 file", not "1 files".
+
 ## 1.0.0 (2026-12-22)
 
 The first stable version. `wgd` is now much faster when you use it again, and it shows more exactly how much space you get back.
