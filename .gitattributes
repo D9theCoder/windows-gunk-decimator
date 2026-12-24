@@ -1,0 +1,2 @@
+# Bash runs these scripts, also from a Windows checkout.
+scripts/*.sh text eol=lf
