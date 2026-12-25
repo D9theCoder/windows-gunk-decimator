@@ -1234,10 +1234,49 @@ fn main_window_works_without_direct2d() {
     exercise_window(false);
 }
 
+/// Windows ends the process without a message if a window procedure reads wrong memory. This writes
+/// where it happened. It does not use the captured output, which is lost with the process.
+fn explain_crashes() {
+    use std::backtrace::Backtrace;
+    use std::io::Write;
+
+    #[repr(C)]
+    struct Record {
+        code: u32,
+        flags: u32,
+        next: *const Record,
+        address: *const c_void,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn AddVectoredExceptionHandler(
+            first: u32,
+            handler: unsafe extern "system" fn(*const *const Record) -> i32,
+        ) -> *mut c_void;
+    }
+    unsafe extern "system" fn explain(info: *const *const Record) -> i32 {
+        static ONCE: AtomicBool = AtomicBool::new(false);
+        let record = &**info;
+        // Other errors, for example those of COM, are often handled later.
+        let is_crash = record.code >> 16 == 0xC000;
+        if is_crash && !ONCE.swap(true, Ordering::Relaxed) {
+            let (code, at) = (record.code, record.address);
+            let trace = Backtrace::force_capture();
+            let _ = writeln!(std::io::stderr(), "exception {code:#x} at {at:?}\n{trace}");
+        }
+        0
+    }
+    static HANDLER: std::sync::Once = std::sync::Once::new();
+    HANDLER.call_once(|| unsafe {
+        AddVectoredExceptionHandler(1, explain);
+    });
+}
+
 fn exercise_window(direct2d: bool) {
     // The leak check counts the GDI objects of the process.
     static ONE_WINDOW: Mutex<()> = Mutex::new(());
     let _one = ONE_WINDOW.lock().unwrap_or_else(PoisonError::into_inner);
+    explain_crashes();
     WITHOUT_DIRECT2D.store(!direct2d, Ordering::Relaxed);
     unsafe {
         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);

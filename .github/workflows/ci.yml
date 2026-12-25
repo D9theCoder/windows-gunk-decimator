@@ -41,14 +41,6 @@ jobs:
           New-Item -ItemType Directory -Force $env:WGD_UI_SNAPSHOT_DIR | Out-Null
           cargo test --no-fail-fast
 
-      # A crash of the test process loses the messages of its tests, so run these ones without capture.
-      - name: Show the messages of failed window tests
-        if: failure()
-        env:
-          RUST_BACKTRACE: 1
-          WGD_UI_SNAPSHOT_DIR: ${{ runner.temp }}\pictures
-        run: cargo test --lib main_window -- --nocapture --test-threads=1
-
       - name: Convert the pictures
         if: always()
         run: |
@@ -105,14 +97,6 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force $env:WGD_UI_SNAPSHOT_DIR | Out-Null
           cargo test --no-fail-fast
-
-      # A crash of the test process loses the messages of its tests, so run these ones without capture.
-      - name: Show the messages of failed window tests
-        if: failure()
-        env:
-          RUST_BACKTRACE: 1
-          WGD_UI_SNAPSHOT_DIR: ${{ runner.temp }}\pictures
-        run: cargo test --lib main_window -- --nocapture --test-threads=1
 
       - name: Convert the pictures
         if: always()
