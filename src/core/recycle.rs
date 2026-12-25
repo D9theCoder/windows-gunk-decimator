@@ -763,6 +763,29 @@ mod tests {
     }
 
     #[test]
+    fn the_newest_of_many_cleanups_in_one_second_is_first() {
+        let root = std::env::temp_dir().join(format!("wgd-second-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        for number in 0..12u64 {
+            let suffix = match number {
+                0 => String::new(),
+                n => format!("-{n}"),
+            };
+            let mut report = cleanup(false, &[]);
+            report.total_bytes_freed = number;
+            let json = serde_json::to_string(&report).unwrap();
+            let name = format!("wgd-log-20260101-000000{suffix}.json");
+            std::fs::write(root.join(name), json).unwrap();
+        }
+        let order: Vec<u64> = load_cleanup_reports(&root)
+            .iter()
+            .map(|report| report.total_bytes_freed)
+            .collect();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(order, (0..12).rev().collect::<Vec<u64>>());
+    }
+
+    #[test]
     fn emptying_reports_what_is_gone_and_what_is_left() {
         let root = std::env::temp_dir().join(format!("wgd-empty-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();

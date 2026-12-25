@@ -448,6 +448,8 @@ pub fn load_cleanup_reports(state_dir: &Path) -> Vec<CleanupReport> {
     history.sort_by(|(path_a, a), (path_b, b)| {
         b.timestamp
             .cmp(&a.timestamp)
+            // In the same second, the names are `x`, `x-1`, `x-2`, and so on, up to `x-10`.
+            .then_with(|| path_b.as_os_str().len().cmp(&path_a.as_os_str().len()))
             .then_with(|| path_b.cmp(path_a))
     });
     history

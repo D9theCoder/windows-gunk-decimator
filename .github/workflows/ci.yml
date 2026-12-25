@@ -33,8 +33,32 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
 
+      # The window tests save a picture of each window and dialog, to look at without a Windows PC.
       - name: Test
-        run: cargo test
+        env:
+          WGD_UI_SNAPSHOT_DIR: ${{ runner.temp }}\pictures
+        run: |
+          New-Item -ItemType Directory -Force $env:WGD_UI_SNAPSHOT_DIR | Out-Null
+          cargo test --no-fail-fast
+
+      - name: Convert the pictures
+        if: always()
+        run: |
+          Add-Type -AssemblyName System.Drawing
+          Get-ChildItem "$env:RUNNER_TEMP\pictures\*.bmp" -ErrorAction Ignore | ForEach-Object {
+            $image = [System.Drawing.Image]::FromFile($_.FullName)
+            $image.Save([IO.Path]::ChangeExtension($_.FullName, '.png'), [System.Drawing.Imaging.ImageFormat]::Png)
+            $image.Dispose()
+          }
+
+      - name: Upload the pictures
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: window-pictures-windows-11
+          path: ${{ runner.temp }}\pictures\*.png
+          if-no-files-found: ignore
+          retention-days: 14
 
       - name: Build release
         run: cargo build --release
@@ -66,5 +90,29 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      # The window tests save a picture of each window and dialog, to look at without a Windows PC.
       - name: Test
-        run: cargo test
+        env:
+          WGD_UI_SNAPSHOT_DIR: ${{ runner.temp }}\pictures
+        run: |
+          New-Item -ItemType Directory -Force $env:WGD_UI_SNAPSHOT_DIR | Out-Null
+          cargo test --no-fail-fast
+
+      - name: Convert the pictures
+        if: always()
+        run: |
+          Add-Type -AssemblyName System.Drawing
+          Get-ChildItem "$env:RUNNER_TEMP\pictures\*.bmp" -ErrorAction Ignore | ForEach-Object {
+            $image = [System.Drawing.Image]::FromFile($_.FullName)
+            $image.Save([IO.Path]::ChangeExtension($_.FullName, '.png'), [System.Drawing.Imaging.ImageFormat]::Png)
+            $image.Dispose()
+          }
+
+      - name: Upload the pictures
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: window-pictures-windows-10
+          path: ${{ runner.temp }}\pictures\*.png
+          if-no-files-found: ignore
+          retention-days: 14
