@@ -322,6 +322,9 @@ fn main() {
             item.status,
             item.name
         );
+        if let Some(note) = item.too_new_note() {
+            println!("         {note}");
+        }
     }
 
     for (_, bytes, item) in counted_twice(report.items.iter()) {

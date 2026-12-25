@@ -542,6 +542,8 @@ fn test_09_dry_run_clean_deletes_zero_files_and_reports_expected_counts() {
         linked_bytes: 0,
         shared_bytes: 0,
         min_age_hours: 0,
+        too_new_bytes: 0,
+        too_new_files: 0,
         opt_in: None,
         opt_in_labels: Vec::new(),
     };

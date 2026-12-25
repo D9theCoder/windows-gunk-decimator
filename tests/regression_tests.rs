@@ -16,6 +16,7 @@ use windows_gunk_decimator::core::engine::{
 use windows_gunk_decimator::core::fs_win32::{delete_path, delete_path_with, WalkLimits};
 use windows_gunk_decimator::core::personal_rule::{draft_personal_rule, inspect_folder};
 use windows_gunk_decimator::core::projects::project_root_problem;
+use windows_gunk_decimator::core::recycle::WindowsBins;
 use windows_gunk_decimator::core::rules::{
     add_project_folders, install_rule_pack, load_rules_layered_all, parse_rules_toml,
     rule_pack_toml, Rule, EMBEDDED_RULES_TOML,
@@ -340,6 +341,7 @@ fn canceled_cleanup_restarts_services_and_keeps_the_rest() {
         false,
         &services,
         None,
+        &WindowsBins,
         &cancel,
         |_, _, _| cancel.store(true, Ordering::Relaxed),
     );

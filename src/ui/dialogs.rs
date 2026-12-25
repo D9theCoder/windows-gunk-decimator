@@ -15,8 +15,8 @@ use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
 use windows_sys::Win32::System::SystemServices::SS_NOPREFIX;
 use windows_sys::Win32::UI::Controls::{
     Dialogs::{
-        OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST,
-        OPENFILENAMEW,
+        OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT,
+        OFN_PATHMUSTEXIST, OPENFILENAMEW,
     },
     DRAWITEMSTRUCT,
 };
@@ -40,7 +40,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use super::custom_draw::{self, look, ButtonKind, HeaderStyle};
 use super::gfx::{Align, Rect, Scale};
-use super::modal::{self, title_font, CardPlace, Tone, WM_CARD_PLACE};
+use super::modal::{self, title_font, Answer, CardPlace, Tone, WM_CARD_PLACE};
 use super::tree::group_digits;
 use super::updater::IDD_UPDATE;
 use super::win::{
@@ -57,8 +57,9 @@ use crate::core::fs_win32::file_size_exact;
 use crate::core::personal_rule::{draft_personal_rule, inspect_folder, FolderContent};
 use crate::core::projects::project_root_problem;
 use crate::core::resolvers::WslDiskReport;
+use crate::core::rule_store::{RuleStore, OVERRIDES_FILE};
 use crate::core::rules::{
-    install_rule_pack, load_rules_layered_all, parse_rules_toml, rule_pack_toml,
+    install_rule_pack, load_rules_layered_all, parse_rules_toml, rule_pack_toml, Rule,
     EMBEDDED_RULES_TOML, EXTERNAL_RULES_FILE,
 };
 use crate::core::system::{UiSettings, UserState};
@@ -440,15 +441,52 @@ unsafe extern "system" fn dialog_proc(
 }
 
 /// EDIT controls need CRLF line ends.
-fn edit_lines(text: &str) -> String {
+pub(super) fn edit_lines(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\n', "\r\n")
 }
+
+const RULE_FILES: [(&str, &str); 2] = [
+    ("Rule packs (*.toml)", "*.toml"),
+    ("All files (*.*)", "*.*"),
+];
 
 /// Shows the common "Open" dialog. `filter` holds `(label, pattern)` pairs.
 unsafe fn pick_file(
     owner: HWND,
     title: &str,
     filter: &[(&str, &str)],
+) -> Result<Option<PathBuf>, String> {
+    file_dialog(owner, title, filter, None)
+}
+
+/// Shows the common "Save As" dialog for a rule file. It asks before it replaces a file.
+pub(super) unsafe fn pick_new_file(
+    owner: HWND,
+    title: &str,
+    name: &str,
+) -> Result<Option<PathBuf>, String> {
+    file_dialog(owner, title, &RULE_FILES, Some(name))
+}
+
+/// Never writes over the files that hold the rules themselves.
+pub(super) fn write_export(path: &Path, text: &str, store: &RuleStore) -> Result<(), String> {
+    let wanted = path.file_name().unwrap_or_default().to_ascii_lowercase();
+    let is_own_file = [EXTERNAL_RULES_FILE, OVERRIDES_FILE]
+        .iter()
+        .any(|n| wanted == *n)
+        && path.parent().is_some_and(|dir| store.is_rule_folder(dir));
+    if is_own_file {
+        return Err("wgd keeps your rules in this file. Choose another name.".to_string());
+    }
+    std::fs::write(path, text).map_err(|e| format!("Failed to write {}: {e}", path.display()))
+}
+
+/// `save_as` is the first name in a "Save As" dialog.
+unsafe fn file_dialog(
+    owner: HWND,
+    title: &str,
+    filter: &[(&str, &str)],
+    save_as: Option<&str>,
 ) -> Result<Option<PathBuf>, String> {
     type GetOpenFileNameFn = unsafe extern "system" fn(*mut OPENFILENAMEW) -> i32;
 
@@ -457,8 +495,12 @@ unsafe fn pick_file(
     if module.is_null() {
         return Err("Could not load comdlg32.dll".to_string());
     }
-    let Some(proc) = GetProcAddress(module, c"GetOpenFileNameW".as_ptr().cast()) else {
-        return Err("GetOpenFileNameW is not available".to_string());
+    let name = match save_as {
+        Some(_) => c"GetSaveFileNameW",
+        None => c"GetOpenFileNameW",
+    };
+    let Some(proc) = GetProcAddress(module, name.as_ptr().cast()) else {
+        return Err("The file dialog is not available".to_string());
     };
     let get_open_file_name = std::mem::transmute::<RawProc, GetOpenFileNameFn>(proc);
 
@@ -469,7 +511,9 @@ unsafe fn pick_file(
     }
     filter_wide.push(0);
     let title = to_wide(title);
-    let mut buffer = vec![0u16; 32 * 1024];
+    let extension = to_wide("toml");
+    let mut buffer: Vec<u16> = save_as.unwrap_or_default().encode_utf16().collect();
+    buffer.resize(32 * 1024, 0);
 
     let mut ofn: OPENFILENAMEW = std::mem::zeroed();
     ofn.lStructSize = size_of::<OPENFILENAMEW>() as u32;
@@ -478,8 +522,13 @@ unsafe fn pick_file(
     ofn.lpstrFile = buffer.as_mut_ptr();
     ofn.nMaxFile = buffer.len() as u32;
     ofn.lpstrTitle = title.as_ptr();
-    ofn.Flags =
-        OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY | OFN_NOCHANGEDIR;
+    ofn.Flags = OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY | OFN_NOCHANGEDIR;
+    if save_as.is_some() {
+        ofn.Flags |= OFN_OVERWRITEPROMPT;
+        ofn.lpstrDefExt = extension.as_ptr();
+    } else {
+        ofn.Flags |= OFN_FILEMUSTEXIST;
+    }
     if get_open_file_name(&mut ofn) == 0 {
         return Ok(None);
     }
@@ -506,11 +555,7 @@ fn read_rule_pack(path: &Path) -> Result<String, String> {
 }
 
 pub unsafe fn import_rule_pack(state: &WindowState) {
-    let filter = [
-        ("Rule packs (*.toml)", "*.toml"),
-        ("All files (*.*)", "*.*"),
-    ];
-    let path = match pick_file(state.hwnd.get(), "Import Rules", &filter) {
+    let path = match pick_file(state.hwnd.get(), "Import Rules", &RULE_FILES) {
         Ok(Some(path)) => path,
         Ok(None) => return,
         Err(e) => return state.log(&e),
@@ -536,8 +581,8 @@ pub unsafe fn create_personal_rule(state: &WindowState, folder: &Path) {
     const INSPECT_LIMIT: Duration = Duration::from_millis(1500);
     let draft = load_rules_layered_all(state.exe_dir.as_deref(), &state.state_dir)
         .and_then(|rules| draft_personal_rule(folder, &rules, &state.ctx))
-        .and_then(|rule| Ok((rule.id.clone(), rule_pack_toml(vec![rule])?)));
-    let (id, pack) = match draft {
+        .and_then(|rule| rule_pack_toml(vec![rule]));
+    let pack = match draft {
         Ok(draft) => draft,
         Err(e) => {
             state.log(&format!("The folder was not added. {e}."));
@@ -581,7 +626,7 @@ pub unsafe fn create_personal_rule(state: &WindowState, folder: &Path) {
                 Ok(path) => {
                     d.enable(IDD_SAVE_RULE, false);
                     let text = format!(
-                        "Rule \"{id}\" is saved in {}. Click Scan to see the folder in the list. Nothing was deleted.",
+                        "The rule is saved in {}. wgd scans again when you close this window, and then the list shows the folder. Nothing was deleted.",
                         path.display()
                     );
                     state.log(&text);
@@ -630,6 +675,27 @@ pub unsafe fn audit_embedded_rules(state: &WindowState) {
     );
 }
 
+/// Shows a longer text with a Close button.
+pub(super) unsafe fn show_text(state: &WindowState, title: &str, header: &str, body: &str) {
+    let dialog = Dialog {
+        state,
+        title: title.to_string(),
+        size: (720, 480),
+        has_combo: false,
+        check_box: None,
+        body: Body::Text,
+        buttons: Vec::new(),
+        on_init: Box::new(|d| {
+            d.set_header(header);
+            d.set_body(body);
+        }),
+        on_command: Box::new(|_, _| {}),
+        hwnd: Cell::new(null_mut()),
+        body_frame: Cell::default(),
+    };
+    dialog.run();
+}
+
 pub(super) unsafe fn show_audit(
     state: &WindowState,
     source: &str,
@@ -673,11 +739,26 @@ pub(super) unsafe fn show_audit(
             d.enable(IDD_INSTALL, installable);
         }),
         on_command: Box::new(move |d, _| {
-            match install_rule_pack(&state.state_dir, &pack, &state.ctx) {
+            let store = state.rule_store();
+            let known = match rules_that_exist(&store, &pack) {
+                Ok(known) => known,
+                Err(e) => return d.warn(&e),
+            };
+            let mut keep = HashSet::new();
+            if !known.is_empty() {
+                let text = replace_question(&known);
+                let (yes, no) = ("Replace", "Keep my rules");
+                match state.ask("Replace these rules?", &text, Tone::Warning, yes, no) {
+                    Answer::Accepted => {}
+                    Answer::Declined => keep = known.into_iter().map(|(id, _)| id).collect(),
+                    Answer::Dismissed | Answer::Other => return,
+                }
+            }
+            match store.install_pack(&pack, &state.ctx, |rule| !keep.contains(&rule.id)) {
                 Ok(path) => {
                     d.enable(IDD_INSTALL, false);
                     let text = format!(
-                        "The rules are saved in {}. Click Scan to use them.",
+                        "The rules are saved in {}. wgd scans again when you close the open windows.",
                         path.display()
                     );
                     state.log(&text);
@@ -690,6 +771,32 @@ pub(super) unsafe fn show_audit(
         body_frame: Cell::default(),
     };
     dialog.run();
+}
+
+/// Id and name of the rules in the pack that wgd has already. Rules that would stay the same do not
+/// count.
+fn rules_that_exist(store: &RuleStore, pack: &str) -> Result<Vec<(String, String)>, String> {
+    let current = store.load()?;
+    let differs = |rule: &Rule| {
+        let old = current.iter().find(|e| e.rule.id == rule.id);
+        old.is_some_and(|old| old.rule != *rule)
+    };
+    let rules = parse_rules_toml(pack)?.into_iter();
+    Ok(rules.filter(differs).map(|r| (r.id, r.name)).collect())
+}
+
+fn replace_question(known: &[(String, String)]) -> String {
+    const MAX_NAMES: usize = 8;
+    let mut text =
+        "wgd already has these rules, and the file has another version of them:\n".to_string();
+    for (_, name) in known.iter().take(MAX_NAMES) {
+        text.push_str(&format!("\n- {name}"));
+    }
+    if known.len() > MAX_NAMES {
+        text.push_str(&format!("\n(+{} more)", known.len() - MAX_NAMES));
+    }
+    text.push_str("\n\nReplace them, or keep yours and add only the new rules?");
+    text
 }
 
 fn audit_summary(source: &str, report: &RuleAuditReport) -> String {
@@ -891,7 +998,7 @@ unsafe fn refresh_project_dialog(dialog: &Dialog) {
     dialog.enable(IDD_REMOVE, !folders.is_empty());
 }
 
-unsafe fn pick_folder(owner: HWND, title: &str) -> Option<PathBuf> {
+pub(super) unsafe fn pick_folder(owner: HWND, title: &str) -> Option<PathBuf> {
     let com = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
     let title = to_wide(title);
     let mut info: BROWSEINFOW = std::mem::zeroed();

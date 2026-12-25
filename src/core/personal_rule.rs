@@ -36,14 +36,7 @@ pub fn draft_personal_rule(
         ));
     }
 
-    let base = format!("my-{}", slug(&norm));
-    let id = (1..)
-        .map(|n| match n {
-            1 => base.clone(),
-            n => format!("{base}-{n}"),
-        })
-        .find(|id| existing.iter().all(|rule| rule.id != *id))
-        .unwrap_or(base);
+    let id = new_rule_id(&norm, existing.iter().map(|rule| rule.id.as_str()));
     Ok(Rule {
         id,
         name: format!("My Folder: {}", folder.display()),
@@ -62,6 +55,21 @@ pub fn draft_personal_rule(
         shared_files: false,
         enabled: true,
     })
+}
+
+/// An `id` for a new rule. It stays the same when the user changes the name later.
+pub fn new_rule_id<'a>(text: &str, taken: impl Iterator<Item = &'a str> + Clone) -> String {
+    let slug = slug(&text.to_ascii_lowercase());
+    let base = if slug.is_empty() {
+        "my-rule".to_string()
+    } else {
+        format!("my-{}", slug.strip_prefix("my-").unwrap_or(&slug))
+    };
+    let numbered = (2..).map(|n| format!("{base}-{n}"));
+    std::iter::once(base.clone())
+        .chain(numbered)
+        .find(|id| taken.clone().all(|other| other != id))
+        .unwrap_or_default()
 }
 
 fn slug(text: &str) -> String {
@@ -109,6 +117,21 @@ impl FolderContent {
         .filter(|(count, _)| *count > 0)
         .map(|(count, text)| format!("{count} {text}"))
         .collect()
+    }
+}
+
+impl FolderContent {
+    pub fn add(&mut self, other: Self) {
+        self.files += other.files;
+        self.programs += other.programs;
+        self.media += other.media;
+        self.documents += other.documents;
+        self.databases += other.databases;
+        self.disks += other.disks;
+        self.saves += other.saves;
+        self.projects += other.projects;
+        self.example = self.example.take().or(other.example);
+        self.partial |= other.partial;
     }
 }
 

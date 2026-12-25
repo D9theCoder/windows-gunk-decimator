@@ -25,7 +25,7 @@ service_hook = []
 resolver = "glob_path"
 min_age_hours = 24
 summary = "Left behind by Windows and apps. Older than one day."
-notes = "Temporary files older than 24 hours, so that running installers keep theirs. Locked in-use files are skipped automatically."
+notes = "Temporary files older than 24 hours, so that running installers keep theirs. Folders of other rules, such as the AI coding agents, are not included. Locked in-use files are skipped automatically."
 
 [[rules]]
 id = "explorer-thumbcache"
@@ -492,7 +492,7 @@ notes = "Pre-compiled IntelliSense headers. Rebuilt automatically."
 id = "t3code-caches"
 name = "T3 Code Caches & Logs"
 tier = 1
-category = "IDE"
+category = "AI agents"
 targets = [
     "%USERPROFILE%\\.t3\\caches",
     "%USERPROFILE%\\.t3\\logs",
@@ -538,7 +538,7 @@ notes = "Keeps the newest / symlinked WSL runtime version and flags older siblin
 id = "antigravity-caches"
 name = "Antigravity Caches"
 tier = 1
-category = "IDE"
+category = "AI agents"
 targets = [
     "%APPDATA%\\Antigravity\\CachedData",
     "%APPDATA%\\Antigravity\\CachedExtensionVSIXs",
@@ -567,7 +567,7 @@ notes = "Antigravity IDE extension, bytecode, crashpad, browser profile Cache, a
 id = "claude-desktop-caches"
 name = "Claude Desktop Caches"
 tier = 1
-category = "AI"
+category = "AI agents"
 targets = [
     "%APPDATA%\\Claude\\Shared Dictionary\\cache",
     "%APPDATA%\\Claude\\Cache",
@@ -576,6 +576,7 @@ targets = [
     "%APPDATA%\\Claude\\Crashpad",
     "%LOCALAPPDATA%\\AnthropicClaude\\packages",
     "%LOCALAPPDATA%\\claude-updater",
+    "%LOCALAPPDATA%\\Claude\\logs",
 ]
 exclude = [
     "%USERPROFILE%\\.claude\\projects",
@@ -585,27 +586,264 @@ process_check = ["Claude.exe"]
 service_hook = []
 resolver = "glob_path"
 summary = "Copies of web content. Your chats stay."
-notes = "Claude Desktop web/GPU/dictionary caches only. .claude\\projects is hard-blocked."
+notes = "Claude Desktop web/GPU/dictionary caches and logs only. .claude\\projects is hard-blocked."
+
+# --- AI coding agents ---
+# Only temporary files, caches, and logs. One rule for each tool. A new tool needs only a new rule
+# here. A folder of these rules is not part of `windows-user-temp`, even if the rule is off.
 
 [[rules]]
-id = "hermes-caches"
-name = "Hermes Caches"
+id = "claude-code-temp"
+name = "Claude Code Temporary Files & Logs"
 tier = 1
-category = "AI"
+category = "AI agents"
 targets = [
-    "%USERPROFILE%\\.hermes\\cache",
-    "%USERPROFILE%\\.hermes\\.cache",
-    "%LOCALAPPDATA%\\Hermes\\Cache",
-    "%LOCALAPPDATA%\\hermes\\cache",
-    "%LOCALAPPDATA%\\hermes\\hermes-agent\\.cache",
+    "%TEMP%\\claude",
+    "%USERPROFILE%\\.claude\\debug",
+    "%USERPROFILE%\\.claude\\logs",
+    "%USERPROFILE%\\.claude\\statsig",
+    "%LOCALAPPDATA%\\claude-cli-nodejs\\Cache",
 ]
 exclude = []
 requires_admin = false
 process_check = []
 service_hook = []
 resolver = "glob_path"
-summary = "Temporary files of Hermes. Your settings stay."
-notes = "Hermes agent temporary and HTTP caches only. config.yaml and SOUL.md are hard-blocked."
+min_age_hours = 24
+summary = "Older than one day. Your chats and settings stay."
+notes = "Temporary files, debug logs, and MCP server logs older than 24 hours. Open sessions keep theirs."
+
+[[rules]]
+id = "codex-temp"
+name = "Codex Temporary Files & Logs"
+tier = 1
+category = "AI agents"
+targets = [
+    "%USERPROFILE%\\.codex\\log",
+    "%USERPROFILE%\\.codex\\.sandbox\\sandbox.*.log",
+    "%TEMP%\\hook_outputs",
+    "%TEMP%\\codex-clipboard-*",
+    "%TEMP%\\codex-plugin-metrics-*",
+]
+exclude = []
+requires_admin = false
+process_check = []
+service_hook = []
+resolver = "glob_path"
+min_age_hours = 24
+summary = "Older than one day. Your chats and settings stay."
+notes = "Codex logs, sandbox logs, saved hook output, and pasted images older than 24 hours."
+
+[[rules]]
+id = "gemini-cli-temp"
+name = "Gemini CLI Temporary Files"
+tier = 1
+category = "AI agents"
+targets = [
+    "%USERPROFILE%\\.gemini\\tmp\\error-reports",
+    "%TEMP%\\gemini-cli-*",
+    "%TEMP%\\gemini-shell-*",
+    "%TEMP%\\gemini-edit-*",
+    "%TEMP%\\gemini-skill-*",
+    "%TEMP%\\gemini-extension*",
+    "%TEMP%\\gemini-heap-*",
+]
+exclude = []
+requires_admin = false
+process_check = []
+service_hook = []
+resolver = "glob_path"
+min_age_hours = 24
+summary = "Older than one day. Your chats and settings stay."
+notes = "Temporary folders and error reports older than 24 hours. The rest of .gemini\\tmp holds chats and is hard-blocked."
+
+[[rules]]
+id = "qwen-code-temp"
+name = "Qwen Code Temporary Files & Logs"
+tier = 1
+category = "AI agents"
+targets = [
+    "%USERPROFILE%\\.qwen\\debug",
+    "%TEMP%\\qwen-edit-*",
+    "%TEMP%\\qwen-plan-*",
+    "%TEMP%\\qwen-voice-*",
+    "%TEMP%\\qwen-mermaid-*",
+    "%TEMP%\\qwen-extension*",
+    "%TEMP%\\qwen-managed-*",
+    "%TEMP%\\qwen-validated-read-*",
+]
+exclude = []
+requires_admin = false
+process_check = []
+service_hook = []
+resolver = "glob_path"
+min_age_hours = 24
+summary = "Older than one day. Your chats and settings stay."
+notes = "Debug logs and temporary folders older than 24 hours."
+
+[[rules]]
+id = "copilot-cli-logs"
+name = "GitHub Copilot CLI Logs"
+tier = 1
+category = "AI agents"
+targets = [
+    "%USERPROFILE%\\.copilot\\logs",
+]
+exclude = []
+requires_admin = false
+process_check = []
+service_hook = []
+resolver = "glob_path"
+min_age_hours = 24
+summary = "Old activity logs. Your chats stay."
+notes = "Log files older than 24 hours. session-state and the session database are hard-blocked."
+
+[[rules]]
+id = "pi-temp"
+name = "Pi Temporary Files & Logs"
+tier = 1
+category = "AI agents"
+targets = [
+    "%TEMP%\\pi-bash-*",
+    "%TEMP%\\pi-powershell-*",
+    "%TEMP%\\pi-mcp-*",
+    "%TEMP%\\pi-codemode-*",
+    "%USERPROFILE%\\.pi\\agent\\pi-debug.log",
+]
+exclude = []
+requires_admin = false
+process_check = []
+service_hook = []
+resolver = "glob_path"
+min_age_hours = 24
+summary = "Older than one day. Your chats and settings stay."
+notes = "Saved command output and the debug log, older than 24 hours."
+
+[[rules]]
+id = "cline-temp"
+name = "Cline Temporary Files & Logs"
+tier = 1
+category = "AI agents"
+targets = [
+    "%USERPROFILE%\\.cline\\data\\logs",
+    "%TEMP%\\cline-command-*",
+    "%TEMP%\\cline-clipboard-*",
+]
+exclude = []
+requires_admin = false
+process_check = []
+service_hook = []
+resolver = "glob_path"
+min_age_hours = 24
+summary = "Older than one day. Your chats and settings stay."
+notes = "Cline logs and temporary files older than 24 hours. The cache folder of Cline holds the input history, so it is not a target."
+
+[[rules]]
+id = "goose-caches"
+name = "Goose Caches & Logs"
+tier = 1
+category = "AI agents"
+targets = [
+    "%LOCALAPPDATA%\\Block\\goose\\cache",
+    "%APPDATA%\\Block\\goose\\data\\logs",
+]
+exclude = []
+requires_admin = false
+process_check = ["goose.exe"]
+service_hook = []
+resolver = "glob_path"
+min_age_hours = 24
+summary = "Older than one day. Your chats and settings stay."
+notes = "Goose caches and logs older than 24 hours."
+
+[[rules]]
+id = "crush-cache"
+name = "Crush Cache"
+tier = 1
+category = "AI agents"
+targets = [
+    "%LOCALAPPDATA%\\crush\\cache",
+    "%TEMP%\\crush-clean-*",
+]
+exclude = []
+requires_admin = false
+process_check = ["crush.exe"]
+service_hook = []
+resolver = "glob_path"
+min_age_hours = 24
+summary = "Older than one day. Your chats and settings stay."
+notes = "Crush cache and server logs older than 24 hours."
+
+[[rules]]
+id = "aider-cache"
+name = "Aider Cache"
+tier = 1
+category = "AI agents"
+targets = [
+    "%USERPROFILE%\\.aider\\caches",
+]
+exclude = []
+requires_admin = false
+process_check = []
+service_hook = []
+resolver = "glob_path"
+summary = "Downloaded lists and help. Your chats stay."
+notes = "Model price lists, the help index, and the version check. Aider downloads them again."
+
+[[rules]]
+id = "cursor-caches"
+name = "Cursor Caches & Logs"
+tier = 1
+category = "AI agents"
+targets = [
+    "%APPDATA%\\Cursor\\CachedData",
+    "%APPDATA%\\Cursor\\CachedExtensionVSIXs",
+    "%APPDATA%\\Cursor\\Cache",
+    "%APPDATA%\\Cursor\\Code Cache",
+    "%APPDATA%\\Cursor\\GPUCache",
+    "%APPDATA%\\Cursor\\Crashpad",
+    "%APPDATA%\\Cursor\\logs",
+]
+exclude = []
+requires_admin = false
+process_check = ["Cursor.exe"]
+service_hook = []
+resolver = "glob_path"
+summary = "Temporary files. Your chats, projects, and settings stay."
+notes = "Caches, crash reports, and logs of the Cursor editor."
+
+[[rules]]
+id = "hermes-caches"
+name = "Hermes Caches & Logs"
+tier = 1
+category = "AI agents"
+targets = [
+    "%USERPROFILE%\\.hermes\\cache",
+    "%USERPROFILE%\\.hermes\\.cache",
+    "%USERPROFILE%\\.hermes\\logs",
+    "%LOCALAPPDATA%\\hermes\\cache",
+    "%LOCALAPPDATA%\\hermes\\logs",
+    "%LOCALAPPDATA%\\hermes\\hermes-agent\\.cache",
+]
+exclude = [
+    "%USERPROFILE%\\.hermes\\cache\\images",
+    "%USERPROFILE%\\.hermes\\cache\\audio",
+    "%USERPROFILE%\\.hermes\\cache\\videos",
+    "%USERPROFILE%\\.hermes\\cache\\documents",
+    "%USERPROFILE%\\.hermes\\cache\\delegation",
+    "%LOCALAPPDATA%\\hermes\\cache\\images",
+    "%LOCALAPPDATA%\\hermes\\cache\\audio",
+    "%LOCALAPPDATA%\\hermes\\cache\\videos",
+    "%LOCALAPPDATA%\\hermes\\cache\\documents",
+    "%LOCALAPPDATA%\\hermes\\cache\\delegation",
+]
+requires_admin = false
+process_check = []
+service_hook = []
+resolver = "glob_path"
+min_age_hours = 24
+summary = "Temporary files of Hermes. Your chats and settings stay."
+notes = "Hermes caches, scratch files, and logs older than 24 hours. Files from chats (images, audio, videos, documents, delegation) are kept."
 
 [[rules]]
 id = "gather-caches"
@@ -665,23 +903,6 @@ service_hook = []
 resolver = "glob_path"
 summary = "Copies of web content. Your library stays."
 notes = "Web cache only. The library and attachments are untouched."
-
-[[rules]]
-id = "ai-tool-logs"
-name = "Claude Desktop & OpenCode Logs"
-tier = 1
-category = "Apps"
-targets = [
-    "%LOCALAPPDATA%\\Claude\\logs",
-    "%USERPROFILE%\\.local\\share\\opencode\\log",
-]
-exclude = []
-requires_admin = false
-process_check = ["claude.exe", "opencode.exe"]
-service_hook = []
-resolver = "glob_path"
-summary = "Old activity logs. Your chats stay."
-notes = "Log files only. Chats and sessions are untouched."
 
 [[rules]]
 id = "misc-app-caches"
@@ -1402,38 +1623,46 @@ notes = "Offline downloaded tracks and streaming audio cache. Spotify will re-do
 
 [[rules]]
 id = "kiro-cli-cache"
-name = "Kiro CLI Data & Cache"
-tier = 2
-category = "Dev"
+name = "Kiro CLI Logs"
+tier = 1
+category = "AI agents"
 targets = [
-    "%LOCALAPPDATA%\\Kiro-Cli",
-    "%USERPROFILE%\\.kiro\\cache",
+    "%TEMP%\\kiro-log",
 ]
 exclude = []
 requires_admin = false
-process_check = ["kiro.exe"]
+process_check = []
 service_hook = []
 resolver = "glob_path"
-summary = "Downloaded files of the Kiro command line tool."
-notes = "Kiro CLI cached assets and runtimes."
+min_age_hours = 24
+summary = "Old activity logs. Your chats stay."
+notes = "Kiro CLI log files older than 24 hours. The data folder of Kiro CLI holds chats and logins, so it is not a target."
 
 [[rules]]
 id = "opencode-cache"
-name = "Opencode Cache"
+name = "OpenCode Cache & Logs"
 tier = 2
-category = "Dev"
+category = "AI agents"
 targets = [
     "%LOCALAPPDATA%\\opencode\\cache",
     "%USERPROFILE%\\.cache\\opencode",
     "%USERPROFILE%\\.opencode\\cache",
+    "%USERPROFILE%\\.local\\share\\opencode\\log",
+    "%TEMP%\\opencode",
+    "%TEMP%\\opencode-untracked-*",
 ]
-exclude = []
+exclude = [
+    "%USERPROFILE%\\.cache\\opencode\\browser-exports",
+    "%TEMP%\\opencode\\images",
+    "%TEMP%\\opencode\\videos",
+]
 requires_admin = false
 process_check = ["opencode.exe"]
 service_hook = []
 resolver = "glob_path"
-summary = "Downloaded files of Opencode."
-notes = "Opencode cached assets and runtime files."
+min_age_hours = 24
+summary = "Downloaded files and old logs. Your chats stay."
+notes = "OpenCode cache, logs, and temporary files older than 24 hours. Generated images and videos and browser exports are kept."
 
 [[rules]]
 id = "android-emulator"

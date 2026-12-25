@@ -32,6 +32,7 @@ use windows_sys::Win32::System::Threading::{
 use crate::core::blocklist::{normalize_for_match, HardBlocklist};
 use crate::core::diagnostics::find_locking_processes;
 use crate::core::recycle::{Recycled, Refusal, Trash};
+use crate::core::rules::wildcard_match_ci;
 
 pub const MAX_ERROR_SAMPLES: usize = 25;
 
@@ -87,6 +88,9 @@ pub struct ScanStats {
     /// Files with more than one hard link. They are in `bytes` too. Empty without
     /// [`WalkLimits::count_links`].
     pub linked: Vec<LinkedFile>,
+    /// Files that the minimum age keeps. They are not in `bytes` and `files`.
+    pub too_new_bytes: u64,
+    pub too_new_files: u64,
 }
 
 /// Its space is free only after the deletion of all its links.
@@ -106,6 +110,8 @@ impl ScanStats {
         self.skipped_blocked = self.skipped_blocked.saturating_add(other.skipped_blocked);
         self.timed_out |= other.timed_out;
         self.linked.extend(other.linked);
+        self.too_new_bytes = self.too_new_bytes.saturating_add(other.too_new_bytes);
+        self.too_new_files = self.too_new_files.saturating_add(other.too_new_files);
     }
 }
 
@@ -230,9 +236,26 @@ fn is_excluded(path: &Path, excludes: &[String]) -> bool {
         return false;
     }
     let norm = normalize_for_match(path);
-    excludes.iter().any(|ex| {
-        norm == *ex
-            || (norm.len() > ex.len() && norm.starts_with(ex) && norm.as_bytes()[ex.len()] == b'\\')
+    excludes.iter().any(|ex| exclude_covers(ex, &norm))
+}
+
+/// True if `norm` is the excluded path or inside it. `exclude` can have `*` and `?`, each for a part
+/// of one folder name, so that it also covers files that did not exist during the scan.
+pub fn exclude_covers(exclude: &str, norm: &str) -> bool {
+    let Some(first) = exclude.find(['*', '?']) else {
+        return norm
+            .strip_prefix(exclude)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('\\'));
+    };
+    // The cheap check first, because this runs for each file.
+    if !norm.starts_with(&exclude[..first]) {
+        return false;
+    }
+    let mut segments = norm.split('\\');
+    exclude.split('\\').all(|pattern| {
+        segments
+            .next()
+            .is_some_and(|s| wildcard_match_ci(pattern, s))
     })
 }
 
@@ -828,7 +851,12 @@ pub fn measure_path_with(
                     ..Default::default()
                 }
             }
-            _ => ScanStats::default(),
+            Some(d) => ScanStats {
+                too_new_bytes: ((d.nFileSizeHigh as u64) << 32) | (d.nFileSizeLow as u64),
+                too_new_files: 1,
+                ..Default::default()
+            },
+            None => ScanStats::default(),
         };
     }
 
@@ -933,6 +961,9 @@ fn measure_dir_inner(
             if limits.count_links && entry.size > 0 {
                 files.push((entry.path, entry.size));
             }
+        } else {
+            stats.too_new_bytes = stats.too_new_bytes.saturating_add(entry.size);
+            stats.too_new_files += 1;
         }
     }
     stats.linked = linked_files(files);

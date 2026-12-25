@@ -58,11 +58,14 @@ notes = "The app downloads the models again (about 700 MB)."
 ```
 
 - Start each `id` with `my-`, and make sure that it is new. A rule with an existing `id` replaces the
-  full existing rule.
+  full existing rule. For a small change to a built-in rule, tell the user to use
+  **Tools > My Rules** instead of a pack.
 - Use `tier = 2`, which is not checked by default. Use `tier = 1` only if the user asks for it and the
   data comes back without a cost.
 - Write a real `%` in a folder name as `%%`.
 - Set `process_check` to the programs that use the folder.
+- Set `min_age_hours = 24` for temporary folders, because installers and open sessions can still need
+  the files.
 - Say in `notes` what the user loses.
 - If the Hard Blocklist refuses a target, the target is wrong. Do not work around it.
 
@@ -77,9 +80,10 @@ notes = "The app downloads the models again (about 700 MB)."
 Report each rule with its folder, size, owner, and what the user loses. Also list the large folders
 that you rejected, and why. Then tell the user how to use the pack:
 
-1. **File > Import Rules...** installs it in `wgd-rules.toml`. Install it yourself only if
+1. **File > Import Rules...** shows the check and installs it in `wgd-rules.toml`. Install it yourself only if
    the user asks.
 2. **Scan** shows the new rules. They stay unchecked until the user selects them.
 
 For one folder that the user already knows, the app can do this without a file: right-click a large
-folder in the list or a box in the Disk map, or use **File > Add My Own Folder...**.
+folder in the list or a box in the Disk map, or use **File > Add My Own Folder...**. **Tools > My Rules**
+has the full editor, with a **Test** button that only reads.

@@ -754,12 +754,15 @@ pub unsafe fn install_row_images(listview: HWND, dpi: u32) {
     }
 }
 
-const FILTER_HINT: &str = "Search by name or folder";
+struct FilterStyle {
+    style: HeaderStyle,
+    hint: &'static str,
+}
 
 /// Gives the filter box a frame, an icon, and a hint. The standard cue banner is almost unreadable
 /// in dark mode, and an EDIT control always writes at the top of its client area.
-pub unsafe fn install_filter_style(edit: HWND, style: HeaderStyle) {
-    let data = Box::into_raw(Box::new(style)) as usize;
+pub unsafe fn install_filter_style(edit: HWND, style: HeaderStyle, hint: &'static str) {
+    let data = Box::into_raw(Box::new(FilterStyle { style, hint })) as usize;
     SetWindowSubclass(edit, Some(filter_subclass), 1, data);
 }
 
@@ -817,8 +820,9 @@ unsafe extern "system" fn filter_subclass(
     id: usize,
     data: usize,
 ) -> LRESULT {
-    let style = data as *mut HeaderStyle;
-    let (gfx, theme) = (&*(*style).gfx, &*(*style).theme);
+    let data = data as *mut FilterStyle;
+    let FilterStyle { style, hint } = &*data;
+    let (gfx, theme) = (&*style.gfx, &*style.theme);
     match msg {
         // Both forms of `lparam` start with the window rectangle.
         WM_NCCALCSIZE => {
@@ -841,7 +845,7 @@ unsafe extern "system" fn filter_subclass(
         SendMessageW(hwnd, EM_GETRECT, 0, &mut rc as *mut _ as LPARAM);
         let hdc = GetDC(hwnd);
         let old_font = SelectObject(hdc, SendMessageW(hwnd, WM_GETFONT, 0, 0) as HFONT);
-        let hint: Vec<u16> = FILTER_HINT.encode_utf16().collect();
+        let hint: Vec<u16> = hint.encode_utf16().collect();
         SetBkMode(hdc, TRANSPARENT as i32);
         SetTextColor(hdc, theme.palette().muted);
         let format = DT_LEFT | DT_END_ELLIPSIS | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX;
@@ -850,7 +854,7 @@ unsafe extern "system" fn filter_subclass(
         ReleaseDC(hwnd, hdc);
     } else if msg == WM_NCDESTROY {
         RemoveWindowSubclass(hwnd, Some(filter_subclass), id);
-        drop(Box::from_raw(style));
+        drop(Box::from_raw(data));
     }
     result
 }

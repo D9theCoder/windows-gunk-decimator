@@ -1,13 +1,27 @@
 # Example custom rule pack for windows-gunk-decimator (wgd)
 #
+# You do not need this file to change a rule: Tools > My Rules in wgd does the same with a form.
+#
 # 1. Copy this file and keep only the rules that you want.
 # 2. Check it (read-only):  wgd.exe --audit-rules my-rules.toml | Out-String
-# 3. Install it with File > Import & Audit Rule Pack..., or save it as `wgd-rules.toml`
+# 3. Install it with File > Import Rules..., or save it as `wgd-rules.toml`
 #    next to `wgd.exe`.
 #
 # How rules are merged:
 # - A rule with the `id` of an existing rule REPLACES that rule. Fields are not combined, so write
 #   every field that you still need. A rule with a new `id` is added.
+# - For a small change to a built-in rule, My Rules is better. It saves only the changed fields in
+#   another file, `wgd-overrides.toml`, so that later improvements of the rule still reach you:
+#
+#       [[overrides]]
+#       id = "windows-user-temp"
+#       enabled = true                  # optional
+#       min_age_hours = 72              # optional
+#       keep = ['%TEMP%\my-project']    # optional, only adds paths to keep
+#
+#   Do not copy an [[overrides]] table into a rule pack.
+# - If two rules cover the same folder, it belongs to the rule that names it more exactly. The
+#   other rule leaves it alone, also if the more exact rule is off.
 # - The Hard Blocklist always wins. No rule pack can turn it off.
 #
 # Fields:
@@ -25,7 +39,9 @@
 #                   build folders (node_modules, .venv, target, ...).
 #   summary         One short sentence for the list. Without it, the list shows the start of notes.
 #   notes           All details, as free text.
-#   min_age_hours   Keep files and folders newer than this many hours (default: 0).
+#   min_age_hours   Keep files and folders newer than this many hours (default: 0). The list shows
+#                   the size of the newer files too. Use 24 or more for temporary folders, because
+#                   installers and open sessions can still need them.
 #   shared_files    true if the files can be hard links in projects. The scan then counts only the
 #                   space that a cleanup returns (default: false).
 #   enabled         false removes the rule from the list (default: true).
@@ -102,6 +118,18 @@ tier = 2
 category = "Custom"
 targets = ['%LOCALAPPDATA%\ExampleApp\Cache']
 exclude = ['%LOCALAPPDATA%\ExampleApp\Cache\pinned']
+
+# Temporary files with a time limit, for example of an AI coding agent. With `category = "AI agents"`,
+# the rule is in the group "AI coding agents". Target only temporary files, caches, and logs, and
+# never the folder with the chats and settings.
+[[rules]]
+id = "custom-example-agent-temp"
+name = "ExampleAgent Temporary Files"
+tier = 1
+category = "AI agents"
+targets = ['%TEMP%\example-agent', '%USERPROFILE%\.example-agent\logs']
+min_age_hours = 24
+summary = "Temporary files and logs. Your chats stay."
 
 # `keep_newest`: the target is the PARENT folder of the version folders, for example
 # `versions\1.2.0` and `versions\1.3.0`. The newest version is kept, and so is a version that a

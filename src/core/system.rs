@@ -20,8 +20,10 @@ use windows_sys::Win32::System::Services::{
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 
 use crate::core::blocklist::normalize_str;
+use crate::core::choices::Choices;
 use crate::core::context::UserContext;
 use crate::core::engine::CleanupReport;
+use crate::core::rule_store::OVERRIDES_FILE;
 use crate::core::rules::EXTERNAL_RULES_FILE;
 
 /// Decodes `wsl.exe` command stdout which on Windows is often UTF-16LE (with or without BOM)
@@ -325,6 +327,8 @@ pub struct UiSettings {
     pub check_updates: bool,
     /// Unix time in seconds of the last automatic check, also if it failed.
     pub last_update_check: u64,
+    /// Items that the user selected or cleared.
+    pub choices: Choices,
 }
 
 impl Default for UiSettings {
@@ -342,6 +346,7 @@ impl Default for UiSettings {
             tutorial_offered: false,
             check_updates: true,
             last_update_check: 0,
+            choices: Choices::default(),
         }
     }
 }
@@ -365,7 +370,7 @@ impl UserState {
     /// write access to the folder of `wgd.exe` alone cannot decide: elevation changes it.
     pub fn resolve_state_dir(exe_dir: Option<&Path>, ctx: &UserContext) -> PathBuf {
         let has_state = |dir: &Path| {
-            [IGNORE_FILE, EXTERNAL_RULES_FILE]
+            [IGNORE_FILE, EXTERNAL_RULES_FILE, OVERRIDES_FILE]
                 .iter()
                 .any(|name| dir.join(name).is_file())
         };
