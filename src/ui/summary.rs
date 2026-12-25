@@ -404,6 +404,16 @@ impl Summary {
         self.outcome.set(outcome);
     }
 
+    /// The space of the recycled items is free now.
+    pub fn bin_is_empty(&self, freed: u64) {
+        let outcome = self.outcome.get();
+        self.set_outcome(outcome.map(|outcome| Outcome {
+            freed: outcome.freed.saturating_add(freed),
+            recycled: 0,
+            ..outcome
+        }));
+    }
+
     /// Starts the opening of the loupe after a scan.
     pub fn open_loupe(&self) {
         if animations_enabled() {

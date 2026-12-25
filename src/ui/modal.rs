@@ -25,11 +25,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     RegisterClassExW, SendMessageW, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
     ShowWindow, TranslateMessage, UpdateLayeredWindow, BS_PUSHBUTTON, CREATESTRUCTW, DC_HASDEFID,
     DLGC_BUTTON, DM_GETDEFID, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, GWLP_USERDATA, HWND_TOP,
-    IDCANCEL, IDC_ARROW, IDNO, IDYES, LWA_ALPHA, MSG, OBJID_CLIENT, SB_VERT, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, ULW_ALPHA, WM_APP, WM_CLOSE,
-    WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_ERASEBKGND,
-    WM_GETDLGCODE, WM_LBUTTONDOWN, WM_NCDESTROY, WM_NOTIFY, WM_SIZE, WNDCLASSEXW, WS_CHILD,
-    WS_CLIPCHILDREN, WS_EX_CONTROLPARENT, WS_EX_LAYERED, WS_TABSTOP, WS_VISIBLE,
+    IDCANCEL, IDC_ARROW, IDNO, IDRETRY, IDYES, LWA_ALPHA, MSG, OBJID_CLIENT, SB_VERT,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, ULW_ALPHA,
+    WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC,
+    WM_ERASEBKGND, WM_GETDLGCODE, WM_LBUTTONDOWN, WM_NCDESTROY, WM_NOTIFY, WM_SIZE, WNDCLASSEXW,
+    WS_CHILD, WS_CLIPCHILDREN, WS_EX_CONTROLPARENT, WS_EX_LAYERED, WS_TABSTOP, WS_VISIBLE,
 };
 
 use super::custom_draw::{self, icon, look, ButtonKind, HeaderStyle};
@@ -302,7 +302,7 @@ impl WindowState {
 
     /// Shows a message with one button.
     pub unsafe fn tell(&self, title: &str, text: &str, tone: Tone) {
-        self.prompt(title, text, tone, None, "Close");
+        self.prompt(title, text, tone, (None, None), "Close");
     }
 
     /// Asks a question. The focus starts on `decline`, so that Enter never starts an action.
@@ -314,7 +314,19 @@ impl WindowState {
         accept: &str,
         decline: &str,
     ) -> Answer {
-        self.prompt(title, text, tone, Some(accept), decline)
+        self.prompt(title, text, tone, (Some(accept), None), decline)
+    }
+
+    /// Like [`Self::ask`], with a second action.
+    pub unsafe fn ask_two(
+        &self,
+        title: &str,
+        text: &str,
+        tone: Tone,
+        (accept, other): (&str, &str),
+        decline: &str,
+    ) -> Answer {
+        self.prompt(title, text, tone, (Some(accept), Some(other)), decline)
     }
 
     unsafe fn prompt(
@@ -322,7 +334,7 @@ impl WindowState {
         title: &str,
         text: &str,
         tone: Tone,
-        accept: Option<&str>,
+        (accept, other): (Option<&str>, Option<&str>),
         decline: &str,
     ) -> Answer {
         register_class(PROMPT_CLASS, prompt_proc);
@@ -332,6 +344,7 @@ impl WindowState {
             text: text.replace("\r\n", "\n").replace('\n', "\r\n"),
             tone,
             accept,
+            other,
             decline,
             answer: Cell::new(Answer::Dismissed),
             hwnd: Cell::new(null_mut()),
@@ -551,17 +564,20 @@ pub enum Tone {
 pub enum Answer {
     Accepted,
     Declined,
+    /// The button between the other two.
+    Other,
     /// Closed with Escape, or together with the window.
     Dismissed,
 }
 
-/// A short message with one or two buttons.
+/// A short message with one to three buttons.
 struct Prompt<'a> {
     state: &'a WindowState,
     title: &'a str,
     text: String,
     tone: Tone,
     accept: Option<&'a str>,
+    other: Option<&'a str>,
     decline: &'a str,
     answer: Cell<Answer>,
     hwnd: Cell<HWND>,
@@ -598,6 +614,9 @@ impl Prompt<'_> {
         if let Some(accept) = self.accept {
             button(accept, IDYES);
         }
+        if let Some(other) = self.other {
+            button(other, IDRETRY);
+        }
         button(self.decline, IDNO);
     }
 
@@ -608,9 +627,28 @@ impl Prompt<'_> {
 
     unsafe fn wanted_size(&self, space: (i32, i32)) -> (i32, i32) {
         let long = self.text.len() > 320;
-        let width = self.px(if long { 560 } else { 440 }).min(space.0);
+        let buttons = self.buttons();
+        let widths = buttons.map(|(_, label)| self.button_width(label) + self.px(8));
+        let row = widths.sum::<i32>() + 2 * self.px(22);
+        let width = self.px(if long { 560 } else { 440 }).max(row).min(space.0);
         let text_h = self.text_height(width - 2 * self.px(22));
         (width, text_h + self.chrome())
+    }
+
+    /// From the right to the left.
+    fn buttons(&self) -> impl Iterator<Item = (i32, &str)> {
+        [
+            (IDNO, Some(self.decline)),
+            (IDRETRY, self.other),
+            (IDYES, self.accept),
+        ]
+        .into_iter()
+        .filter_map(|(id, label)| Some((id, label?)))
+    }
+
+    unsafe fn button_width(&self, label: &str) -> i32 {
+        let label = measure_text(self.state.font.get(), label, 0).0;
+        (label + self.px(40)).max(self.px(104))
     }
 
     unsafe fn text_height(&self, width: i32) -> i32 {
@@ -630,12 +668,8 @@ impl Prompt<'_> {
         show_scroll_bar(text, SB_VERT, self.text_height(inner_w) > text_h + 1);
         place(text, margin, top, inner_w, text_h);
         let mut right = rc.right - margin;
-        for (id, label) in [(IDNO, Some(self.decline)), (IDYES, self.accept)] {
-            let Some(label) = label else {
-                continue;
-            };
-            let label_w = measure_text(self.state.font.get(), label, 0).0;
-            let width = (label_w + self.px(40)).max(self.px(104));
+        for (id, label) in self.buttons() {
+            let width = self.button_width(label);
             right -= width;
             place(self.item(id), right, button_y, width, button_h);
             right -= self.px(8);
@@ -714,6 +748,7 @@ unsafe extern "system" fn prompt_proc(
             match (wparam & 0xFFFF) as i32 {
                 IDYES => prompt.close(Answer::Accepted),
                 IDNO => prompt.close(Answer::Declined),
+                IDRETRY => prompt.close(Answer::Other),
                 IDCANCEL => prompt.close(Answer::Dismissed),
                 _ => {}
             }

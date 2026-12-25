@@ -13,18 +13,21 @@ use crate::core::blocklist::{normalize_for_match, HardBlocklist};
 use crate::core::context::UserContext;
 use crate::core::diagnostics::{compute_drive_deltas, query_fixed_drives, DriveSpaceDelta};
 use crate::core::fs_win32::{
-    blocked_reason, delete_path_with, get_attributes, measure_path_with, recycle_path_with,
-    strip_extended_prefix, with_disk_threads, DeleteStats, LinkedFile, ScanStats, WalkLimits,
-    MAX_ERROR_SAMPLES,
+    blocked_reason, canonical_path, delete_path_with, exclude_covers, get_attributes,
+    measure_path_with, recycle_path_with, strip_extended_prefix, with_disk_threads, DeleteStats,
+    LinkedFile, ScanStats, WalkLimits, MAX_ERROR_SAMPLES,
 };
 use crate::core::opt_in::{delete_opt_in, find_opt_in_targets, OptInKind, OptInTarget};
 use crate::core::projects::{find_project_builds, project_root_problem, ProjectBuild};
-use crate::core::recycle::{RecycleBin, Recycled, Trash};
+use crate::core::recycle::{Bins, Recycled, Trash, WindowsBins};
 use crate::core::resolvers::{
     chromium_cache_dirs, discover_signatures, inspect_wsl_vhdx, is_chromium_profile_root,
     resolve_keep_newest, resolve_keep_newest_entries, WslDiskReport,
 };
-use crate::core::rules::{expand_env_and_globs, expand_exclude, ResolverKind, Rule};
+use crate::core::rule_check::plain_age;
+use crate::core::rules::{
+    expand_env_and_globs, expand_exclude, wildcard_match_ci, ResolverKind, Rule,
+};
 use crate::core::system::{list_running_processes, ServiceController, ServiceGuard, UserState};
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
 
@@ -67,12 +70,34 @@ pub struct ScanItem {
     pub shared_bytes: u64,
     #[serde(default)]
     pub min_age_hours: u32,
+    /// Files that stay now, because they are newer than `min_age_hours`. They are in no total.
+    #[serde(default)]
+    pub too_new_bytes: u64,
+    #[serde(default)]
+    pub too_new_files: u64,
     /// Set for personal data that is deleted only after its own confirmation.
     #[serde(default)]
     pub opt_in: Option<OptInKind>,
     /// For opt-in items: the app or the missing project of each entry in `paths`.
     #[serde(default)]
     pub opt_in_labels: Vec<String>,
+}
+
+impl ScanItem {
+    /// "80 MB can be cleaned, 2.6 GB is newer than 24 hours", or `None` if nothing is too new.
+    pub fn too_new_note(&self) -> Option<String> {
+        if self.too_new_files == 0 {
+            return None;
+        }
+        let clean = if self.bytes == 0 && self.files == 0 {
+            "Nothing can be cleaned now".to_string()
+        } else {
+            format!("{} can be cleaned", format_bytes(self.bytes))
+        };
+        let new = format_bytes(self.too_new_bytes);
+        let age = plain_age(self.min_age_hours);
+        Some(format!("{clean}, {new} is newer than {age}"))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -178,7 +203,7 @@ pub fn counted_twice<'a>(
     }
     let counts = |index: usize, norm: &str| {
         let excludes = &targets[index].3.excludes;
-        !excludes.iter().any(|ex| is_same_or_inside(norm, ex))
+        !excludes.iter().any(|ex| exclude_covers(ex, norm))
     };
     targets
         .iter()
@@ -249,6 +274,50 @@ struct ScanEnv<'a> {
     blocklist: HardBlocklist,
     running: HashSet<String>,
     cancel: &'a AtomicBool,
+    claims: Vec<Claim>,
+}
+
+/// A target of a rule, with its wildcards. See [`ScanEnv::claimed_inside`].
+struct Claim {
+    rule_id: String,
+    pattern: String,
+}
+
+/// Also for rules that are off: the user wants their files to stay.
+fn claims(ctx: &UserContext, rules: &[Rule]) -> Vec<Claim> {
+    let mut claims = Vec::new();
+    for rule in rules {
+        if !matches!(
+            rule.resolver,
+            ResolverKind::GlobPath | ResolverKind::KeepNewest
+        ) {
+            continue;
+        }
+        for target in &rule.targets {
+            // The rule itself reports a target that is not valid.
+            let Ok(expanded) = expand_exclude(target, ctx) else {
+                continue;
+            };
+            let mut add = |path: &Path| {
+                claims.push(Claim {
+                    rule_id: rule.id.clone(),
+                    pattern: normalize_for_match(path),
+                });
+            };
+            add(Path::new(&expanded));
+            // `%TEMP%` can be a short name or a link, and the scan uses the real location.
+            let wildcard = expanded.find(['*', '?']).unwrap_or(expanded.len());
+            let literal = match expanded[..wildcard].rfind('\\') {
+                Some(end) if wildcard < expanded.len() => end,
+                _ => expanded.len(),
+            };
+            let real = canonical_path(Path::new(&expanded[..literal]));
+            add(&real.join(expanded[literal..].trim_start_matches('\\')));
+        }
+    }
+    claims.sort_by(|a, b| (&a.pattern, &a.rule_id).cmp(&(&b.pattern, &b.rule_id)));
+    claims.dedup_by(|a, b| a.pattern == b.pattern && a.rule_id == b.rule_id);
+    claims
 }
 
 #[derive(Default)]
@@ -275,6 +344,38 @@ impl ScanEnv<'_> {
             }
         }
         Ok(excludes)
+    }
+
+    /// Targets of other rules inside `paths`. A folder belongs to the rule that names it most
+    /// exactly: a rule for a surrounding folder must not count or delete it, also if the user
+    /// cleared the row of that rule or turned the rule off.
+    fn claimed_inside(&self, rule: &Rule, paths: &[PathBuf]) -> Vec<String> {
+        let parents: Vec<String> = paths
+            .iter()
+            .flat_map(|p| {
+                [
+                    normalize_for_match(p),
+                    normalize_for_match(&canonical_path(p)),
+                ]
+            })
+            .collect();
+        let is_inside = |pattern: &str| {
+            parents.iter().any(|parent| {
+                let mut segments = pattern.split('\\');
+                parent
+                    .split('\\')
+                    .all(|s| segments.next().is_some_and(|p| wildcard_match_ci(p, s)))
+                    && segments.next().is_some()
+            })
+        };
+        let mut inside: Vec<String> = self
+            .claims
+            .iter()
+            .filter(|claim| claim.rule_id != rule.id && is_inside(&claim.pattern))
+            .map(|claim| claim.pattern.clone())
+            .collect();
+        inside.dedup();
+        inside
     }
 
     fn is_blocked(&self, path: &Path) -> bool {
@@ -435,6 +536,8 @@ impl ScanEnv<'_> {
             merged.skipped_blocked += item.skipped_blocked;
             merged.linked_bytes += item.linked_bytes;
             merged.shared_bytes += item.shared_bytes;
+            merged.too_new_bytes += item.too_new_bytes;
+            merged.too_new_files += item.too_new_files;
             merged.path_bytes.extend(item.path_bytes);
             merged.paths.extend(item.paths);
             merged.excludes.extend(item.excludes);
@@ -583,6 +686,8 @@ impl ScanEnv<'_> {
             linked_bytes: 0,
             shared_bytes: 0,
             min_age_hours: rule.min_age_hours,
+            too_new_bytes: 0,
+            too_new_files: 0,
             opt_in: None,
             opt_in_labels: Vec::new(),
         }
@@ -591,6 +696,7 @@ impl ScanEnv<'_> {
     fn measured_item(&self, mut item: ScanItem, rule: &Rule, paths: Vec<PathBuf>) -> ScanItem {
         item.excludes
             .extend(ignored_inside(&paths, self.ignore_list));
+        item.excludes.extend(self.claimed_inside(rule, &paths));
         let limits = WalkLimits {
             cancel: Some(self.cancel),
             newer_than: WalkLimits::min_age_cutoff(item.min_age_hours),
@@ -611,6 +717,8 @@ impl ScanEnv<'_> {
         item.files = total.files;
         item.dirs = total.dirs;
         item.skipped_blocked = total.skipped_blocked;
+        item.too_new_bytes = total.too_new_bytes;
+        item.too_new_files = total.too_new_files;
         self.finish_item(&mut item, rule);
         item
     }
@@ -622,6 +730,9 @@ impl ScanEnv<'_> {
             &item.running_processes,
             item.bytes,
         );
+        if item.bytes == 0 && item.too_new_files > 0 && item.status == "Empty" {
+            item.status = "Too new".to_string();
+        }
         item.checked_default = rule.tier == 1
             && !rule.requires_admin
             && item.running_processes.is_empty()
@@ -692,6 +803,8 @@ fn opt_in_item(
         linked_bytes: 0,
         shared_bytes: 0,
         min_age_hours: 0,
+        too_new_bytes: 0,
+        too_new_files: 0,
         opt_in: targets.first().map(|t| t.kind),
         opt_in_labels: targets.iter().map(|t| t.label.clone()).collect(),
         paths: targets.into_iter().map(|t| t.path).collect(),
@@ -722,6 +835,37 @@ pub fn scan_all(
     )
 }
 
+/// Finds and measures what one rule matches, also if it is off. Reads only. `rules` are all rules,
+/// because a more exact rule can own a part of the folders.
+pub fn test_rule(
+    ctx: &UserContext,
+    rule: &Rule,
+    rules: &[Rule],
+    ignore_list: &HashSet<String>,
+    cancel: &AtomicBool,
+) -> Result<Vec<ScanItem>, String> {
+    let env = ScanEnv {
+        ctx,
+        ignore_list,
+        blocklist: HardBlocklist::from_context(ctx),
+        running: list_running_processes(),
+        cancel,
+        claims: claims(ctx, rules),
+    };
+    let rule = Rule {
+        enabled: true,
+        ..rule.clone()
+    };
+    let outcome = with_disk_threads(|| match rule.resolver {
+        ResolverKind::SignatureDiscovery => env.discover(&rule, &mut ignore_list.clone()),
+        _ => env.evaluate(&rule),
+    });
+    match outcome.warning {
+        Some(warning) if outcome.items.is_empty() => Err(warning),
+        _ => Ok(outcome.items),
+    }
+}
+
 /// Scans the rules in parallel. `on_progress` gets the number of finished rules.
 pub fn scan_all_with(
     ctx: &UserContext,
@@ -737,6 +881,7 @@ pub fn scan_all_with(
         blocklist: HardBlocklist::from_context(ctx),
         running: list_running_processes(),
         cancel,
+        claims: claims(ctx, rules),
     };
     let project_rule = merge_project_rules(rules);
     let (discovery_rules, path_rules): (Vec<&Rule>, Vec<&Rule>) = rules
@@ -918,6 +1063,7 @@ pub fn clean_selected<C: ServiceController>(
         allow_wsl_opt_in,
         service_ctrl,
         log_dir,
+        &WindowsBins,
         &AtomicBool::new(false),
         on_progress,
     )
@@ -934,6 +1080,7 @@ pub fn clean_selected_with<C: ServiceController>(
     allow_wsl_opt_in: bool,
     service_ctrl: &C,
     log_dir: Option<&Path>,
+    bins: &dyn Bins,
     cancel: &AtomicBool,
     mut on_progress: impl FnMut(usize, usize, &str),
 ) -> CleanupReport {
@@ -949,7 +1096,7 @@ pub fn clean_selected_with<C: ServiceController>(
         query_fixed_drives()
     };
 
-    let trash = (!dry_run && selected.iter().any(|item| item.recycle)).then(RecycleBin::open);
+    let trash = (!dry_run && selected.iter().any(|item| item.recycle)).then(|| bins.open());
     let total = selected.len();
     let mut results = Vec::new();
     let mut total_bytes_freed = 0u64;
@@ -975,7 +1122,7 @@ pub fn clean_selected_with<C: ServiceController>(
 
         let mut agg = DeleteStats::default();
         let trash: Option<&dyn Trash> = match &trash {
-            Some(Ok(bin)) if item.recycle => Some(bin),
+            Some(Ok(bin)) if item.recycle => Some(bin.as_ref()),
             _ => None,
         };
 

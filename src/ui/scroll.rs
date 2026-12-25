@@ -261,6 +261,13 @@ pub unsafe fn thaw_later(target: HWND) {
     }
 }
 
+/// Updates the thin bars after `SetScrollInfo`, which sends no message.
+pub unsafe fn follow(target: HWND) {
+    if let Some(bars) = bars_of(target) {
+        sync_all(&bars.hwnds);
+    }
+}
+
 unsafe fn sync_all(bars: &[HWND; 2]) {
     for &hwnd in bars {
         if let Some(bar) = bar_of(hwnd) {

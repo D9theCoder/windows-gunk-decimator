@@ -2,6 +2,33 @@
 
 All important changes of `wgd`, newest first. The release page of a version shows its section from this file.
 
+## 1.2.0 (2026-12-25)
+
+You can now change every rule in the window. You no longer need to edit a TOML file.
+
+### New features
+
+- **Tools > My Rules** lists all rules with a search box and an on/off switch. For built-in rules, you can change the time limit and add folders to keep, and **Reset** brings the original back. Later improvements of a built-in rule still reach you.
+- The rule editor asks plain questions, checks the folders while you type, and shows with **Test** what a rule finds. You can create, copy, delete, import, and export rules.
+- Before an import, `wgd` shows the check of the file, and asks before it replaces a rule that you already have.
+- Items with a time limit show both amounts, for example "80 MB can be cleaned, 2.6 GB is newer than 24 hours". The JSON output has the new fields `too_new_bytes` and `too_new_files`.
+- The new group **AI coding agents** has one row for each tool on your PC, for example Claude Code, Codex, Antigravity, OpenCode, Pi, Gemini CLI, and Cursor. It holds only temporary files, caches, and logs.
+- `wgd` remembers what you select and clear, also after a restart. **Select > Reset to Default** forgets it.
+- **Never Scan This Rule** in the right-click menu turns off everything that one rule finds.
+- After a cleanup, **Empty Recycle Bin** can delete the complete bin of the drives that `wgd` used. It asks you first and shows the size.
+
+### Fixes
+
+- The rule for Kiro CLI could delete a folder that also holds its chats and sign-in. It now cleans only the log folder.
+- A long folder name in the **Disk map** no longer runs into the arrow of its field.
+- Cleanups that end in the same second have the correct order in the history.
+- The Hard Blocklist now also protects the sessions, settings, sign-ins, skills, and memory of many AI coding agents.
+
+### Other changes
+
+- If two rules cover the same folder, it belongs to the rule that names it more exactly. **Temporary Files** no longer includes the folders of other rules, also when those rules are off.
+- A build for `x86_64-pc-windows-gnu` now has the application manifest and the icon. Before, its controls had an old look.
+
 ## 1.1.0 (2026-12-23)
 
 The window is smoother, and parts of it no longer flash or leave copies behind.

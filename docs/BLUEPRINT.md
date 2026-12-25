@@ -63,7 +63,7 @@ Both `windows-sys` and `windows` are official crates from `microsoft/windows-rs`
 +-------------------------------------------------------------------+
 |                     Win32 Native GUI (src/ui)                     |
 |  Menu | Views | Summary | Filter | ListView | Folders | Disk map  |
-|  Dialogs: Rule Audit, Ignore List, History, WSL Shrinker, Update  |
+|  Dialogs: My Rules, Editor, Ignore List, History, WSL, Update     |
 |  (Posts commands to background std::thread; receives WM_APP msgs) |
 +---------------------------------+---------------------------------+
                                   |
@@ -71,7 +71,7 @@ Both `windows-sys` and `windows` are official crates from `microsoft/windows-rs`
 +-------------------------------------------------------------------+
 |                   Core Orchestrator (src/core)                    |
 |  1. UserContext (profile/env resolver; --user-profile aware)      |
-|  2. Rule Bank (embedded TOML + optional external wgd-rules.toml)  |
+|  2. Rule Bank (embedded + wgd-rules.toml + wgd-overrides.toml)    |
 |  3. Resolvers:                                                    |
 |     - GlobPathResolver (env + wildcard path expansion)            |
 |     - SignatureDiscovery (scoped depths 1-4 in AppData/Packages)  |
@@ -109,13 +109,16 @@ Both `windows-sys` and `windows` are official crates from `microsoft/windows-rs`
 | `src/core/blocklist.rs` | Hard Blocklist |
 | `src/core/context.rs` | User profile, environment paths, elevation state |
 | `src/core/rules.rs` | Rule schema, layered loading, merging, rule pack installation |
+| `src/core/rule_store.rs` | Reads and changes `wgd-rules.toml` and `wgd-overrides.toml` for My Rules: atomic writes with a `.bak` file, and no write to a file that is not valid |
+| `src/core/rule_check.rs` | Checks the input of the rule editor: Hard Blocklist, folder contents, time limit |
+| `src/core/choices.rs` | What the user selected or cleared, as differences from the default |
 | `src/core/resolvers.rs` | `keep_newest`, signature discovery, WSL disk report, Radar (Win32 and `$MFT`) |
 | `src/core/disk_map.rs` | Size tree of one folder for the Disk map, and the Radar results from it (Win32 and `$MFT`) |
 | `src/core/engine.rs` | Scan and cleanup orchestration |
 | `src/core/fs_win32.rs` | Directory enumeration, measurement, deletion |
 | `src/core/folder_index.rs` | Saves all folders of a Disk map and reads only the changed ones the next time. It gets the changes from the NTFS change journal with `FSCTL_READ_UNPRIVILEGED_USN_JOURNAL`, which needs no administrator rights |
 | `src/core/last_scan.rs` | Saves the last scan for the next start. Only for display: a cleanup needs a new scan |
-| `src/core/recycle.rs` | Moves tier 2 items to the Recycle Bin and back; the only code that uses `IFileOperation`. It checks the free space of the bin first |
+| `src/core/recycle.rs` | Moves tier 2 items to the Recycle Bin and back; the only code that uses `IFileOperation`. It checks the free space of the bin first. It also measures and empties the bins behind the `Bins` trait, which tests replace with a folder |
 | `src/core/system.rs` | Process list, `ServiceGuard`, ignore list, cleanup logs |
 | `src/core/wsl.rs` | Opt-in WSL cache cleanup behind the `WslExecutor` trait |
 | `src/core/wsl_disk.rs` | Compacts the disk of a registered WSL distro in place (`fstrim`, `wsl --shutdown`, `CompactVirtualDisk`); the only code that changes a `.vhdx` file |
@@ -133,13 +136,15 @@ Both `windows-sys` and `windows` are official crates from `microsoft/windows-rs`
 | `src/ui/summary.rs` | Header picture: what can be cleaned, drives, groups |
 | `src/ui/groups.rs` | Plain groups of the list instead of the categories of the rules, and what their check boxes do |
 | `src/ui/{map,treemap}.rs` | Disk map window and its layout |
+| `src/ui/rules_window.rs` | My Rules: the list with search and switches |
+| `src/ui/rule_editor.rs` | Rule editor: the form, live checks, and **Test** |
 | `src/ui/access.rs` | UI Automation elements for the boxes of the Disk map |
 | `src/ui/updater.rs` | Update notice, dialog, and installation |
 | `src/ui/modal.rs` | Dialogs inside the main window: dim layer, round card, and all questions and messages |
 | `src/ui/tour.rs` | Tutorial: a tour that marks each control and explains it. A test fails if a menu item has no explanation |
 | `src/ui/{scroll,dropdown}.rs` | Thin scroll bars over the native ones, and the look of combo boxes and list boxes |
 | `src/ui/{custom_draw,dialogs,tree,win}.rs` | Drawing of buttons and list rows, dialogs with one large body, folder panel, Win32 helpers |
-| `src/ui/tests.rs`, `tests/core_tests.rs` | UI tests (with and without Direct2D) and core tests on temporary fixtures |
+| `src/ui/tests.rs`, `tests/core_tests.rs`, `tests/rule_store_tests.rs`, `tests/rule_check_tests.rs`, `tests/scan_rules_tests.rs` | UI tests (with and without Direct2D) and core tests on temporary fixtures |
 | `tests/window_tests.rs` | Starts the real `wgd.exe` with a synthetic profile and reads it with UI Automation, as a screen reader does |
 | `rules/default_rules.toml` | Embedded rule bank |
 | `build.rs`, `app.manifest`, `wgd.rc`, `assets/wgd.ico` | Application manifest, icon, and the linker flag that loads DLLs only from the system folder |
@@ -155,7 +160,15 @@ Both `windows-sys` and `windows` are official crates from `microsoft/windows-rs`
 ### 4.1 Embedded Rule Bank + External Override
 
 Default rules are compiled into the binary via `include_str!("../../rules/default_rules.toml")`.
-If `wgd-rules.toml` exists next to `wgd.exe`, its rules are merged by `id` (override matching `id`, append new `id`, or disable via `enabled = false`). If that folder is not writable, the GUI installs imported packs into the state directory (`%LOCALAPPDATA%\wgd`), and rules there are applied last. External rules **cannot** bypass the Hard Blocklist. An override replaces the full rule; fields are not combined. See `packaging/example-rule-pack.toml` for a commented pack.
+If `wgd-rules.toml` exists next to `wgd.exe`, its rules are merged by `id` (override matching `id`, append new `id`, or disable via `enabled = false`). If that folder is not writable, the GUI installs imported packs into the state directory (`%LOCALAPPDATA%\wgd`), and rules there are applied last. External rules **cannot** bypass the Hard Blocklist. A rule there replaces the full rule; fields are not combined. See `packaging/example-rule-pack.toml` for a commented pack.
+
+My Rules saves changes to embedded rules in a separate file, `wgd-overrides.toml`. An entry holds the `id` and only the changed fields: `enabled`, `min_age_hours`, and `keep`. It is applied to the current embedded rule at each load, so later improvements of the rule still reach the user. `keep` is added to `exclude` and cannot remove one. A field with the same value as the embedded rule is dropped at the next save.
+
+Every change reads the files again first, so a change from another program stays. A file that is not valid is shown with its error and never overwritten. Writes go to a temporary file that replaces the old one, and the last version stays as `.bak`. A change raises a counter: results from older rules cannot be cleaned, and a new scan starts.
+
+**One owner for each folder:** if a `glob_path` or `keep_newest` rule names a folder inside the target of another rule, the other rule leaves that folder out in the scan and in the cleanup. This also applies if the more exact rule is off, or if its row is cleared. The engine has no special case for a tool: a new AI agent needs only a rule with `category = "AI agents"`.
+
+**Time limit:** the walk that measures a target also adds up the files that are too new (`too_new_bytes`, `too_new_files`). These amounts are never part of a total.
 
 ```toml
 [[rules]]
@@ -191,11 +204,14 @@ Stored next to the executable (or in `%LOCALAPPDATA%\wgd` if exe directory is no
 1. `wgd-ignore.json`: List of normalized folder paths the user chose to always skip.
 2. `wgd-log-YYYYMMDD-HHMMSS.json` & `.txt`: Cleanup execution report containing timestamp, admin status, dry-run flag, per-rule deleted paths, bytes freed, files deleted, locked/skipped counts, and error samples.
 
-3. `wgd-settings.json`: Theme, window size, sort order, project folders, and the update setting with the time of the last check.
+3. `wgd-settings.json`: Theme, window size, sort order, project folders, the remembered selection, and the update setting with the time of the last check.
 4. `wgd-last-scan.json`: The last complete scan. The window shows it at the start and scans again. All cleanups are locked until the new scan is complete.
 5. `wgd-map-<key>.cache`: The folders of a measured root with their NTFS ids, and the position in the change journal from before the measurement. `wgd` measures everything again if the journal does not go back so far, if the root or the volume is another one, or if the checksum is wrong. An elevated session does not use these files, because it can read more folders. Folders with files of 64 MB or more, and folders that could not be read, are always read again.
+6. `wgd-rules.toml` and `wgd-overrides.toml`: The rules of the user and the changes to embedded rules (section 4.1).
 
-The last two files are only for display and speed. No cleanup uses a path from them: every cleanup needs a new scan in the same session.
+**Remembered selection:** only choices that differ from the default are saved, with a key from the rule and the paths of the item, and a fingerprint of the folders and the tier of the rule. If the fingerprint changes, the choice is dropped. A remembered item to review is marked in the list and still needs the normal confirmation. Opt-in personal data is never remembered.
+
+The last scan and the map files are only for display and speed. No cleanup uses a path from them: every cleanup needs a new scan in the same session.
 
 ---
 
@@ -220,6 +236,7 @@ Enforced in `src/core/blocklist.rs` at **both** resolution time and right before
    - MSIX user-data store: `\Packages\*\LocalCache` (e.g., `WhatsAppDesktop`, `OpenAI.Codex`) — with one verified carve-out for `MSTeams_8wekyb3d8bbwe\LocalCache` whose cache rebuilds
    - `OneDrive\ListSync`
    - AI/dev/user state: `.claude\projects`, `.codex\sessions`, `.t3\userdata\state*`, `.t3\userdata\providers\antigravity`, `.cargo\bin`, `%USERPROFILE%\node_modules`, `hermes\config.yaml` & `SOUL.md`, `.minecraft`, `Saved Games`, `D:\Photos\scrapper`, `D:\Photos\p\scrapper\.gather`, `D:\backupsql`, thesis directories (`\thesis\`, `\tesis\`)
+   - AI coding agents: in the home folders of known agents, the folders and files with sessions, sign-ins, settings, skills, plugins, or memory, and the home folder itself
    - `.gather` & `AppData\Roaming\gather` root DB/config/offline.json (only explicit cache subdirectories are deletable)
 
 3. **`FilePattern`** (Blocks matching filenames or extensions anywhere):
@@ -240,6 +257,7 @@ Enforced in `src/core/blocklist.rs` at **both** resolution time and right before
    - `ERROR_SHARING_VIOLATION` (32), `ERROR_LOCK_VIOLATION` (33), `ERROR_ACCESS_DENIED` (5), etc. never abort a batch. Failures are counted (`skipped_locked`, `errors`) and bounded samples are logged.
    - **Shared files:** package managers link the files of their cache into projects. For rules with `shared_files = true` and for project build folders, the scan counts a file with several hard links once, and only if all links are inside the item. It opens each file of at least 256 KB, and the largest file of each folder. It opens the other files of a folder only if one of these has several links.
    - **Recycle Bin (tier 2):** the walk with excludes, minimum age, and Hard Blocklist runs first. A folder moves as one entry if all of it may go; otherwise its content moves entry by entry. If a file inside is open, Windows refuses the move and the entry stays complete. Windows permanently deletes an entry that is larger than the bin, without a question, so `recycle.rs` compares the size with the free space of the bin before each move. The cleanup log keeps the old and new place of each entry for the undo.
+   - **Empty Recycle Bin:** offered only after a real cleanup that moved something, for the drives of those items, and only if Windows reports the size of each bin. `wgd` measures again before the question, which names the drives, the full size, and the items of other apps. Afterwards it writes an entry to the history and turns off **Undo Last Cleanup** if its items are gone.
 4. **Elevation (`asInvoker` + UAC Relaunch + Profile Safety):**
    - Manifest sets `asInvoker` + Common Controls v6 + PerMonitorV2 DPI awareness.
    - Standard launch enables instant, friction-free read-only scanning and safe Tier 1 user-profile cleanup.
@@ -370,3 +388,9 @@ All phases are complete.
 - Direct2D and DirectWrite drawing with a GDI fallback.
 - Disk map: treemap of any drive or folder with cleanable and protected parts, keyboard control, and UI Automation.
 - Updater with SHA-256 check and automatic return to the old version.
+
+### Phase 6: Rules without TOML (Completed)
+- My Rules, the rule editor with live checks and a read-only test, and small overrides for embedded rules.
+- Never Scan This Rule, a remembered selection, and the amount that is too new.
+- One row for each AI coding agent, and one owner for each folder.
+- Empty Recycle Bin after a cleanup.

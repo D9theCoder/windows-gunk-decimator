@@ -1,4 +1,5 @@
 pub mod blocklist;
+pub mod choices;
 pub mod context;
 pub mod diagnostics;
 pub mod disk_map;
@@ -12,6 +13,8 @@ pub mod personal_rule;
 pub mod projects;
 pub mod recycle;
 pub mod resolvers;
+pub mod rule_check;
+pub mod rule_store;
 pub mod rules;
 pub mod system;
 pub mod update;

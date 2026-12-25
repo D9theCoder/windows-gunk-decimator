@@ -34,6 +34,9 @@ Start `wgd.exe` without options. At the first start, `wgd` offers a tour. You ca
 1. Click **Scan**. The result is a short list of groups, for example **Browsers** or **Games**. Click a group to see its items. **Safe** items (made again automatically) are selected. **Review** items are not selected. The next time, `wgd` shows the last result at once and scans again by itself. You can clean when the new scan is complete.
 2. Click **Preview cleanup** with **Preview only** on, and read the result at the top.
 3. Turn **Preview only** off and click **Clean selected**. Safe items are deleted directly. Review items go to the Recycle Bin, so their space is free when you empty the bin. **Tools > Undo Last Cleanup** puts them back.
+4. After a cleanup that used the Recycle Bin, you can click **Empty Recycle Bin** to get that space too. This deletes everything in the bin of the named drives, also items from other apps, and it cannot be undone. `wgd` asks first, and never empties the bin by itself.
+
+If a rule has a time limit, its item shows both amounts, for example "80 MB can be cleaned, 2.6 GB is newer than 24 hours". The newer part stays on the disk and is not in any total.
 
 The top of the window shows all drives at the same scale. The part of a drive that rules can clean opens into a second bar with one segment for each group. Green is safe and brass is to review. A solid color is selected, and a pale color is not selected. Click a segment to show only its group.
 
@@ -44,12 +47,14 @@ The top of the window shows all drives at the same scale. The part of a drive th
 | **Tutorial** (also `F1`) | A tour of the window. The explained part stays bright, and a card next to it says what it does. Use **Next** and **Back**, or click any part or menu name to jump to it. During the tour, clicks never start an action. |
 | **Large folders** group | After a measurement, the list also shows the folders larger than 500 MB that no rule covers. These items are only for information. Double-click one to open it in Explorer. |
 | **View > Folder Panel** | Read-only folder sizes inside the selected item. |
-| **Select** | Selects all safe items, selects nothing, or hides the current item in all later scans. |
+| **AI coding agents** group | Temporary files, caches, and logs of Claude Code, Codex, Antigravity, OpenCode, Pi, and other tools, with one row for each tool on your PC. Chats, settings, sign-ins, skills, and memory are protected. Temporary folders have a limit of 24 hours, because open sessions use them. |
+| **Select** | Selects all safe items, selects nothing, or hides the current item in all later scans. `wgd` remembers what you select and clear for the next scan and the next start. An item to review that you selected before has a note, and still needs your confirmation. **Reset to Default** forgets your choices. |
 | **Stop** | Stops a scan, a measurement, a cleanup, or a download (also `Esc`). A stopped cleanup restarts the services that it paused. |
 | Your own folders | Right-click a large folder or a box in the Disk map and choose **Add as My Own Folder...**, or use **File > Add My Own Folder...** for any folder. `wgd` checks the folder against the Hard Blocklist, warns about programs, media, documents, databases, virtual disks, game saves, and Git projects inside, and saves a rule with tier 2 (review) in `wgd-rules.toml`. |
-| Right-click menu | Open in Explorer, show the folders, copy paths, show the paths in the log, or hide the item. |
+| Right-click menu | Open in Explorer, show the folders, copy paths, show the paths in the log, or hide the item. **Never Scan This Rule** turns off the full rule, and **Tools > My Rules** turns it on again. Hiding affects only the paths of one item. |
 | **Restart as Admin** | Starts again with Administrator rights for system items, and keeps your user profile as the target. With these rights, `wgd` can also read the folders of Windows and measure a full NTFS drive faster. On the **Disk map** page, the button is **Measure faster as Admin**. |
-| **File > Import Rules** | Checks a rule pack against the Hard Blocklist, then merges it into `wgd-rules.toml`. |
+| **Tools > My Rules** | Lists your rules and the built-in rules, with an on/off switch. See [Rules](#rules). |
+| **File > Import Rules** | Shows the check of a rule pack against the Hard Blocklist, asks before it replaces a rule with the same `id`, and adds the rules to `wgd-rules.toml`. |
 | **Tools > Undo Last Cleanup** | Moves the items of the last cleanup from the Recycle Bin back to their old places. It never replaces something new. |
 | **Tools > Hidden Items** | Shows the paths that you hid, makes them visible again, and shows which external rule files are active. |
 | **Tools > Project Folders** | Chooses the folders to search for projects. Scan lists their build folders (`node_modules`, `.venv`, `target`, and more) with one row per project, its size, and its idle time. They always need your review. A build folder counts only if the file that can rebuild it (for example `package.json`) is next to it. |
@@ -110,9 +115,21 @@ Exit codes: `0` = success, `1` = the audit found a blocked target or a rule file
 
 `wgd.exe` is a GUI program, so PowerShell does not wait for it by default. The pipe (`| Out-String`) makes PowerShell wait and sets `$LASTEXITCODE`.
 
-## Custom rule packs
+## Rules
 
-You can change the embedded rules or add your own rules in a TOML file. [`packaging/example-rule-pack.toml`](packaging/example-rule-pack.toml) is a commented example with all fields.
+**Tools > My Rules** changes what `wgd` looks for, without a text editor:
+
+- **Built-in rules:** turn a rule on or off, change its time limit, or add folders to keep. **Reset** brings the original back. For example, change the 24-hour limit of **Temporary Files** here. `wgd` saves only the changed fields in `wgd-overrides.toml`, so improvements in later versions still reach you.
+- **Your rules:** create, edit, duplicate, delete, import, and export rules. The editor checks each folder against the Hard Blocklist while you type. **Test** shows the matched folders and their size, and only reads.
+- After a change, the old results are locked, and `wgd` scans again.
+
+If a rule file is not valid, `wgd` shows the error and does not write to the file. Each save keeps the last version as a `.bak` file.
+
+If two rules cover the same folder, it belongs to the rule that names it more exactly, also if that rule is off. So **Temporary Files** never deletes the folder of an AI coding agent that has its own row.
+
+### Rule packs
+
+You can also write rules in a TOML file, for example to share them. [`packaging/example-rule-pack.toml`](packaging/example-rule-pack.toml) is a commented example with all fields.
 
 ```toml
 [[rules]]
@@ -128,17 +145,24 @@ targets = ['%LOCALAPPDATA%\go-build']
 
 You can also let an AI agent write the rules. The skill [`create-personal-rules`](.agents/skills/create-personal-rules/SKILL.md) tells it how to find candidates, reject unsafe folders, and check the pack without deleting anything. Agents that use `.agents/skills` find it there. For Claude Code, `.claude/skills` has a symbolic link to it. If Git made a text file instead of a link, turn on Developer Mode in Windows, run `git config core.symlinks true`, delete that file, and run `git checkout -- .claude`.
 
-A rule with the `id` of an existing rule replaces the full rule. Set `enabled = false` to disable a rule.
+In `wgd-rules.toml`, a rule with the `id` of an existing rule replaces the full rule. Set `enabled = false` to disable a rule. For a small change to a built-in rule, use My Rules, or write `wgd-overrides.toml` yourself. It has only the changed fields, and `keep` can only add folders:
+
+```toml
+[[overrides]]
+id = "windows-user-temp"
+min_age_hours = 72
+keep = ['%TEMP%\my-project']
+```
 
 `shared_files = true` is for package caches whose files are hard links in your projects: the scan then counts only the space that a cleanup returns. `min_age_hours = 24` keeps files that are newer than 24 hours. An unknown field or an `exclude` that is not an absolute path is an error, because the rule would run without that protection.
 
-`wgd` stores `wgd-rules.toml`, `wgd-ignore.json`, `wgd-settings.json`, `wgd-last-scan.json`, up to four `wgd-map-*.cache` files, and the `wgd-log-*` files next to `wgd.exe`. The last scan and the map files contain the names of your folders. They never leave your PC, and you can delete them at any time. It uses `%LOCALAPPDATA%\wgd` if that folder is not writable, if that folder already holds your state, or in an Administrator session without existing state. Ignore lists in both folders apply. If an ignore list is not valid, `wgd` does not scan.
+`wgd` stores `wgd-rules.toml`, `wgd-overrides.toml`, `wgd-ignore.json`, `wgd-settings.json`, `wgd-last-scan.json`, up to four `wgd-map-*.cache` files, and the `wgd-log-*` files next to `wgd.exe`. The last scan and the map files contain the names of your folders. They never leave your PC, and you can delete them at any time. It uses `%LOCALAPPDATA%\wgd` if that folder is not writable, if that folder already holds your state, or in an Administrator session without existing state. Ignore lists in both folders apply. If an ignore list is not valid, `wgd` does not scan.
 
 ## Safety
 
-- **Hard Blocklist:** protects system folders, `C:\Windows\Installer`, `pagefile.sys`, `*.vhdx`, browser logins, cookies and bookmarks, app user data, AI tool sessions, and more. It applies during the scan and again before each deletion, and it checks the real location of a target behind short names, junctions, and network shares.
+- **Hard Blocklist:** protects system folders, `C:\Windows\Installer`, `pagefile.sys`, `*.vhdx`, browser logins, cookies and bookmarks, app user data, AI agent sessions, settings and sign-ins, and more. It applies during the scan and again before each deletion, and it checks the real location of a target behind short names, junctions, and network shares.
 - **Browser and WebView2 profiles:** rules clean only the cache folders inside a profile.
-- **Recycle Bin:** Windows deletes an entry permanently, without a question, if it is larger than the bin, and it removes older entries from a full bin. So `wgd` measures the free space of the bin first. If an item does not fit, `wgd` asks you if it may delete the item permanently. An item that is in use stays complete.
+- **Recycle Bin:** Windows deletes an entry permanently, without a question, if it is larger than the bin, and it removes older entries from a full bin. So `wgd` measures the free space of the bin first. If an item does not fit, `wgd` asks you if it may delete the item permanently. An item that is in use stays complete. `wgd` empties the bin only after you click **Empty Recycle Bin** and confirm the size and the drives. After **Preview only**, the button does not appear.
 - **Personal data (opt-in):** two kinds of items remove more than caches. They always need your review, a second warning lists what is lost, and rule packs cannot use them.
   - **Reset App Data** removes the full WebView2 profile of one app, which signs you out of it. Browsers and shared Windows profiles are not offered.
   - **Old VS Code Workspaces** removes the state and chat history of projects whose folder no longer exists on a local fixed drive. Remote, WSL, network, and removable-drive projects are kept.

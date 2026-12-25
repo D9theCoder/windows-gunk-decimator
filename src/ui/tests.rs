@@ -16,11 +16,14 @@ use windows_sys::Win32::UI::HiDpi::{
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{IsWindowEnabled, VK_BACK, VK_RETURN};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     FindWindowExW, GetDlgItem, IsWindow, IsWindowVisible, PeekMessageW, SetWindowTextW,
-    CB_SHOWDROPDOWN, PM_REMOVE, SWP_NOMOVE, SWP_NOSIZE, SW_SHOWNOACTIVATE,
+    CB_SHOWDROPDOWN, PM_REMOVE, SWP_NOMOVE, SWP_NOSIZE, SW_SHOWNOACTIVATE, WM_NULL,
 };
 
 use super::summary::SummaryData;
 use super::*;
+use crate::core::diagnostics::load_cleanup_reports;
+use crate::core::engine::drive_letter;
+use crate::core::recycle::{fake::FakeBins, BinContent};
 
 fn row(uid: u64, name: &str, tier: u8, bytes: u64) -> UiRow {
     UiRow {
@@ -43,6 +46,8 @@ fn row(uid: u64, name: &str, tier: u8, bytes: u64) -> UiRow {
         is_radar: false,
         empty: false,
         scan_item: None,
+        rule: None,
+        remembered: false,
     }
 }
 
@@ -251,6 +256,8 @@ fn scan_item(tier: u8, targets: &[(&str, u64)]) -> ScanItem {
         linked_bytes: 0,
         shared_bytes: 0,
         min_age_hours: 0,
+        too_new_bytes: 0,
+        too_new_files: 0,
         opt_in: None,
         opt_in_labels: Vec::new(),
     }
@@ -319,9 +326,12 @@ struct Fixture(PathBuf);
 impl Fixture {
     fn new() -> Self {
         static COUNTER: AtomicU32 = AtomicU32::new(0);
+        // A test that was stopped leaves its folder, and Windows uses process ids again.
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
         let root = std::env::temp_dir().join(format!(
-            "wgd-ui-test-{}-{}",
+            "wgd-ui-test-{}-{}-{}",
             std::process::id(),
+            now.map_or(0, |n| n.as_millis()),
             COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir_all(root.join("state")).unwrap();
@@ -562,6 +572,8 @@ unsafe fn take_the_tour(state: &WindowState, prefix: &'static str) {
             SendMessageW(card, WM_COMMAND, tour::IDD_NEXT, 0);
         }
         assert_eq!(titles.len(), tour::stop_count(), "{titles:?}");
+        // The loop of the card waits for a posted message before it looks if the card is gone.
+        PostMessageW(main, WM_NULL, 0, 0);
     });
     assert_eq!(state.view.get(), view);
     assert_eq!(state.marked_menu.get(), None);
@@ -769,6 +781,243 @@ unsafe fn accept_prompt(card: HWND) {
     }
 }
 
+/// Waits for a card that another card opened.
+unsafe fn next_card(main: HWND, class: &str) -> HWND {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let card = find_dialog(main, class);
+        if !card.is_null() && IsWindowVisible(card) != 0 {
+            return card;
+        }
+        assert!(Instant::now() < deadline, "{class} did not open");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+unsafe fn wait_closed(card: HWND) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while IsWindow(card) != 0 {
+        assert!(Instant::now() < deadline, "the card stays open");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Turns a rule off, makes a new one in the form, and changes a built-in one.
+unsafe fn edit_the_rules(state: &WindowState) {
+    use super::rule_editor::test_ids as form;
+    use super::rules_window::test_ids as list;
+    let store = state.rule_store();
+    let find = |id: &str| {
+        let rules = store.load().unwrap();
+        rules.into_iter().find(|e| e.rule.id == id)
+    };
+    state.scan_rules.set(store.fingerprint());
+    assert!(!state.rules_changed());
+
+    let show = || super::rules_window::show(state);
+    with_dialog(state, "WgdRulesClass", show, |main, card| {
+        snapshot(main, "rules");
+        stays_inside(card, main, "rules");
+        let item = |id: usize| GetDlgItem(card, id as i32);
+        let press = |id: usize| PostMessageW(card, WM_COMMAND, id, 0);
+        set_text(item(list::SEARCH), "windows-user-temp");
+        // A heading and one rule.
+        SendMessageW(item(list::LIST), WM_KEYDOWN, 0x20, 0);
+        assert_ne!(
+            IsWindowEnabled(item(list::RESET)),
+            0,
+            "the switch changed the rule"
+        );
+        press(list::EDIT);
+        let editor = next_card(main, "WgdRuleEditorClass");
+        let panel = GetDlgItem(editor, form::PANEL as i32);
+        let field = |id: usize| GetDlgItem(panel, id as i32);
+        snapshot(main, "rule-built-in");
+        // One hour in a temporary folder.
+        SendMessageW(field(form::AGE), CB_SETCURSEL, 1, 0);
+        let changed = form::AGE | (CBN_SELCHANGE as usize) << 16;
+        SendMessageW(panel, WM_COMMAND, changed, field(form::AGE) as LPARAM);
+        assert!(window_text(field(form::AGE + 1)).contains("installers"));
+        set_text(field(form::KEEP), r"%TEMP%\keep-me");
+        PostMessageW(editor, WM_COMMAND, form::SAVE, 0);
+        wait_closed(editor);
+
+        press(list::NEW);
+        let editor = next_card(main, "WgdRuleEditorClass");
+        let panel = GetDlgItem(editor, form::PANEL as i32);
+        let field = |id: usize| GetDlgItem(panel, id as i32);
+        stays_inside(editor, main, "rule");
+        set_text(field(form::NAME), "Test Cache");
+        set_text(field(form::TARGETS), r"%WINDIR%\System32");
+        SendMessageW(editor, WM_COMMAND, form::SAVE, 0);
+        assert_ne!(IsWindow(editor), 0, "a protected folder was saved");
+        assert!(window_text(field(form::TARGETS + 1)).contains("wgd never cleans"));
+        SendMessageW(editor, WM_COMMAND, form::ADVANCED, 0);
+        snapshot(main, "rule-new");
+        set_text(field(form::TARGETS), r"%USERPROFILE%\Cache\big");
+        PostMessageW(editor, WM_COMMAND, form::TEST, 0);
+        let result = next_card(main, "WgdDialogClass");
+        snapshot(main, "rule-test");
+        PostMessageW(result, WM_CLOSE, 0, 0);
+        wait_closed(result);
+        PostMessageW(editor, WM_COMMAND, form::SAVE, 0);
+        wait_closed(editor);
+        snapshot(main, "rules-changed");
+    });
+
+    let temp = find("windows-user-temp").unwrap();
+    assert!(!temp.is_own() && !temp.rule.enabled);
+    assert_eq!(temp.rule.min_age_hours, 1);
+    assert!(temp.rule.exclude.contains(&r"%TEMP%\keep-me".to_string()));
+    let own = find("my-test-cache").unwrap();
+    assert!(own.is_own() && own.rule.enabled);
+    assert_eq!((own.rule.name.as_str(), own.rule.tier), ("Test Cache", 2));
+    assert_eq!(own.rule.targets, [r"%USERPROFILE%\Cache\big"]);
+
+    // No cleanup from results of the old rules.
+    let clean = || state.start_clean();
+    with_dialog(state, "WgdPromptCard", clean, |_, card| {
+        assert_eq!(window_text(card), "These results are old");
+    });
+    assert!(state.old_scan_note().is_some() && !state.busy.get());
+    state.old_scan.replace(None);
+    state.scan_rules.set(store.fingerprint());
+    state.update_activity();
+}
+
+/// Pictures of My Rules and of both forms, for each theme and size.
+unsafe fn picture_the_rules(state: &WindowState, suffix: &'static str) {
+    use super::rule_editor::test_ids as form;
+    use super::rules_window::test_ids as list;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SB_PAGEDOWN, WM_VSCROLL};
+    let show = || super::rules_window::show(state);
+    with_dialog(state, "WgdRulesClass", show, move |main, card| {
+        let picture = |name: &str| snapshot(main, &format!("{name}-{suffix}"));
+        picture("rules");
+        stays_inside(card, main, "rules");
+        set_text(GetDlgItem(card, list::SEARCH as i32), "windows-user-temp");
+        for (button, name) in [(list::EDIT, "rule-built-in"), (list::NEW, "rule-new")] {
+            PostMessageW(card, WM_COMMAND, button, 0);
+            let editor = next_card(main, "WgdRuleEditorClass");
+            stays_inside(editor, main, name);
+            picture(name);
+            if button == list::NEW {
+                let panel = GetDlgItem(editor, form::PANEL as i32);
+                SendMessageW(panel, WM_COMMAND, form::ADVANCED, 0);
+                // More often than necessary: the frames must stay at the end.
+                for _ in 0..12 {
+                    SendMessageW(panel, WM_VSCROLL, SB_PAGEDOWN as WPARAM, 0);
+                }
+                picture("rule-end");
+            }
+            PostMessageW(editor, WM_CLOSE, 0, 0);
+            wait_closed(editor);
+        }
+    });
+}
+
+/// The list remembers what the user selects, until the rule changes. Uses the rule "my-test-cache"
+/// of `edit_the_rules`.
+unsafe fn remember_the_selection(state: &WindowState) {
+    let before = state.rows.replace(Vec::new());
+    let id = "my-test-cache";
+    let show = || {
+        let item = ScanItem {
+            rule_id: id.into(),
+            name: "Test Cache".into(),
+            category: "Custom".into(),
+            ..scan_item(2, &[(r"C:\synthetic\test-cache", 4096)])
+        };
+        let report = ScanReport {
+            items: vec![item],
+            wsl_reports: Vec::new(),
+            covered_paths: HashSet::new(),
+            elapsed_ms: 1,
+            is_elevated: false,
+            profile_name: "test".into(),
+            warnings: Vec::new(),
+            canceled: false,
+        };
+        state.open_groups.replace(Vec::new());
+        state.scan_rules.set(state.rule_store().fingerprint());
+        state.show_scan_report(report, None);
+    };
+    let first = || {
+        let rows = state.rows.borrow();
+        (rows[0].checked, rows[0].note())
+    };
+    let stored = || UserState::load_settings(&state.state_dir).choices;
+
+    show();
+    assert!(!first().0, "an item to review is not selected at first");
+    assert_eq!(state.lines.borrow().len(), 1, "the group is closed");
+    state.toggle_group(state.rows.borrow()[0].group);
+    set_item_checked(state.controls().listview, 1, true);
+    assert!(first().0 && !stored().is_empty());
+
+    // The next scan, also after a restart.
+    state.choices.replace(stored());
+    show();
+    let (checked, note) = first();
+    assert!(
+        checked && note.starts_with("You selected this earlier."),
+        "{note}"
+    );
+    assert_eq!(state.lines.borrow().len(), 2, "the group is open");
+    assert_eq!(state.lines.borrow()[1], Line::Row(0));
+
+    state.on_command(IDM_SELECT_DEFAULT);
+    assert!(!first().0 && stored().is_empty());
+
+    set_item_checked(state.controls().listview, 1, true);
+    let store = state.rule_store();
+    let find = || {
+        let rules = store.load().unwrap();
+        rules.into_iter().find(|e| e.rule.id == id).unwrap().rule
+    };
+    let old = find();
+    let mut new = old.clone();
+    new.targets.push(r"%LOCALAPPDATA%\Vendor\More".into());
+    store.save_rule(&new, Some(&old), &state.ctx).unwrap();
+    show();
+    assert!(
+        !first().0 && stored().is_empty(),
+        "other folders need a new choice"
+    );
+
+    let never = || state.never_scan_row(0);
+    with_dialog(state, "WgdPromptCard", never, |main, card| {
+        assert_eq!(window_text(card), "Never scan this rule?");
+        snapshot(main, "never-scan");
+        accept_prompt(card);
+    });
+    assert!(!find().enabled);
+    assert!(state.busy.get(), "a new scan starts");
+    state.cancel_operation();
+    pump_until("scan", || !state.busy.get());
+
+    state.old_scan.replace(None);
+    state.scan_rules.set(store.fingerprint());
+    state.open_groups.replace(vec![Group::Developer]);
+    state.rows.replace(before);
+    state.fill_filter_list();
+    state.rebuild_list(None);
+}
+
+#[test]
+fn the_question_explains_the_difference_to_hiding() {
+    let text = never_scan_question("Chrome", "Caches of Other Apps");
+    for part in [
+        "full rule",
+        "only the paths",
+        "Tools > My Rules",
+        "other items",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    assert!(!never_scan_question("Same", "Same").contains("other items"));
+}
+
 /// A saved scan is only for display, and the new one keeps what the user selected.
 unsafe fn refresh_old_results(state: &WindowState) {
     let before = state.rows.replace(Vec::new());
@@ -895,6 +1144,7 @@ unsafe fn clean_and_undo(state: &WindowState, fixture: &Fixture) {
     with_dialog(state, "WgdPromptCard", undo, |_, card| {
         assert_eq!(window_text(card), "Nothing to undo");
     });
+    empty_the_bin(state, &folder);
     std::fs::remove_dir_all(&folder).unwrap();
 
     SendMessageW(switch, BM_SETCHECK, BST_CHECKED as WPARAM, 0);
@@ -902,6 +1152,108 @@ unsafe fn clean_and_undo(state: &WindowState, fixture: &Fixture) {
     state.summary.set_outcome(None);
     state.rows.replace(before);
     state.rebuild_list(None);
+}
+
+/// The bin already has an item of another app. The cleanup adds 8000 bytes.
+unsafe fn empty_the_bin(state: &WindowState, folder: &Path) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetMenuState, IDNO, IDRETRY, IDYES};
+    let undo_is_off =
+        || GetMenuState(GetMenu(state.hwnd.get()), IDM_UNDO as u32, 0) & MF_GRAYED != 0;
+    let letters = [drive_letter(folder).unwrap()];
+    let held = || bin_total(&look_into(&letters, &*state.bins));
+    let foreign = folder.parent().unwrap().join("foreign.txt");
+    std::fs::write(&foreign, [0; 192]).unwrap();
+    let trash = state.bins.open().unwrap();
+    trash.take(&foreign, 192).unwrap();
+    let history = || load_cleanup_reports(&state.state_dir).len();
+
+    // The user put the files back, so the row needs its bytes again.
+    let clean = |answer: i32, wanted: &'static str| {
+        {
+            let mut rows = state.rows.borrow_mut();
+            rows[0].set_bytes(8000);
+            rows[0].checked = true;
+        }
+        state.rebuild_list(None);
+        with_dialog(
+            state,
+            "WgdPromptCard",
+            || state.on_command(IDC_BTN_CLEAN),
+            |_, card| {
+                accept_prompt(card);
+            },
+        );
+        let wait = || pump_until("cleanup", || !state.busy.get());
+        with_dialog(state, "WgdPromptCard", wait, move |main, card| {
+            assert_eq!(window_text(card), "Cleanup complete");
+            assert_eq!(window_text(GetDlgItem(card, IDYES)), wanted);
+            assert_eq!(window_text(GetDlgItem(card, IDRETRY)), "Open Recycle Bin");
+            let bounds = |hwnd: HWND| {
+                let mut rect: RECT = std::mem::zeroed();
+                GetWindowRect(hwnd, &mut rect);
+                rect
+            };
+            let row = [IDYES, IDRETRY, IDNO].map(|id| bounds(GetDlgItem(card, id)));
+            assert!(row[0].right < row[1].left && row[1].right < row[2].left);
+            let edge = bounds(card);
+            assert!(edge.left < row[0].left && row[2].right < edge.right);
+            snapshot(main, "clean-complete-with-bin");
+            PostMessageW(card, WM_COMMAND, answer as WPARAM, 0);
+            while IsWindow(card) != 0 {
+                thread::sleep(Duration::from_millis(5));
+            }
+        });
+    };
+    clean(IDNO, "Empty Recycle Bin (8.0 KB)");
+    assert_eq!(held().0, 8192);
+    assert!(!undo_is_off());
+
+    // Cancel is the default, and it deletes nothing.
+    state.measure_bins(letters.to_vec());
+    let wait = || pump_until("sizes", || !state.busy.get() && !state.has_modal());
+    with_dialog(state, "WgdPromptCard", wait, |main, card| {
+        assert_eq!(window_text(card), "Empty the Recycle Bin?");
+        let text = window_text(GetDlgItem(card, 100));
+        for part in ["8.0 KB", "other apps", "cannot be undone", "drive "] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        snapshot(main, "empty-bin-question");
+    });
+    assert_eq!(held().0, 8192);
+
+    let before = history();
+    state.measure_bins(letters.to_vec());
+    with_dialog(state, "WgdPromptCard", wait, |_, card| accept_prompt(card));
+    pump_until("emptying", || !state.busy.get());
+    assert_eq!(held(), (0, 0));
+    assert!(undo_is_off());
+    assert_eq!(history(), before + 1);
+    let newest = &load_cleanup_reports(&state.state_dir)[0];
+    assert_eq!((newest.total_bytes_freed, newest.dry_run), (8192, false));
+    state.nothing_to_undo.set(false);
+    state.set_busy(false);
+}
+
+#[test]
+fn the_bin_question_names_all_drives_and_the_items_of_others() {
+    let bin = |letter, bytes, items| DriveBin {
+        letter,
+        content: BinContent { bytes, items },
+    };
+    let held = [bin('C', 3 << 30, 12), bin('D', 1 << 30, 3)];
+    let text = empty_bin_question(&held);
+    for part in [
+        "drives C: and D: (4.00 GB, 15 item(s))",
+        "- Drive C: 3.00 GB, 12 item(s)",
+        "- Drive D: 1.00 GB, 3 item(s)",
+        "you or other apps",
+        "cannot be undone",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    assert_eq!(drive_names(&held[..1]), "drive C:");
+    let one = empty_bin_question(&held[..1]);
+    assert!(one.contains("drive C: (3.00 GB, 12 item(s))") && !one.contains("- Drive"));
 }
 
 #[test]
@@ -915,17 +1267,59 @@ fn main_window_works_without_direct2d() {
     exercise_window(false);
 }
 
+/// Windows ends the process without a message if a window procedure reads wrong memory. This writes
+/// where it happened. It does not use the captured output, which is lost with the process.
+fn explain_crashes() {
+    use std::backtrace::Backtrace;
+    use std::io::Write;
+
+    #[repr(C)]
+    struct Record {
+        code: u32,
+        flags: u32,
+        next: *const Record,
+        address: *const c_void,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn AddVectoredExceptionHandler(
+            first: u32,
+            handler: unsafe extern "system" fn(*const *const Record) -> i32,
+        ) -> *mut c_void;
+    }
+    unsafe extern "system" fn explain(info: *const *const Record) -> i32 {
+        static ONCE: AtomicBool = AtomicBool::new(false);
+        let record = &**info;
+        // Other errors, for example those of COM, are often handled later.
+        let is_crash = record.code >> 16 == 0xC000;
+        if is_crash && !ONCE.swap(true, Ordering::Relaxed) {
+            let (code, at) = (record.code, record.address);
+            let trace = Backtrace::force_capture();
+            let _ = writeln!(std::io::stderr(), "exception {code:#x} at {at:?}\n{trace}");
+        }
+        0
+    }
+    static HANDLER: std::sync::Once = std::sync::Once::new();
+    HANDLER.call_once(|| unsafe {
+        AddVectoredExceptionHandler(1, explain);
+    });
+}
+
 fn exercise_window(direct2d: bool) {
     // The leak check counts the GDI objects of the process.
     static ONE_WINDOW: Mutex<()> = Mutex::new(());
     let _one = ONE_WINDOW.lock().unwrap_or_else(PoisonError::into_inner);
+    explain_crashes();
     WITHOUT_DIRECT2D.store(!direct2d, Ordering::Relaxed);
     unsafe {
         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let fixture = Fixture::new();
         let ctx = UserContext::synthetic_for_test(&fixture.0);
         let cache = ctx.user_profile.join("Cache");
-        let state = create_main_window(ctx, Some(fixture.0.join("state")), true).unwrap();
+        let state = {
+            let bins = Arc::new(FakeBins::new(fixture.0.join("bin")));
+            create_main_window(ctx, Some(fixture.0.join("state")), true, bins).unwrap()
+        };
         assert_eq!(state.state_dir, fixture.0.join("state"));
         if !direct2d {
             state.gfx.drop_direct2d();
@@ -976,6 +1370,7 @@ fn exercise_window(direct2d: bool) {
         }]);
         state.next_uid.set(100);
         state.has_scan.set(true);
+        state.scan_rules.set(state.rule_store().fingerprint());
         state.rebuild_list(None);
         let list = state.controls().listview;
         let flags = LVIS_SELECTED | LVIS_FOCUSED;
@@ -1064,6 +1459,7 @@ fn exercise_window(direct2d: bool) {
         state.show_tree(false);
         assert!(!state.tree.is_visible());
         snapshot(hwnd, "main-light-no-tree");
+        picture_the_rules(&state, "light");
         explore_the_map(&state, &fixture);
         state.choose_theme(Some(true));
 
@@ -1091,6 +1487,8 @@ fn exercise_window(direct2d: bool) {
         }
 
         answer_questions(&state);
+        edit_the_rules(&state);
+        remember_the_selection(&state);
         refresh_old_results(&state);
         take_the_tour(&state, "tour");
 
@@ -1107,6 +1505,7 @@ fn exercise_window(direct2d: bool) {
         );
         snapshot(hwnd, "main-min-size");
         controls_do_not_overlap(&state, "smallest window");
+        picture_the_rules(&state, "min-size");
         state.show_view(View::Map);
         controls_do_not_overlap(&state, "smallest window with the map");
         // The icon and the margins need about 48 pixels.
@@ -1146,6 +1545,7 @@ fn exercise_window(direct2d: bool) {
         state.follow_windows_theme();
         assert!(state.theme.is_high_contrast());
         snapshot(hwnd, "main-high-contrast");
+        picture_the_rules(&state, "high-contrast");
         state.show_view(View::Map);
         snapshot(hwnd, "map-high-contrast");
         state.show_view(View::Clean);
@@ -1153,9 +1553,9 @@ fn exercise_window(direct2d: bool) {
         state.follow_windows_theme();
         assert!(!state.theme.is_high_contrast());
         snapshot(hwnd, "main-150-percent");
+        picture_the_rules(&state, "150-percent");
 
         open_the_filter(&state);
-        show_a_tooltip(&state);
         change_without_a_flash(&state);
         let gdi_objects = || GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
         let churn = |rounds: usize| {
@@ -1177,6 +1577,7 @@ fn exercise_window(direct2d: bool) {
             "GDI objects leaked: {before} -> {after}"
         );
         assert!(direct2d || !state.gfx.has_direct2d());
+        show_a_tooltip(&state);
 
         DestroyWindow(hwnd);
         assert_eq!(IsWindow(hwnd), 0);

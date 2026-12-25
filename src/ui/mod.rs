@@ -10,6 +10,8 @@ mod gfx;
 mod groups;
 mod map;
 mod modal;
+mod rule_editor;
+mod rules_window;
 mod scroll;
 mod summary;
 #[cfg(test)]
@@ -84,6 +86,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::core::blocklist::{normalize_for_match, HardBlocklist};
+use crate::core::choices::{mark_of, rule_of, Choices};
 use crate::core::context::UserContext;
 use crate::core::diagnostics::{query_fixed_drives, DriveSpaceInfo};
 use crate::core::disk_map::{measure_disk_map, radar_entries, DiskMap, LiveMap};
@@ -96,8 +99,11 @@ use crate::core::folder_index::Store;
 use crate::core::fs_win32::{canonicalize_drive_root, read_dir_nt};
 use crate::core::last_scan::{plain_time, LastScan};
 use crate::core::opt_in::OptInKind;
-use crate::core::recycle::{last_undoable, restore, room_on_drive};
+use crate::core::recycle::{
+    empty_bins, filled_bins, last_undoable, look_into, restore, Bins, DriveBin, WindowsBins,
+};
 use crate::core::resolvers::{WslDiskReport, DEFAULT_RADAR_THRESHOLD_BYTES};
+use crate::core::rule_store::RuleStore;
 use crate::core::rules::{add_project_folders, load_rules_layered_all, ResolverKind};
 use crate::core::system::{list_running_processes, UiSettings, UserState, Win32ServiceController};
 use crate::core::update::{self, Update};
@@ -166,6 +172,7 @@ const IDM_CTX_IGNORE: usize = 2004;
 const IDM_CTX_INSPECT_TREE: usize = 2005;
 const IDM_CTX_PERSONAL_RULE: usize = 2006;
 const IDM_CTX_OPEN_LEVEL: usize = 2007;
+const IDM_CTX_NEVER_SCAN: usize = 2008;
 
 const IDM_IMPORT_RULES: usize = 2101;
 const IDM_EXIT: usize = 2102;
@@ -186,6 +193,8 @@ const IDM_CHECK_UPDATES: usize = 2116;
 const IDM_AUTO_UPDATES: usize = 2117;
 const IDM_TUTORIAL: usize = 2118;
 const IDM_UNDO: usize = 2119;
+const IDM_MY_RULES: usize = 2120;
+const IDM_SELECT_DEFAULT: usize = 2121;
 
 /// Part of the missing way that the progress line goes in one second, as a rate.
 const PROGRESS_RATE: f32 = 14.0;
@@ -239,7 +248,14 @@ enum UiEvent {
         activity: String,
     },
     ScanComplete(ScanReport),
-    CleanComplete(CleanupReport),
+    /// With the complete Recycle Bins of the drives where it moved something.
+    CleanComplete(CleanupReport, Vec<DriveBin>),
+    /// The current sizes, before the question.
+    BinsMeasured(Vec<DriveBin>),
+    BinsEmptied {
+        report: CleanupReport,
+        can_undo: bool,
+    },
     /// The map of the last measurement, while the new one runs.
     SavedMap(DiskMap),
     MapComplete(DiskMap),
@@ -309,6 +325,11 @@ struct UiRow {
     /// The scan found nothing here.
     empty: bool,
     scan_item: Option<ScanItem>,
+    /// Id and mark of the rule, for the choices of the user. `None` if wgd does not remember them,
+    /// for example for personal data.
+    rule: Option<(String, String)>,
+    /// The check comes from an earlier choice.
+    remembered: bool,
 }
 
 /// Rule id of the rows for WSL disks.
@@ -333,7 +354,12 @@ impl UiRow {
     }
 
     fn note(&self) -> String {
-        format!("{} {}", self.status, self.summary)
+        let earlier = if self.remembered && self.checked && self.tier != 1 {
+            "You selected this earlier."
+        } else {
+            ""
+        };
+        format!("{earlier} {} {}", self.status, self.summary)
             .trim()
             .to_string()
     }
@@ -550,6 +576,7 @@ struct WindowControls {
 /// mutable borrow may be held across a Win32 call.
 struct WindowState {
     ctx: UserContext,
+    bins: Arc<dyn Bins>,
     exe_dir: Option<PathBuf>,
     state_dir: PathBuf,
     ignore_dirs: Vec<PathBuf>,
@@ -573,6 +600,12 @@ struct WindowState {
     old_scan: RefCell<Option<String>>,
     /// Checks of the old scan before the user changed them.
     old_checks: RefCell<HashMap<String, bool>>,
+    /// The rule files of the results in the list, and of the scan that runs now.
+    choices: RefCell<Choices>,
+    scan_rules: Cell<u64>,
+    next_scan_rules: Cell<u64>,
+    /// Set after the bin was emptied. Undo then has no items.
+    nothing_to_undo: Cell<bool>,
     progress: Cell<Progress>,
     /// Visible end of the progress line. It follows `progress` smoothly.
     progress_shown: Cell<f32>,
@@ -663,7 +696,7 @@ pub fn run_gui(
         let state_dir = UserState::resolve_state_dir(exe_dir.as_deref(), &ctx);
         let settings = UserState::load_settings(&state_dir);
         let dark = settings.dark.unwrap_or_else(theme::detect_system_dark_mode);
-        let state = match create_main_window(ctx, exe_dir, dark) {
+        let state = match create_main_window(ctx, exe_dir, dark, Arc::new(WindowsBins)) {
             Ok(state) => state,
             Err(text) => {
                 message_box(null_mut(), &text, "wgd Error", MB_OK | MB_ICONWARNING);
@@ -718,6 +751,7 @@ unsafe fn create_main_window(
     ctx: UserContext,
     exe_dir: Option<PathBuf>,
     dark: bool,
+    bins: Arc<dyn Bins>,
 ) -> Result<Rc<WindowState>, String> {
     let icc = INITCOMMONCONTROLSEX {
         dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
@@ -780,6 +814,7 @@ unsafe fn create_main_window(
 
     let state = Rc::new(WindowState {
         ctx,
+        bins,
         exe_dir,
         state_dir,
         ignore_dirs,
@@ -800,6 +835,10 @@ unsafe fn create_main_window(
         has_scan: Cell::new(false),
         old_scan: RefCell::default(),
         old_checks: RefCell::default(),
+        choices: RefCell::new(settings.choices),
+        scan_rules: Cell::new(0),
+        next_scan_rules: Cell::new(0),
+        nothing_to_undo: Cell::new(false),
         progress: Cell::new(Progress::Idle),
         progress_shown: Cell::new(0.0),
         frames: FrameClock::default(),
@@ -929,6 +968,7 @@ const MENUS: [(&str, &[(usize, &str)]); 5] = [
     (
         "&Tools",
         &[
+            (IDM_MY_RULES, "My &Rules..."),
             (IDM_IGNORE_LIST, "&Hidden Items..."),
             (IDM_PROJECT_FOLDERS, "&Project Folders..."),
             (IDM_UNDO, "&Undo Last Cleanup..."),
@@ -968,9 +1008,10 @@ const MENUS: [(&str, &[(usize, &str)]); 5] = [
     ),
 ];
 
-const SELECT_MENU: [(usize, &str); 4] = [
+const SELECT_MENU: [(usize, &str); 5] = [
     (IDC_BTN_SEL_T1, "All &Safe Items"),
     (IDC_BTN_SEL_NONE, "&Nothing"),
+    (IDM_SELECT_DEFAULT, "&Reset to Default"),
     (0, ""),
     (IDC_BTN_IGNORE, "&Hide the Current Item"),
 ];
@@ -1266,6 +1307,7 @@ impl WindowState {
             tutorial_offered: self.tutorial_offered.get(),
             check_updates: self.check_updates.get(),
             last_update_check: self.last_update_check.get(),
+            choices: self.choices.borrow().clone(),
             ..settings
         }
     }
@@ -1502,7 +1544,7 @@ impl WindowState {
             gfx: &self.gfx,
             theme: &self.theme,
         };
-        custom_draw::install_filter_style(c.edt_filter, style);
+        custom_draw::install_filter_style(c.edt_filter, style, "Search by name or folder");
         for combo in [c.cmb_filter, c.cmb_radar] {
             dropdown::install(combo, style);
         }
@@ -2265,6 +2307,7 @@ impl WindowState {
             IDC_BTN_RADAR,
             IDC_BTN_SEL_T1,
             IDC_BTN_SEL_NONE,
+            IDM_SELECT_DEFAULT,
             IDC_BTN_IGNORE,
             IDC_BTN_WSL,
             IDC_BTN_ADMIN,
@@ -2273,8 +2316,11 @@ impl WindowState {
             IDM_IGNORE_LIST,
             IDM_PROJECT_FOLDERS,
             IDM_PERSONAL_RULE,
+            IDM_MY_RULES,
         ] {
-            let off = busy || (id == IDC_BTN_ADMIN && self.ctx.is_elevated);
+            let off = busy
+                || (id == IDC_BTN_ADMIN && self.ctx.is_elevated)
+                || (id == IDM_UNDO && self.nothing_to_undo.get());
             let flag = if off { MF_GRAYED } else { MF_ENABLED };
             EnableMenuItem(menu, id as u32, flag);
         }
@@ -2543,9 +2589,52 @@ impl WindowState {
     /// Checks exactly the rows for which `want` is true, including rows hidden by the search.
     unsafe fn set_checks(&self, want: impl Fn(&UiRow) -> bool) {
         for row in self.rows.borrow_mut().iter_mut() {
-            row.checked = !row.read_only && want(row);
+            let checked = !row.read_only && want(row);
+            self.choose(row, checked);
         }
+        self.save_choices();
         self.sync_checks();
+    }
+
+    /// The user selects or clears a row. Call `save_choices` after the last one.
+    fn choose(&self, row: &mut UiRow, checked: bool) {
+        if row.checked == checked {
+            return;
+        }
+        row.checked = checked;
+        row.remembered = false;
+        if let (Some((_, mark)), Some(item)) = (&row.rule, &row.scan_item) {
+            let mut choices = self.choices.borrow_mut();
+            choices.set(&row.rule_id, mark, checked, item.checked_default);
+        }
+    }
+
+    unsafe fn save_choices(&self) {
+        if UserState::load_settings(&self.state_dir).choices != *self.choices.borrow() {
+            self.save_settings();
+        }
+    }
+
+    /// Selects what a first scan would select.
+    unsafe fn reset_choices(&self) {
+        self.choices.borrow_mut().clear();
+        for row in self.rows.borrow_mut().iter_mut() {
+            let default = row.scan_item.as_ref().is_some_and(|i| i.checked_default);
+            row.checked = default && !row.read_only;
+            row.remembered = false;
+        }
+        self.save_choices();
+        self.sync_checks();
+        self.log("The selection is back to the default. wgd forgot your earlier choices.");
+    }
+
+    /// Marks of all rules, also of those that are off. Empty if the rules cannot be loaded.
+    fn rule_marks(&self) -> HashMap<String, String> {
+        let entries = self.rule_store().load().unwrap_or_default();
+        let marks = entries
+            .iter()
+            .map(|e| (e.rule.id.clone(), mark_of(&e.rule)));
+        marks.collect()
     }
 
     fn take_uid(&self) -> u64 {
@@ -2578,6 +2667,7 @@ impl WindowState {
                 self.set_checks(|row| row.is_safe_choice);
             }
             IDC_BTN_SEL_NONE => self.set_checks(|_| false),
+            IDM_SELECT_DEFAULT => self.reset_choices(),
             IDC_BTN_IGNORE => match self.selected_master_index() {
                 Some(index) => self.ignore_row(index),
                 None => self.log("Select an item first. Then you can hide it."),
@@ -2587,8 +2677,18 @@ impl WindowState {
             IDM_THEME_SYSTEM => self.choose_theme(None),
             IDM_THEME_LIGHT => self.choose_theme(Some(false)),
             IDM_THEME_DARK => self.choose_theme(Some(true)),
-            IDM_PERSONAL_RULE => dialogs::pick_personal_rule(self),
-            IDM_IMPORT_RULES => dialogs::import_rule_pack(self),
+            IDM_PERSONAL_RULE => {
+                dialogs::pick_personal_rule(self);
+                self.rescan_if_rules_changed();
+            }
+            IDM_IMPORT_RULES => {
+                dialogs::import_rule_pack(self);
+                self.rescan_if_rules_changed();
+            }
+            IDM_MY_RULES => {
+                rules_window::show(self);
+                self.rescan_if_rules_changed();
+            }
             IDM_EXIT => {
                 PostMessageW(self.hwnd.get(), WM_CLOSE, 0, 0);
             }
@@ -2791,7 +2891,7 @@ impl WindowState {
         let (read_only, needs_admin, personal, name) = {
             let mut rows = self.rows.borrow_mut();
             let row = &mut rows[index];
-            row.checked = checked && !row.read_only;
+            self.choose(row, checked && !row.read_only);
             let needs_admin = row.requires_admin && !self.ctx.is_elevated;
             let personal = row.scan_item.as_ref().is_some_and(|i| i.opt_in.is_some());
             (row.read_only, needs_admin, personal, row.name.clone())
@@ -2803,6 +2903,7 @@ impl WindowState {
                 "Only an administrator can delete \"{name}\". Click [Restart as Admin] to clean it."
             ));
         }
+        self.save_choices();
         if checked && personal {
             self.log(&format!(
                 "\"{name}\" contains your own data, not only temporary files. wgd asks you again before the cleanup."
@@ -2826,9 +2927,10 @@ impl WindowState {
         for &index in self.visible_indices.borrow().iter() {
             let row = &mut self.rows.borrow_mut()[index];
             if row.group == line.group && (row.is_safe_choice || !check) {
-                row.checked = check;
+                self.choose(row, check);
             }
         }
+        self.save_choices();
         if check && line.review > 0 {
             self.log(&format!(
                 "Only the safe items of {} are selected. Open the group to look at the items to review.",
@@ -2911,18 +3013,22 @@ impl WindowState {
                 if report.canceled {
                     self.log("Scan stopped. The previous results are unchanged.");
                 } else {
+                    self.scan_rules.set(self.next_scan_rules.get());
                     self.show_scan_report(report, None);
                 }
                 self.finish_operation();
                 self.refresh_drives();
             }
-            UiEvent::CleanComplete(report) => {
+            UiEvent::CleanComplete(report, held) => {
                 let live = !report.dry_run;
                 if live {
                     LastScan::subtract(&self.state_dir, &self.ctx, &report);
                     self.drives_before.replace(self.summary.drives());
                 }
                 let recycled = report.total_bytes_recycled;
+                if live && recycled > 0 {
+                    self.nothing_to_undo.set(false);
+                }
                 self.show_clean_report(report);
                 self.finish_operation();
                 if live {
@@ -2932,8 +3038,21 @@ impl WindowState {
                     }
                 }
                 if live && recycled > 0 && !self.close_pending.get() {
-                    self.show_recycled(recycled);
+                    self.show_recycled(recycled, &held);
                 }
+            }
+            UiEvent::BinsMeasured(held) => {
+                self.finish_operation();
+                if !self.close_pending.get() {
+                    self.empty_recycle_bin(held);
+                }
+            }
+            UiEvent::BinsEmptied { report, can_undo } => {
+                self.nothing_to_undo.set(!can_undo);
+                self.drives_before.replace(self.summary.drives());
+                self.finish_operation();
+                self.refresh_drives();
+                self.show_emptied(&report);
             }
             UiEvent::SavedMap(map) => self.map.show_saved(self, map),
             UiEvent::MapComplete(map) => {
@@ -2996,6 +3115,7 @@ impl WindowState {
             Progress::Part(0.0),
         );
         self.log("Starting read-only scan...");
+        self.next_scan_rules.set(self.rule_store().fingerprint());
 
         let ctx = self.ctx.clone();
         let exe_dir = self.exe_dir.clone();
@@ -3031,6 +3151,43 @@ impl WindowState {
         });
     }
 
+    fn rule_store(&self) -> RuleStore {
+        RuleStore::new(self.exe_dir.as_deref(), &self.state_dir)
+    }
+
+    /// Marks the results as old if a rule file is not the one that the scan used. So a cleanup never
+    /// follows old rules, also after a change in another program.
+    unsafe fn rules_changed(&self) -> bool {
+        if !self.has_scan.get() || self.old_scan.borrow().is_some() {
+            return false;
+        }
+        if self.rule_store().fingerprint() == self.scan_rules.get() {
+            return false;
+        }
+        let checks = self
+            .rows
+            .borrow()
+            .iter()
+            .filter_map(|r| {
+                let item = r.scan_item.as_ref()?;
+                Some((r.rule_id.clone(), item.checked_default && !r.read_only))
+            })
+            .collect();
+        self.old_checks.replace(checks);
+        self.old_scan
+            .replace(Some(UserState::local_timestamp_iso()));
+        self.update_activity();
+        true
+    }
+
+    /// Call it after each window that can change rules.
+    unsafe fn rescan_if_rules_changed(&self) {
+        if self.rules_changed() {
+            self.log("The rules have changed, so wgd scans again.");
+            self.start_scan();
+        }
+    }
+
     /// Shows the last result at once and replaces it with a new scan.
     unsafe fn show_last_scan(&self) {
         let Some(mut last) = LastScan::load(&self.state_dir, &self.ctx) else {
@@ -3041,6 +3198,7 @@ impl WindowState {
             apply_ignore_list(item, &self.ignore_list.borrow());
             if had_paths && item.paths.is_empty() {
                 (item.bytes, item.files) = (0, 0);
+                (item.too_new_bytes, item.too_new_files) = (0, 0);
             }
         }
         self.show_scan_report(last.report, Some(last.time));
@@ -3058,6 +3216,11 @@ impl WindowState {
     unsafe fn show_scan_report(&self, report: ScanReport, old: Option<String>) {
         for warning in &report.warnings {
             self.log(&format!("WARNING: {warning}"));
+        }
+        let marks = self.rule_marks();
+        if !marks.is_empty() && self.choices.borrow_mut().drop_outdated(&marks) {
+            self.log("The folders or the safety of some rules changed, so wgd forgot your earlier choices for them.");
+            self.save_choices();
         }
         let mut rows = Vec::new();
         // (count, bytes) of the cleanable rows per tier.
@@ -3084,9 +3247,18 @@ impl WindowState {
                 tier.1 = tier.1.saturating_add(item.bytes);
             }
             let elevated = self.ctx.is_elevated;
+            let rule = rule_of(&item.rule_id, &marks)
+                .filter(|_| item.opt_in.is_none() && !item.read_only)
+                .map(|id| (id.clone(), marks[&id].clone()));
+            let choice = rule.as_ref().and_then(|(_, mark)| {
+                let choices = self.choices.borrow();
+                choices.get(&item.rule_id, mark)
+            });
             rows.push(UiRow {
                 uid: self.take_uid(),
-                checked: item.checked_default && !item.read_only,
+                checked: choice.unwrap_or(item.checked_default) && !item.read_only,
+                remembered: choice.is_some(),
+                rule,
                 rule_id: item.rule_id.clone(),
                 name: item.name.clone(),
                 tier: item.tier,
@@ -3105,7 +3277,7 @@ impl WindowState {
                 requires_admin: item.requires_admin,
                 read_only: item.read_only,
                 is_radar: false,
-                empty: item.bytes == 0 && item.files == 0,
+                empty: item.bytes == 0 && item.files == 0 && item.too_new_files == 0,
                 scan_item: Some(item),
             });
         }
@@ -3152,6 +3324,7 @@ impl WindowState {
         }
         let selected = self.keep_choices(&mut rows);
         let is_refresh = self.old_scan.borrow().is_some();
+        self.show_remembered(&rows, is_refresh);
         if old.is_some() {
             let checks = rows.iter().map(|r| (r.rule_id.clone(), r.checked));
             self.old_checks.replace(checks.collect());
@@ -3197,11 +3370,30 @@ impl WindowState {
             };
             row.uid = old.uid;
             let changed = before.get(&row.rule_id).is_some_and(|b| *b != old.checked);
-            if changed && !row.read_only {
+            // A rule that cleans other folders now needs a new decision.
+            if changed && !row.read_only && row.tier == old.tier && row.rule == old.rule {
                 row.checked = old.checked;
             }
         }
         self.selected_uid()
+    }
+
+    /// Items to review that an earlier choice selected must not hide in a closed group.
+    unsafe fn show_remembered(&self, rows: &[UiRow], is_refresh: bool) {
+        let earlier = |r: &&UiRow| r.remembered && r.checked && r.tier != 1 && !r.empty;
+        let count = rows.iter().filter(earlier).count();
+        if count == 0 || is_refresh {
+            return;
+        }
+        self.log(&format!(
+            "{count} item(s) to review are selected, because you selected them earlier. Use Select > Reset to Default to forget this."
+        ));
+        let mut open = self.open_groups.borrow_mut();
+        for row in rows.iter().filter(earlier) {
+            if !open.contains(&row.group) {
+                open.push(row.group);
+            }
+        }
     }
 
     fn read_only_row(
@@ -3233,6 +3425,8 @@ impl WindowState {
             is_radar: kind == "Radar",
             empty: false,
             scan_item: None,
+            rule: None,
+            remembered: false,
         }
     }
 
@@ -3426,6 +3620,11 @@ impl WindowState {
         if self.busy.get() {
             return;
         }
+        if self.rules_changed() {
+            let text = "The rules have changed since the last scan. Click Scan first, so that wgd uses the new rules.";
+            self.tell("These results are old", text, Tone::Info);
+            return;
+        }
         if let Some(note) = self.old_scan_note() {
             let text = format!("{note} Your files can be different now, so click Scan first.");
             self.tell("These results are old", &text, Tone::Info);
@@ -3460,7 +3659,7 @@ impl WindowState {
         if !dry_run && !self.confirm_admin_items(&mut items) {
             return;
         }
-        let too_large = plan_recycling(&mut items, room_on_drive);
+        let too_large = plan_recycling(&mut items, |letter| self.bins.room(letter));
         if !dry_run {
             if !self.confirm_too_large(&mut items, &too_large) {
                 return;
@@ -3499,6 +3698,7 @@ impl WindowState {
         });
 
         let ctx = self.ctx.clone();
+        let bins = Arc::clone(&self.bins);
         let state_dir = self.state_dir.clone();
         let cancel = Arc::clone(&self.cancel.borrow());
         let queue = self.queue();
@@ -3512,6 +3712,7 @@ impl WindowState {
                 false,
                 &Win32ServiceController,
                 Some(&state_dir),
+                &*bins,
                 &cancel,
                 |current, total, name| {
                     queue.push(UiEvent::Progress {
@@ -3521,7 +3722,8 @@ impl WindowState {
                     });
                 },
             );
-            queue.push(UiEvent::CleanComplete(report));
+            let held = filled_bins(&report, &*bins);
+            queue.push(UiEvent::CleanComplete(report, held));
         });
     }
 
@@ -3592,7 +3794,7 @@ impl WindowState {
                 }
                 !items.is_empty()
             }
-            Answer::Dismissed => {
+            Answer::Dismissed | Answer::Other => {
                 self.log("The cleanup was canceled. Nothing was deleted.");
                 false
             }
@@ -3729,28 +3931,99 @@ impl WindowState {
     }
 
     /// The space is not free yet, so tell the user the last step.
-    unsafe fn show_recycled(&self, bytes: u64) {
+    unsafe fn show_recycled(&self, bytes: u64, held: &[DriveBin]) {
         let text = format!(
             "{} is now in the Recycle Bin.\n\nUse your PC for some days. If nothing is missing, empty the Recycle Bin to get this space.\n\nIf something is missing, open the Tools menu and click Undo Last Cleanup.",
             format_bytes(bytes)
         );
-        let answer = self.ask(
-            "Cleanup complete",
-            &text,
-            Tone::Info,
-            "Open Recycle Bin",
-            "Close",
-        );
-        if answer == Answer::Accepted {
-            win::open_recycle_bin(self.hwnd.get());
+        let (title, open) = ("Cleanup complete", "Open Recycle Bin");
+        if held.is_empty() {
+            if self.ask(title, &text, Tone::Info, open, "Close") == Answer::Accepted {
+                win::open_recycle_bin(self.hwnd.get());
+            }
+            return;
         }
+        let empty = format!("Empty Recycle Bin ({})", format_bytes(bin_total(held).0));
+        let text = format!(
+            "{text}\n\nThe size on the button is everything in the Recycle Bin of {}, also what you or other apps put there.",
+            drive_names(held)
+        );
+        match self.ask_two(title, &text, Tone::Info, (&empty, open), "Close") {
+            Answer::Accepted => self.measure_bins(held.iter().map(|b| b.letter).collect()),
+            Answer::Other => win::open_recycle_bin(self.hwnd.get()),
+            _ => {}
+        }
+    }
+
+    /// The card can be open for a long time, so the question needs new sizes.
+    unsafe fn measure_bins(&self, letters: Vec<char>) {
+        if self.busy.get() {
+            return;
+        }
+        let activity = "Looking into the Recycle Bin".to_string();
+        self.begin_operation(activity, Progress::Unknown);
+        self.enable_cancel(false);
+        let (bins, queue) = (Arc::clone(&self.bins), self.queue());
+        thread::spawn(move || {
+            queue.push(UiEvent::BinsMeasured(look_into(&letters, &*bins)));
+        });
+    }
+
+    unsafe fn empty_recycle_bin(&self, held: Vec<DriveBin>) {
+        if held.is_empty() {
+            let text = "The Recycle Bin has nothing to delete, or Windows does not know its size.\n\nNothing was deleted.";
+            return self.tell("Nothing to empty", text, Tone::Info);
+        }
+        let title = "Empty the Recycle Bin?";
+        let text = empty_bin_question(&held);
+        if !self.confirm(title, &text, Tone::Warning, "Delete permanently") || self.busy.get() {
+            return;
+        }
+        self.begin_operation("Emptying the Recycle Bin".to_string(), Progress::Unknown);
+        self.enable_cancel(false);
+        self.deleting.set(true);
+        self.log(&format!(
+            "Emptying the Recycle Bin of {}...",
+            drive_names(&held)
+        ));
+        let (ctx, state_dir) = (self.ctx.clone(), self.state_dir.clone());
+        let (bins, queue) = (Arc::clone(&self.bins), self.queue());
+        thread::spawn(move || {
+            let report = empty_bins(&held, &ctx, &state_dir, &*bins);
+            let can_undo = last_undoable(&state_dir, &*bins).is_some();
+            queue.push(UiEvent::BinsEmptied { report, can_undo });
+        });
+    }
+
+    unsafe fn show_emptied(&self, report: &CleanupReport) {
+        let freed = format_bytes(report.total_bytes_freed);
+        self.log(&format!("Recycle Bin: {freed} permanently deleted."));
+        let problems: Vec<&str> = report
+            .results
+            .iter()
+            .flat_map(|r| &r.errors)
+            .map(String::as_str)
+            .collect();
+        if problems.is_empty() {
+            self.summary.bin_is_empty(report.total_bytes_freed);
+            InvalidateRect(self.controls().summary, null(), 0);
+            return;
+        }
+        for problem in &problems {
+            self.log(&format!("  Not empty: {problem}"));
+        }
+        let text = format!(
+            "{freed} was deleted. Some items are still in the Recycle Bin:\n\n- {}\n\nClose the apps that use them, or empty it on the desktop.",
+            problems.join("\n- ")
+        );
+        self.tell("The Recycle Bin is not empty", &text, Tone::Warning);
     }
 
     unsafe fn undo_last_cleanup(&self) {
         if self.busy.get() {
             return;
         }
-        let Some((time, entries)) = last_undoable(&self.state_dir) else {
+        let Some((time, entries)) = last_undoable(&self.state_dir, &*self.bins) else {
             let text = "There are no files of a cleanup in the Recycle Bin.\n\nOnly items to review go there. Safe items are deleted directly, because Windows or the apps make them again.";
             self.tell("Nothing to undo", text, Tone::Info);
             return;
@@ -3768,9 +4041,10 @@ impl WindowState {
         self.enable_cancel(false);
         self.deleting.set(true);
         let ctx = self.ctx.clone();
+        let bins = Arc::clone(&self.bins);
         let queue = self.queue();
         thread::spawn(move || {
-            let (restored, problems) = restore(&entries, &ctx);
+            let (restored, problems) = restore(&entries, &ctx, &*bins);
             queue.push(UiEvent::UndoComplete { restored, problems });
         });
     }
@@ -3857,7 +4131,7 @@ impl WindowState {
         ) {
             Answer::Accepted => true,
             Answer::Declined => false,
-            Answer::Dismissed => return self.log("WSL cleanup canceled by user."),
+            Answer::Dismissed | Answer::Other => return self.log("WSL cleanup canceled by user."),
         };
         // The confirmations pump messages, so another operation could have started.
         if self.busy.get() {
@@ -4023,6 +4297,39 @@ impl WindowState {
         ));
     }
 
+    /// Turns off the rule of a row, the same as the switch in My Rules.
+    unsafe fn never_scan_row(&self, index: usize) {
+        if self.busy.get() {
+            return;
+        }
+        let row = {
+            let rows = self.rows.borrow();
+            rows.get(index)
+                .and_then(|r| Some((r.name.clone(), r.rule.as_ref()?.0.clone())))
+        };
+        let Some((name, id)) = row else {
+            return;
+        };
+        let store = self.rule_store();
+        let entries = store.load().unwrap_or_default();
+        let rule = entries.iter().find(|e| e.rule.id == id);
+        let rule_name = rule.map_or(name.clone(), |e| e.rule.name.clone());
+        let text = never_scan_question(&name, &rule_name);
+        let title = "Never scan this rule?";
+        if !self.confirm(title, &text, Tone::Question, "Turn off the rule") {
+            return;
+        }
+        if let Err(e) = store.set_enabled(&id, false) {
+            self.log(&format!("The rule was not turned off: {e}"));
+            let text = format!("{e}\n\nThe rule is still on.");
+            return self.tell("The rule was not turned off", &text, Tone::Warning);
+        }
+        self.log(&format!(
+            "The rule \"{rule_name}\" is off. To turn it on again, open My Rules in the Tools menu."
+        ));
+        self.rescan_if_rules_changed();
+    }
+
     unsafe fn open_row(&self, index: usize) {
         let target = self.rows.borrow()[index]
             .paths
@@ -4054,9 +4361,13 @@ impl WindowState {
             append_menu_item(menu, IDM_CTX_PERSONAL_RULE, "Add as My Own Folder...");
         }
         append_menu_item(menu, IDM_CTX_IGNORE, "Hide This Item");
+        if self.rows.borrow()[index].rule.is_some() {
+            append_menu_item(menu, IDM_CTX_NEVER_SCAN, "Never Scan This Rule...");
+        }
         if self.busy.get() {
             EnableMenuItem(menu, IDM_CTX_PERSONAL_RULE as u32, MF_GRAYED);
             EnableMenuItem(menu, IDM_CTX_IGNORE as u32, MF_GRAYED);
+            EnableMenuItem(menu, IDM_CTX_NEVER_SCAN as u32, MF_GRAYED);
         }
 
         let mut cursor = POINT { x: 0, y: 0 };
@@ -4091,9 +4402,11 @@ impl WindowState {
                 let folder = self.rows.borrow()[index].paths.first().cloned();
                 if let Some(folder) = folder {
                     dialogs::create_personal_rule(self, &folder);
+                    self.rescan_if_rules_changed();
                 }
             }
             IDM_CTX_IGNORE => self.ignore_row(index),
+            IDM_CTX_NEVER_SCAN => self.never_scan_row(index),
             _ => {}
         }
     }
@@ -4218,6 +4531,63 @@ fn line_checked(line: &Line, rows: &[UiRow]) -> bool {
     }
 }
 
+/// Bytes and items of all these bins.
+fn bin_total(held: &[DriveBin]) -> (u64, u64) {
+    held.iter().fold((0, 0), |(bytes, items), bin| {
+        (bytes + bin.content.bytes, items + bin.content.items)
+    })
+}
+
+/// `drive C:` or `drives C: and D:`.
+fn drive_names(held: &[DriveBin]) -> String {
+    let names: Vec<String> = held.iter().map(|b| format!("{}:", b.letter)).collect();
+    match names.as_slice() {
+        [one] => format!("drive {one}"),
+        [first @ .., last] => format!("drives {} and {last}", first.join(", ")),
+        [] => String::new(),
+    }
+}
+
+fn empty_bin_question(held: &[DriveBin]) -> String {
+    let (bytes, items) = bin_total(held);
+    let mut list: Vec<String> = held
+        .iter()
+        .map(|b| {
+            let size = format_bytes(b.content.bytes);
+            format!(
+                "- Drive {}: {size}, {} item(s)\n",
+                b.letter, b.content.items
+            )
+        })
+        .collect();
+    if let [_] = held {
+        // The first sentence already has these numbers.
+        list.clear();
+    } else {
+        list.push("\n".to_string());
+    }
+    format!(
+        "This permanently deletes everything in the Recycle Bin of {} ({}, {items} item(s)). That includes items that you or other apps put there, not only those of wgd.\n\n{}This cannot be undone. Undo Last Cleanup cannot bring these items back.",
+        drive_names(held),
+        format_bytes(bytes),
+        list.concat()
+    )
+}
+
+/// Hiding an item and turning off its rule are easy to confuse, so the text names both.
+fn never_scan_question(item: &str, rule: &str) -> String {
+    let more = if item == rule {
+        String::new()
+    } else {
+        format!(" This rule found \"{item}\" and can also find other items.")
+    };
+    format!(
+        "wgd turns off the full rule \"{rule}\" and never looks in any of its folders.{more} Nothing is deleted.\n\n\
+         Hide This Item is different: it hides only the paths of this one item, and the rule stays on.\n\n\
+         You can turn the rule on again in Tools > My Rules."
+    )
+}
+
 /// The question before a cleanup, and the text of the button that starts it.
 fn cleanup_question(items: &[ScanItem]) -> (String, &'static str) {
     let twice = counted_twice(items.iter());
@@ -4278,7 +4648,7 @@ fn result_text(result: &RuleCleanResult, dry_run: bool) -> String {
 const SHARED_NOTE_BYTES: u64 = 1024 * 1024;
 
 fn plain_status(item: &ScanItem, elevated: bool) -> String {
-    if item.requires_admin && !elevated {
+    let special = if item.requires_admin && !elevated {
         "Needs administrator.".to_string()
     } else if !item.running_processes.is_empty() {
         let names = item.running_processes.join(", ");
@@ -4292,7 +4662,11 @@ fn plain_status(item: &ScanItem, elevated: bool) -> String {
         )
     } else {
         String::new()
-    }
+    };
+    let too_new = item.too_new_note().map(|note| format!("{note}."));
+    format!("{special} {}", too_new.unwrap_or_default())
+        .trim()
+        .to_string()
 }
 
 /// The painted text is different; these texts are for screen readers.

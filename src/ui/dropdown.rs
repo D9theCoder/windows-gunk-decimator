@@ -2,6 +2,7 @@
 //! the scroll bar of the open list are drawn here.
 
 use std::cell::Cell;
+use std::ptr::null_mut;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -38,6 +39,7 @@ const MAX_VISIBLE_ROWS: usize = 11;
 const STRIP: i32 = 14;
 const WHEEL_ROWS: i32 = 3;
 const RADIUS: f32 = 4.0;
+const ARROW_WIDTH: i32 = 28;
 
 struct ComboData {
     style: HeaderStyle,
@@ -110,6 +112,12 @@ pub unsafe fn place_combo(combo: HWND, x: i32, y: i32, w: i32, h: i32) {
     }
     let edit = combo_info(combo).hwndItem;
     if !edit.is_null() && edit != combo {
+        // The arrow is wider than the button of the control. Long text must stop before it.
+        let mut rc: RECT = std::mem::zeroed();
+        GetWindowRect(edit, &mut rc);
+        MapWindowPoints(null_mut(), combo, &mut rc as *mut RECT as *mut _, 2);
+        let right = rc.right.min(w - scale(ARROW_WIDTH, dpi));
+        place(edit, rc.left, rc.top, right - rc.left, rc.bottom - rc.top);
         let margin = scale(6, dpi) as LPARAM;
         SendMessageW(edit, EM_SETMARGINS, EC_LEFTMARGIN as WPARAM, margin);
     }
@@ -247,7 +255,7 @@ unsafe fn paint_field(combo: HWND, data: &ComboData) {
         };
         p.stroke_round(bounds, radius, width, line);
         let color = faded(palette.text, if enabled { 1.0 } else { 0.5 });
-        let arrow_w = scale.px(28.0);
+        let arrow_w = scale.px(ARROW_WIDTH as f32);
         let label = Rect::new(
             scale.px(10.0),
             0.0,

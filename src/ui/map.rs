@@ -36,6 +36,7 @@ use super::{get_state, UiRow, WindowState};
 use crate::core::blocklist::{normalize_for_match, HardBlocklist};
 use crate::core::disk_map::{DiskMap, LiveMap, MapNode};
 use crate::core::engine::format_bytes;
+use crate::core::fs_win32::exclude_covers;
 use crate::core::last_scan::plain_time;
 use crate::core::system::UserState;
 
@@ -141,7 +142,7 @@ impl CleanIndex {
         let mut above = self.targets.iter().filter(|t| is_inside(norm, &t.norm));
         // The last one is the safest, as in `new`.
         if let Some(target) = above.next_back() {
-            if self.excludes.iter().any(|ex| is_inside(norm, ex)) {
+            if self.excludes.iter().any(|ex| exclude_covers(ex, norm)) {
                 return share;
             }
             if target.norm != norm {

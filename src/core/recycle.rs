@@ -2,7 +2,7 @@
 //! where it is.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::fmt;
 use std::marker::PhantomData;
@@ -30,15 +30,19 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::Registry::{
     RegGetValueW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD,
 };
-use windows_sys::Win32::UI::Shell::{SHQueryRecycleBinW, SHQUERYRBINFO};
+use windows_sys::Win32::UI::Shell::{
+    SHEmptyRecycleBinW, SHQueryRecycleBinW, SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI,
+    SHERB_NOSOUND, SHQUERYRBINFO,
+};
 
 use crate::core::blocklist::{has_parent_traversal, normalize_for_match, HardBlocklist};
 use crate::core::context::UserContext;
-use crate::core::diagnostics::load_cleanup_reports;
-use crate::core::engine::drive_letter;
+use crate::core::diagnostics::{compute_drive_deltas, load_cleanup_reports, query_fixed_drives};
+use crate::core::engine::{drive_letter, CleanupReport, RuleCleanResult};
 use crate::core::fs_win32::{
     blocked_reason, canonical_path, get_attributes, strip_extended_prefix, to_extended_wide,
 };
+use crate::core::system::UserState;
 
 const DRIVE_FIXED: u32 = 3;
 const VOLUMES_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume";
@@ -78,6 +82,157 @@ impl fmt::Display for Refusal {
 pub struct Recycled {
     pub from: PathBuf,
     pub to: PathBuf,
+}
+
+/// What a bin holds, also from other programs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BinContent {
+    pub bytes: u64,
+    pub items: u64,
+}
+
+/// The bin of one drive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DriveBin {
+    pub letter: char,
+    pub content: BinContent,
+}
+
+/// The complete bins of the drives where this cleanup moved something. Empty after a preview, and
+/// if Windows does not know a size: nobody can agree to delete an unknown amount.
+pub fn filled_bins(report: &CleanupReport, bins: &dyn Bins) -> Vec<DriveBin> {
+    if report.dry_run {
+        return Vec::new();
+    }
+    let moved = report.results.iter().flat_map(|r| &r.recycled);
+    let letters: BTreeSet<char> = moved.filter_map(|e| drive_letter(&e.from)).collect();
+    look_into(&letters.into_iter().collect::<Vec<_>>(), bins)
+}
+
+/// The bins of these drives that are not empty, or nothing if one of them is unknown.
+pub fn look_into(letters: &[char], bins: &dyn Bins) -> Vec<DriveBin> {
+    let known: Option<Vec<DriveBin>> = letters
+        .iter()
+        .map(|&letter| {
+            bins.content(letter)
+                .map(|content| DriveBin { letter, content })
+        })
+        .collect();
+    let mut known = known.unwrap_or_default();
+    known.retain(|bin| bin.content.items > 0);
+    known
+}
+
+/// Permanently deletes everything in the bins of `drives`, and writes it to the history. The errors
+/// of the result name the drives that still have items.
+pub fn empty_bins(
+    drives: &[DriveBin],
+    ctx: &UserContext,
+    log_dir: &Path,
+    bins: &dyn Bins,
+) -> CleanupReport {
+    let before = query_fixed_drives();
+    let mut result = RuleCleanResult {
+        rule_id: "recycle-bin".to_string(),
+        name: "Empty the Recycle Bin".to_string(),
+        paths: Vec::new(),
+        bytes_freed: 0,
+        files_deleted: 0,
+        dirs_deleted: 0,
+        skipped_locked: 0,
+        skipped_blocked: 0,
+        errors: Vec::new(),
+        bytes_recycled: 0,
+        files_recycled: 0,
+        recycled: Vec::new(),
+    };
+    for DriveBin { letter, content } in drives {
+        let outcome = bins.empty(*letter);
+        let left = bins.content(*letter).unwrap_or(match outcome {
+            Ok(()) => BinContent::default(),
+            Err(_) => *content,
+        });
+        result.bytes_freed += content.bytes.saturating_sub(left.bytes);
+        result.files_deleted += content.items.saturating_sub(left.items);
+        let problem = match outcome {
+            Err(e) => e,
+            Ok(()) if left.items > 0 => format!("{} item(s) are still there", left.items),
+            Ok(()) => continue,
+        };
+        result.errors.push(format!("{letter}: {problem}"));
+    }
+    let mut report = CleanupReport {
+        timestamp: UserState::local_timestamp_iso(),
+        is_elevated: ctx.is_elevated,
+        dry_run: false,
+        total_bytes_freed: result.bytes_freed,
+        total_files_deleted: result.files_deleted,
+        total_dirs_deleted: 0,
+        total_skipped_locked: 0,
+        total_skipped_blocked: 0,
+        results: vec![result],
+        log_json_path: None,
+        log_txt_path: None,
+        drive_deltas: compute_drive_deltas(&before, &query_fixed_drives()),
+        canceled: false,
+        total_bytes_recycled: 0,
+        total_files_recycled: 0,
+    };
+    if let Ok((json, txt)) = UserState::write_cleanup_log(log_dir, &report) {
+        (report.log_json_path, report.log_txt_path) = (Some(json), Some(txt));
+    }
+    report
+}
+
+/// The bins of all drives. Tests use another one, so that they never touch the files of the user.
+pub trait Bins: Send + Sync {
+    /// Use the result only on the thread that opened it.
+    fn open(&self) -> Result<Box<dyn Trash>, String>;
+    /// Bytes that the bin of a drive can take before Windows removes older entries from it. 0 if
+    /// the drive has no bin.
+    fn room(&self, letter: char) -> u64;
+    /// `None` if Windows does not know it.
+    fn content(&self, letter: char) -> Option<BinContent>;
+    /// Permanently deletes everything in the bin of a drive.
+    fn empty(&self, letter: char) -> Result<(), String>;
+    /// The log is a normal file, so do not trust its paths.
+    fn holds(&self, entry: &Recycled) -> bool;
+}
+
+pub struct WindowsBins;
+
+impl Bins for WindowsBins {
+    fn open(&self) -> Result<Box<dyn Trash>, String> {
+        Ok(Box::new(RecycleBin::open()?))
+    }
+
+    fn room(&self, letter: char) -> u64 {
+        room_on_drive(letter)
+    }
+
+    fn content(&self, letter: char) -> Option<BinContent> {
+        content_on_drive(letter)
+    }
+
+    fn empty(&self, letter: char) -> Result<(), String> {
+        let root = wide(&format!("{letter}:\\"));
+        let flags = SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND;
+        // Some versions of the shell need COM on this thread.
+        let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let code = unsafe { SHEmptyRecycleBinW(null_mut(), root.as_ptr(), flags) };
+        if com.is_ok() {
+            unsafe { CoUninitialize() }
+        }
+        // An empty bin is an error for this function.
+        if code == S_OK.0 || self.content(letter).is_some_and(|c| c.items == 0) {
+            return Ok(());
+        }
+        Err(format!("Windows error 0x{code:08X}"))
+    }
+
+    fn holds(&self, entry: &Recycled) -> bool {
+        is_in_bin(entry) && get_attributes(&entry.to).is_some()
+    }
 }
 
 /// Use it only on the thread that opened it.
@@ -378,20 +533,24 @@ fn policy(name: &str) -> Option<u32> {
         .find_map(|hive| registry_dword(hive, POLICIES_KEY, name))
 }
 
-/// Bytes that the bin of a drive can take before Windows removes older entries from it. 0 if the
-/// drive has no bin.
-pub fn room_on_drive(letter: char) -> u64 {
+fn room_on_drive(letter: char) -> u64 {
     let root = wide(&format!("{letter}:\\"));
     if policy("NoRecycleFiles") == Some(1) || unsafe { GetDriveTypeW(root.as_ptr()) } != DRIVE_FIXED
     {
         return 0;
     }
+    content_on_drive(letter).map_or(0, |held| capacity(&root).saturating_sub(held.bytes))
+}
+
+fn content_on_drive(letter: char) -> Option<BinContent> {
+    let root = wide(&format!("{letter}:\\"));
     let mut info: SHQUERYRBINFO = unsafe { std::mem::zeroed() };
     info.cbSize = size_of::<SHQUERYRBINFO>() as u32;
-    if unsafe { SHQueryRecycleBinW(root.as_ptr(), &mut info) } != S_OK.0 {
-        return 0;
-    }
-    capacity(&root).saturating_sub(u64::try_from(info.i64Size).unwrap_or(0))
+    let code = unsafe { SHQueryRecycleBinW(root.as_ptr(), &mut info) };
+    (code == S_OK.0).then(|| BinContent {
+        bytes: u64::try_from(info.i64Size).unwrap_or(0),
+        items: u64::try_from(info.i64NumItems).unwrap_or(0),
+    })
 }
 
 /// The size that the user or a policy set.
@@ -424,7 +583,7 @@ fn capacity(root: &[u16]) -> u64 {
 }
 
 /// Finds the last cleanup in `history` (newest first) that can still be undone.
-pub fn last_undoable(state_dir: &Path) -> Option<(String, Vec<Recycled>)> {
+pub fn last_undoable(state_dir: &Path, bins: &dyn Bins) -> Option<(String, Vec<Recycled>)> {
     load_cleanup_reports(state_dir)
         .into_iter()
         .find_map(|report| {
@@ -432,13 +591,12 @@ pub fn last_undoable(state_dir: &Path) -> Option<(String, Vec<Recycled>)> {
                 .results
                 .into_iter()
                 .flat_map(|result| result.recycled)
-                .filter(|entry| is_in_bin(entry) && get_attributes(&entry.to).is_some())
+                .filter(|entry| bins.holds(entry))
                 .collect();
             (!entries.is_empty()).then_some((report.timestamp, entries))
         })
 }
 
-/// The log is a normal file, so do not trust its paths.
 fn is_in_bin(entry: &Recycled) -> bool {
     let to = normalize_for_match(&entry.to);
     let name = to.rsplit('\\').next().unwrap_or_default();
@@ -451,12 +609,12 @@ fn is_in_bin(entry: &Recycled) -> bool {
 
 /// Moves the entries back. An entry stays in the bin if something new is in its old place. Returns
 /// the number of restored entries and the problems.
-pub fn restore(entries: &[Recycled], ctx: &UserContext) -> (usize, Vec<String>) {
+pub fn restore(entries: &[Recycled], ctx: &UserContext, bins: &dyn Bins) -> (usize, Vec<String>) {
     let blocklist = HardBlocklist::from_context(ctx);
     let mut restored = 0;
     let mut problems = Vec::new();
     for entry in entries {
-        match restore_entry(entry, ctx, &blocklist) {
+        match restore_entry(entry, ctx, &blocklist, bins) {
             Ok(()) => restored += 1,
             Err(e) => problems.push(format!("{}: {e}", entry.from.display())),
         }
@@ -468,8 +626,9 @@ fn restore_entry(
     entry: &Recycled,
     ctx: &UserContext,
     blocklist: &HardBlocklist,
+    bins: &dyn Bins,
 ) -> Result<(), String> {
-    if !is_in_bin(entry) || has_parent_traversal(&entry.from.to_string_lossy()) {
+    if !bins.holds(entry) || has_parent_traversal(&entry.from.to_string_lossy()) {
         return Err("it is not an entry of the Recycle Bin".to_string());
     }
     let parent = entry.from.parent().ok_or("it has no folder")?;
@@ -517,6 +676,141 @@ fn info_file(content: &Path) -> Option<PathBuf> {
 mod tests {
     use super::*;
     use std::os::windows::fs::OpenOptionsExt;
+
+    /// Each drive has a bin with its content, or an unknown one. `stuck` items never go away.
+    struct Drives {
+        held: Mutex<HashMap<char, Option<BinContent>>>,
+        stuck: HashMap<char, BinContent>,
+    }
+
+    impl Drives {
+        fn new(held: &[(char, Option<(u64, u64)>)], stuck: &[(char, (u64, u64))]) -> Self {
+            let content = |(bytes, items)| BinContent { bytes, items };
+            Self {
+                held: Mutex::new(held.iter().map(|(l, c)| (*l, c.map(content))).collect()),
+                stuck: stuck.iter().map(|(l, c)| (*l, content(*c))).collect(),
+            }
+        }
+    }
+
+    impl Bins for Drives {
+        fn open(&self) -> Result<Box<dyn Trash>, String> {
+            Err("not used".to_string())
+        }
+        fn room(&self, _: char) -> u64 {
+            0
+        }
+        fn content(&self, letter: char) -> Option<BinContent> {
+            self.held.lock().unwrap()[&letter]
+        }
+        fn empty(&self, letter: char) -> Result<(), String> {
+            let left = self.stuck.get(&letter).copied();
+            let mut held = self.held.lock().unwrap();
+            held.insert(letter, Some(left.unwrap_or_default()));
+            left.map_or(Ok(()), |_| Err("an app uses it".to_string()))
+        }
+        fn holds(&self, _: &Recycled) -> bool {
+            false
+        }
+    }
+
+    fn cleanup(dry_run: bool, from: &[&str]) -> CleanupReport {
+        let recycled = |from: &&str| Recycled {
+            from: PathBuf::from(from),
+            to: PathBuf::new(),
+        };
+        let recycled: Vec<Recycled> = from.iter().map(recycled).collect();
+        serde_json::from_value(serde_json::json!({
+            "timestamp": "2026-01-01T00:00:00", "is_elevated": false, "dry_run": dry_run,
+            "total_bytes_freed": 0, "total_files_deleted": 0, "total_dirs_deleted": 0,
+            "total_skipped_locked": 0, "total_skipped_blocked": 0,
+            "log_json_path": null, "log_txt_path": null,
+            "results": [{
+                "rule_id": "a", "name": "A", "paths": [], "bytes_freed": 0, "files_deleted": 0,
+                "dirs_deleted": 0, "skipped_locked": 0, "skipped_blocked": 0, "errors": [],
+                "recycled": recycled,
+            }],
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn only_a_real_cleanup_offers_the_bins_of_its_drives() {
+        let bins = Drives::new(
+            &[
+                ('C', Some((500, 5))),
+                ('D', Some((70, 1))),
+                ('E', None),
+                ('F', Some((0, 0))),
+            ],
+            &[],
+        );
+        let letters = |report: &CleanupReport| -> Vec<char> {
+            filled_bins(report, &bins)
+                .iter()
+                .map(|b| b.letter)
+                .collect()
+        };
+        assert_eq!(
+            letters(&cleanup(false, &[r"d:\a", r"C:\b", r"C:\c"])),
+            ['C', 'D']
+        );
+        assert_eq!(letters(&cleanup(false, &[r"C:\b", r"F:\c"])), ['C']);
+        assert!(letters(&cleanup(true, &[r"C:\b"])).is_empty());
+        assert!(letters(&cleanup(false, &[])).is_empty());
+        // An unknown size cannot be on the button.
+        assert!(letters(&cleanup(false, &[r"C:\b", r"E:\c"])).is_empty());
+    }
+
+    #[test]
+    fn the_newest_of_many_cleanups_in_one_second_is_first() {
+        let root = std::env::temp_dir().join(format!("wgd-second-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        for number in 0..12u64 {
+            let suffix = match number {
+                0 => String::new(),
+                n => format!("-{n}"),
+            };
+            let mut report = cleanup(false, &[]);
+            report.total_bytes_freed = number;
+            let json = serde_json::to_string(&report).unwrap();
+            let name = format!("wgd-log-20260101-000000{suffix}.json");
+            std::fs::write(root.join(name), json).unwrap();
+        }
+        let order: Vec<u64> = load_cleanup_reports(&root)
+            .iter()
+            .map(|report| report.total_bytes_freed)
+            .collect();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(order, (0..12).rev().collect::<Vec<u64>>());
+    }
+
+    #[test]
+    fn emptying_reports_what_is_gone_and_what_is_left() {
+        let root = std::env::temp_dir().join(format!("wgd-empty-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let ctx = UserContext::synthetic_for_test(&root);
+        let bins = Drives::new(
+            &[
+                ('C', Some((500, 5))),
+                ('D', Some((70, 2))),
+                ('E', Some((9, 9))),
+            ],
+            &[('D', (30, 1))],
+        );
+        let report = empty_bins(&look_into(&['C', 'D'], &bins), &ctx, &root, &bins);
+        assert_eq!(
+            (report.total_bytes_freed, report.total_files_deleted),
+            (540, 6)
+        );
+        assert_eq!(report.results[0].errors, ["D: an app uses it"]);
+        // The other drive is untouched, and the history has the event.
+        assert_eq!(bins.content('E').unwrap().items, 9);
+        let history = load_cleanup_reports(&root);
+        assert_eq!((history.len(), history[0].total_bytes_freed), (1, 540));
+        assert!(last_undoable(&root, &bins).is_none());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     /// Uses the real bin with small files of its own and leaves nothing in it.
     #[test]
@@ -601,16 +895,16 @@ mod tests {
             })
             .collect();
         assert!(moved.iter().all(|e| is_in_bin(e) && !e.from.exists()));
-        assert_eq!(restore(&moved, &ctx), (4, Vec::new()));
+        assert_eq!(restore(&moved, &ctx, &WindowsBins), (4, Vec::new()));
         assert!(group[5].0.join("z.txt").exists());
 
         // Something new in the old place is never replaced.
         std::fs::write(home.join("one.txt"), "new").unwrap();
-        let (restored, problems) = restore(&taken, &ctx);
+        let (restored, problems) = restore(&taken, &ctx, &WindowsBins);
         assert_eq!((restored, problems.len()), (2, 1), "{problems:?}");
         assert_eq!(std::fs::read(home.join("one.txt")).unwrap(), b"new");
         std::fs::remove_file(home.join("one.txt")).unwrap();
-        assert_eq!(restore(&taken[1..2], &ctx).0, 1);
+        assert_eq!(restore(&taken[1..2], &ctx, &WindowsBins).0, 1);
         assert_eq!(std::fs::read(home.join("one.txt")).unwrap(), b"one.txt");
         assert!(home.join(r"tree\sub\a.txt").exists());
         assert!(extended(&deep.join("f.txt")).exists());
@@ -639,8 +933,86 @@ mod tests {
             assert!(!is_in_bin(&entry(from, to)), "{from} {to}");
         }
         for from in [r"C:\Windows\System32\x.dll", r"C:\Users\..\Windows\x.dll"] {
-            let (restored, problems) = restore(&[entry(from, bin)], &ctx);
+            let (restored, problems) = restore(&[entry(from, bin)], &ctx, &WindowsBins);
             assert_eq!((restored, problems.len()), (0, 1), "{from}");
+        }
+    }
+}
+
+/// A bin in the folder of a test. It never touches the files of the user.
+#[cfg(test)]
+pub(crate) mod fake {
+    use super::*;
+    use crate::core::fs_win32::{delete_path, measure_path};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    pub struct FakeBins {
+        pub root: PathBuf,
+        count: AtomicUsize,
+    }
+
+    struct FakeTrash {
+        root: PathBuf,
+        first: usize,
+        taken: RefCell<usize>,
+    }
+
+    impl FakeBins {
+        pub fn new(root: PathBuf) -> Self {
+            std::fs::create_dir_all(&root).unwrap();
+            Self {
+                root,
+                count: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl Bins for FakeBins {
+        fn open(&self) -> Result<Box<dyn Trash>, String> {
+            Ok(Box::new(FakeTrash {
+                root: self.root.clone(),
+                first: self.count.fetch_add(1000, Ordering::Relaxed),
+                taken: RefCell::new(0),
+            }))
+        }
+
+        fn room(&self, _: char) -> u64 {
+            u64::MAX
+        }
+
+        fn content(&self, letter: char) -> Option<BinContent> {
+            if drive_letter(&self.root) != Some(letter) {
+                return Some(BinContent::default());
+            }
+            let ctx = UserContext::synthetic_for_test(&self.root);
+            let held = measure_path(&self.root, &[], &HardBlocklist::from_context(&ctx), None);
+            Some(BinContent {
+                bytes: held.bytes,
+                items: std::fs::read_dir(&self.root).map_or(0, |d| d.count() as u64),
+            })
+        }
+
+        fn empty(&self, letter: char) -> Result<(), String> {
+            if drive_letter(&self.root) == Some(letter) {
+                let ctx = UserContext::synthetic_for_test(&self.root.with_extension("none"));
+                let blocklist = HardBlocklist::from_context(&ctx);
+                delete_path(&self.root, false, &[], &blocklist, false);
+            }
+            Ok(())
+        }
+
+        fn holds(&self, entry: &Recycled) -> bool {
+            entry.to.starts_with(&self.root) && entry.to.exists()
+        }
+    }
+
+    impl Trash for FakeTrash {
+        fn take(&self, path: &Path, _: u64) -> Result<PathBuf, Refusal> {
+            let mut taken = self.taken.borrow_mut();
+            *taken += 1;
+            let to = self.root.join(format!("$R{}", self.first + *taken));
+            std::fs::rename(path, &to).map_err(|e| Refusal::Other(e.to_string()))?;
+            Ok(to)
         }
     }
 }

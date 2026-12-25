@@ -400,6 +400,152 @@ fn check_t3_userdata_state(norm: &str) -> (bool, bool) {
     (false, anc_hit)
 }
 
+/// Home folders of AI coding agents. One new line protects one more agent.
+const AGENT_HOMES: &[&str] = &[
+    ".agents",
+    ".aider",
+    ".claude",
+    ".cline",
+    ".codex",
+    ".copilot",
+    ".cursor",
+    ".factory",
+    ".gemini",
+    ".hermes",
+    ".kiro",
+    ".opencode",
+    ".pi",
+    ".qwen",
+    r"appdata\local\crush",
+    r"appdata\local\hermes",
+    r"appdata\local\kiro-cli",
+    r"appdata\local\amazon-q",
+    r"appdata\local\opencode",
+    r"block\goose",
+    r".config\crush",
+    r".config\goose",
+    r".config\opencode",
+    r".local\share\crush",
+    r".local\share\goose",
+    r".local\share\opencode",
+    r".local\state\opencode",
+];
+
+/// Folders and files of a home folder that hold the work of the user, whatever the agent is.
+const AGENT_STATE: &[&str] = &[
+    "agent-memory",
+    "agents",
+    "archived_sessions",
+    "backups",
+    "brain",
+    "chats",
+    "checkpoints",
+    "command-history-state",
+    "commands",
+    "conversations",
+    "cron",
+    "daemon",
+    "extensions",
+    "file-history",
+    "history",
+    "hooks",
+    "installed-plugins",
+    "instructions",
+    "jobs",
+    "knowledge",
+    "knowledge_bases",
+    "mcp-oauth-config",
+    "mcp-secrets",
+    "memories",
+    "memory",
+    "plans",
+    "plugin-data",
+    "plugins",
+    "policies",
+    "profiles",
+    "projects",
+    "prompts",
+    "repos",
+    "rules",
+    "session-state",
+    "sessions",
+    "skills",
+    "snapshot",
+    "storage",
+    "tasks",
+    "themes",
+    "todos",
+    "workflows",
+    "workspaces",
+    "worktrees",
+];
+
+/// Cached copies can have the same names, for example `cache\skills`.
+const AGENT_CACHES: &[&str] = &["cache", "caches", ".cache", "debug", "log", "logs"];
+
+fn is_agent_state_file(name: &str) -> bool {
+    const NAMES: &[&str] = &[
+        ".env",
+        "agents.md",
+        "claude.md",
+        "gemini.md",
+        "google_accounts.json",
+        "installation_id",
+        "keybindings.json",
+        "qwen.md",
+        "trustedfolders.json",
+    ];
+    const PARTS: &[&str] = &[
+        "auth",
+        "config",
+        "credential",
+        "history",
+        "memory",
+        "secret",
+        "settings",
+        "token",
+    ];
+    const DATA: &[&str] = &[
+        ".json", ".jsonl", ".md", ".toml", ".txt", ".yaml", ".yml", ".env",
+    ];
+    const DATABASES: &[&str] = &[".db", ".sqlite", ".sqlite3"];
+    let base = ["-wal", "-shm", "-journal"]
+        .iter()
+        .find_map(|end| name.strip_suffix(end))
+        .unwrap_or(name);
+    NAMES.contains(&name)
+        || DATABASES.iter().any(|end| base.ends_with(end))
+        || (DATA.iter().any(|end| name.ends_with(end)) && PARTS.iter().any(|p| name.contains(p)))
+}
+
+/// Chats, logins, settings, memory, and extensions of AI coding agents.
+fn check_agent_state(norm: &str, recursive: bool) -> Option<&'static str> {
+    const REASON: &str = "Protected data of an AI coding agent";
+    let norm = before_package_tree(norm);
+    for (start, _) in norm.match_indices('\\') {
+        let below = &norm[start + 1..];
+        let home = AGENT_HOMES.iter().find_map(|home| {
+            let rest = below.strip_prefix(home)?;
+            (rest.is_empty() || rest.starts_with('\\')).then_some(rest)
+        });
+        let Some(rest) = home else {
+            continue;
+        };
+        if rest.is_empty() {
+            return recursive.then_some("Ancestor of protected data of an AI coding agent");
+        }
+        if is_agent_state_file(file_name_of(rest)) {
+            return Some(REASON);
+        }
+        return rest[1..]
+            .split('\\')
+            .take_while(|name| !AGENT_CACHES.contains(name))
+            .any(|name| AGENT_STATE.contains(&name))
+            .then_some(REASON);
+    }
+    None
+}
+
 fn check_hermes_state(norm: &str) -> Option<&'static str> {
     if !contains_segment_seq(norm, "hermes") && !contains_segment_seq(norm, ".hermes") {
         return None;
@@ -775,6 +921,7 @@ impl HardBlocklist {
                 r"microsoft\systemcertificates",
                 "Protected Windows user certificates",
             ),
+            (".claude.json", "Protected Claude Code account file"),
             (r".claude\projects", "Protected Claude projects directory"),
             (r".codex\sessions", "Protected Codex sessions directory"),
             (r".cargo\bin", "Protected Cargo binaries directory"),
@@ -841,6 +988,10 @@ impl HardBlocklist {
 
         // Special pattern: `.gather` / `Roaming\gather` root & db/config files
         if let Some(reason) = check_gather_root_or_db(norm) {
+            return Some(reason);
+        }
+
+        if let Some(reason) = check_agent_state(norm, recursive) {
             return Some(reason);
         }
 

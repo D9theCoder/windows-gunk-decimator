@@ -448,6 +448,8 @@ pub fn load_cleanup_reports(state_dir: &Path) -> Vec<CleanupReport> {
     history.sort_by(|(path_a, a), (path_b, b)| {
         b.timestamp
             .cmp(&a.timestamp)
+            // In the same second, the names are `x`, `x-1`, `x-2`, and so on, up to `x-10`.
+            .then_with(|| path_b.as_os_str().len().cmp(&path_a.as_os_str().len()))
             .then_with(|| path_b.cmp(path_a))
     });
     history
@@ -540,45 +542,63 @@ pub fn audit_rules_toml(toml_str: &str, ctx: &UserContext) -> Result<RuleAuditRe
         }
 
         for target in &rule.targets {
-            let Some(expanded) = expand_env(target, ctx) else {
-                report.warnings.push(format!(
-                    "{id}: unknown environment variable in '{target}' (target is ignored)"
-                ));
-                continue;
+            let blocked = |expanded: String, reason: String| RuleAuditFinding {
+                rule_id: id.clone(),
+                target: target.clone(),
+                expanded,
+                reason,
             };
-            let expanded = expanded.replace('/', "\\");
-
-            if has_parent_traversal(&expanded) {
-                report.blocked_targets.push(RuleAuditFinding {
-                    rule_id: id.clone(),
-                    target: target.clone(),
-                    expanded,
-                    reason: "Path traversal ('..') is hard-blocked".to_string(),
-                });
-                continue;
-            }
-            if !Path::new(&expanded).is_absolute() {
-                report.blocked_targets.push(RuleAuditFinding {
-                    rule_id: id.clone(),
-                    target: target.clone(),
-                    expanded,
-                    reason: "Relative target path is hard-blocked (use an absolute path or %ENV% variable)".to_string(),
-                });
-                continue;
-            }
-
-            match audit_target(&expanded, rule.resolver, ctx, &blocklist) {
-                AuditVerdict::Accepted => report.accepted_targets += 1,
-                AuditVerdict::Blocked(reason) => report.blocked_targets.push(RuleAuditFinding {
-                    rule_id: id.clone(),
-                    target: target.clone(),
-                    expanded,
-                    reason,
-                }),
+            match check_target(target, rule.resolver, ctx, &blocklist) {
+                TargetCheck::Accepted(_) => report.accepted_targets += 1,
+                TargetCheck::UnknownVariable => report.warnings.push(format!(
+                    "{id}: unknown environment variable in '{target}' (target is ignored)"
+                )),
+                TargetCheck::Blocked { expanded, reason } => {
+                    report.blocked_targets.push(blocked(expanded, reason));
+                }
             }
         }
     }
     Ok(report)
+}
+
+/// The answer for one target of a rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TargetCheck {
+    /// The path without variables. It can still have wildcards.
+    Accepted(String),
+    /// A scan ignores the target.
+    UnknownVariable,
+    Blocked {
+        expanded: String,
+        reason: String,
+    },
+}
+
+pub fn check_target(
+    target: &str,
+    resolver: ResolverKind,
+    ctx: &UserContext,
+    blocklist: &HardBlocklist,
+) -> TargetCheck {
+    let Some(expanded) = expand_env(target, ctx) else {
+        return TargetCheck::UnknownVariable;
+    };
+    let expanded = expanded.replace('/', "\\");
+    let verdict = if has_parent_traversal(&expanded) {
+        AuditVerdict::Blocked("Path traversal ('..') is hard-blocked".to_string())
+    } else if !Path::new(&expanded).is_absolute() {
+        AuditVerdict::Blocked(
+            "Relative target path is hard-blocked (use an absolute path or %ENV% variable)"
+                .to_string(),
+        )
+    } else {
+        audit_target(&expanded, resolver, ctx, blocklist)
+    };
+    match verdict {
+        AuditVerdict::Accepted => TargetCheck::Accepted(expanded),
+        AuditVerdict::Blocked(reason) => TargetCheck::Blocked { expanded, reason },
+    }
 }
 
 enum AuditVerdict {

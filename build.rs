@@ -50,6 +50,8 @@ fn main() {
     println!("cargo:rerun-if-changed={}", rc_path.display());
     println!("cargo:rerun-if-changed={}", icon_path.display());
 
+    println!("cargo:rerun-if-changed=build.rs");
+
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
 
@@ -97,5 +99,37 @@ fn main() {
                 println!("cargo:warning=rc.exe not found; skipping icon resource");
             }
         }
+    }
+
+    // Without the manifest, a cross-compiled wgd.exe gets the old controls of Windows 95.
+    if target_os == "windows" && target_env == "gnu" {
+        embed_with_windres(&manifest_dir);
+    }
+}
+
+fn embed_with_windres(manifest_dir: &Path) {
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    let script = out_dir.join("wgd-gnu.rc");
+    let object = out_dir.join("wgd-gnu.o");
+    // 24 is the type of a manifest, and 1 is the id for a program.
+    let mut text = std::fs::read_to_string(manifest_dir.join("wgd.rc")).unwrap_or_default();
+    text.push_str("\n1 24 \"app.manifest\"\n");
+    std::fs::write(&script, text).unwrap();
+    let done = ["x86_64-w64-mingw32-windres", "windres"]
+        .iter()
+        .any(|tool| {
+            let status = Command::new(tool)
+                .current_dir(manifest_dir)
+                .arg("-I")
+                .arg(manifest_dir)
+                .arg(&script)
+                .arg(&object)
+                .status();
+            status.is_ok_and(|s| s.success())
+        });
+    if done {
+        println!("cargo:rustc-link-arg={}", object.display());
+    } else {
+        println!("cargo:warning=windres not found; the controls have the old look");
     }
 }

@@ -4,9 +4,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::core::blocklist::has_parent_traversal;
 use crate::core::context::UserContext;
-use crate::core::diagnostics::audit_rules_toml;
 use crate::core::fs_win32::{get_attributes, is_reparse_point, read_dir_win32};
 use crate::core::projects::PROJECT_RULE_ID;
+use crate::core::rule_store::RuleStore;
 
 /// External rule override file, next to `wgd.exe` or in the state directory.
 pub const EXTERNAL_RULES_FILE: &str = "wgd-rules.toml";
@@ -15,6 +15,10 @@ pub const EMBEDDED_RULES_TOML: &str = include_str!("../../rules/default_rules.to
 
 fn default_true() -> bool {
     true
+}
+
+fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -42,41 +46,41 @@ pub fn add_project_folders(rules: &mut [Rule], folders: &[PathBuf]) {
 
 /// Unknown fields are an error: a typo such as `excludes` would otherwise silently remove a
 /// protection.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Rule {
     pub id: String,
     pub name: String,
     #[serde(default = "default_tier")]
     pub tier: u8,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub category: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub targets: Vec<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exclude: Vec<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub requires_admin: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub process_check: Vec<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub service_hook: Vec<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub resolver: ResolverKind,
     /// One short sentence for people without technical knowledge. The list shows it.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub summary: String,
     /// All details.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub notes: String,
     /// Keep files and folders that were created or modified in the last hours.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub min_age_hours: u32,
     /// The files can be hard links that a project uses too. The scan then counts only the space
     /// that a cleanup returns, which needs more time.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub shared_files: bool,
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", skip_serializing_if = "Clone::clone")]
     pub enabled: bool,
 }
 
@@ -106,114 +110,46 @@ struct RuleFile {
     rules: Vec<Rule>,
 }
 
-/// Loads the embedded default rule bank and optionally merges external `wgd-rules.toml`
-/// from `exe_dir` by rule `id` (override matching `id`, append new `id`, disable via `enabled = false`).
-/// External rules can never bypass the Hard Blocklist.
+/// Loads the embedded rules and the files in `exe_dir`, without the rules that are off.
 pub fn load_rules(exe_dir: Option<&Path>) -> Result<Vec<Rule>, String> {
-    let mut rules = parse_rules_toml(EMBEDDED_RULES_TOML)?;
-
-    if let Some(dir) = exe_dir {
-        let override_path = dir.join(EXTERNAL_RULES_FILE);
-        if override_path.is_file() {
-            let content = std::fs::read_to_string(&override_path)
-                .map_err(|e| format!("Failed to read {}: {e}", override_path.display()))?;
-            let overrides = parse_rules_toml(&content)?;
-            merge_rules(&mut rules, overrides);
-        }
-    }
-
+    let mut rules = match exe_dir {
+        Some(dir) => load_rules_layered_all(None, dir)?,
+        None => parse_rules_toml(EMBEDDED_RULES_TOML)?,
+    };
     rules.retain(|r| r.enabled);
     Ok(rules)
 }
 
-/// Like [`load_rules`], then applies `wgd-rules.toml` from `state_dir` when that is another folder.
-/// An imported rule pack is stored there if the folder of `wgd.exe` is not writable.
+/// Like [`load_rules`], then applies the files in `state_dir` when that is another folder. An
+/// imported rule pack is stored there if the folder of `wgd.exe` is not writable.
 pub fn load_rules_layered(exe_dir: Option<&Path>, state_dir: &Path) -> Result<Vec<Rule>, String> {
     let mut rules = load_rules_layered_all(exe_dir, state_dir)?;
     rules.retain(|r| r.enabled);
     Ok(rules)
 }
 
-/// Loads embedded + external rules from `exe_dir` and `state_dir`, keeping disabled rules
-/// (`enabled = false`) so `scan_all` can add their targets to `covered_paths` and prevent
-/// Signature Discovery or Large Folder Radar from re-flagging explicitly disabled rules.
+/// Keeps the rules that are off, because a scan must know their targets: neither another rule nor
+/// Signature Discovery nor the Large Folder Radar may offer them.
 pub fn load_rules_layered_all(
     exe_dir: Option<&Path>,
     state_dir: &Path,
 ) -> Result<Vec<Rule>, String> {
-    let mut rules = parse_rules_toml(EMBEDDED_RULES_TOML)?;
-
-    if let Some(dir) = exe_dir {
-        let override_path = dir.join(EXTERNAL_RULES_FILE);
-        if override_path.is_file() {
-            let content = std::fs::read_to_string(&override_path)
-                .map_err(|e| format!("Failed to read {}: {e}", override_path.display()))?;
-            merge_rules(&mut rules, parse_rules_toml(&content)?);
-        }
-    }
-
-    let path = state_dir.join(EXTERNAL_RULES_FILE);
-    if exe_dir != Some(state_dir) && path.is_file() {
-        let content = std::fs::read_to_string(&path)
-            .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
-        merge_rules(&mut rules, parse_rules_toml(&content)?);
-    }
-
-    Ok(rules)
+    let entries = RuleStore::new(exe_dir, state_dir).load()?;
+    Ok(entries.into_iter().map(|entry| entry.rule).collect())
 }
 
 /// Merges `pack` into `dir\wgd-rules.toml` by rule `id` and returns the written path.
 ///
 /// Refuses the pack if it is empty or if the Hard Blocklist audit finds a blocked target.
-/// An existing file is kept as `wgd-rules.toml.bak`, because rewriting it drops user comments.
+/// An existing file is kept as `wgd-rules.toml.bak`.
 pub fn install_rule_pack(dir: &Path, pack: &str, ctx: &UserContext) -> Result<PathBuf, String> {
-    let audit = audit_rules_toml(pack, ctx)?;
-    if !audit.blocked_targets.is_empty() {
-        return Err(format!(
-            "Rule pack refused: {} target(s) are hard-blocked",
-            audit.blocked_targets.len()
-        ));
-    }
-    if audit.total_rules == 0 {
-        return Err("Rule pack contains no rules".to_string());
-    }
-
-    std::fs::create_dir_all(dir).map_err(|e| format!("Failed to create {}: {e}", dir.display()))?;
-    let path = dir.join(EXTERNAL_RULES_FILE);
-    let mut rules = Vec::new();
-    if path.is_file() {
-        let existing = std::fs::read_to_string(&path)
-            .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
-        rules = parse_rules_toml(&existing)
-            .map_err(|e| format!("Existing {} is not valid: {e}", path.display()))?;
-        let backup = dir.join(format!("{EXTERNAL_RULES_FILE}.bak"));
-        std::fs::copy(&path, &backup)
-            .map_err(|e| format!("Failed to back up {}: {e}", path.display()))?;
-    }
-    merge_rules(&mut rules, parse_rules_toml(pack)?);
-
-    let merged = rule_pack_toml(rules)?;
-    let temp = dir.join(format!("{EXTERNAL_RULES_FILE}.tmp"));
-    std::fs::write(&temp, merged)
-        .and_then(|()| std::fs::rename(&temp, &path))
-        .map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
-    Ok(path)
+    RuleStore::new(None, dir).install_pack(pack, ctx, |_| true)
 }
 
 pub fn parse_rules_toml(toml_str: &str) -> Result<Vec<Rule>, String> {
     let parsed: RuleFile =
         toml::from_str(toml_str).map_err(|e| format!("Invalid rule TOML: {e}"))?;
     Ok(parsed.rules)
-}
-
-pub fn merge_rules(base: &mut Vec<Rule>, overrides: Vec<Rule>) {
-    for ov in overrides {
-        if let Some(existing) = base.iter_mut().find(|r| r.id == ov.id) {
-            *existing = ov;
-        } else {
-            base.push(ov);
-        }
-    }
 }
 
 pub fn rule_pack_toml(rules: Vec<Rule>) -> Result<String, String> {
