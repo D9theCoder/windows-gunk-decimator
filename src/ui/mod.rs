@@ -4550,18 +4550,27 @@ fn drive_names(held: &[DriveBin]) -> String {
 
 fn empty_bin_question(held: &[DriveBin]) -> String {
     let (bytes, items) = bin_total(held);
-    let list: Vec<String> = held
+    let mut list: Vec<String> = held
         .iter()
         .map(|b| {
             let size = format_bytes(b.content.bytes);
-            format!("- Drive {}: {size}, {} item(s)", b.letter, b.content.items)
+            format!(
+                "- Drive {}: {size}, {} item(s)\n",
+                b.letter, b.content.items
+            )
         })
         .collect();
+    if let [_] = held {
+        // The first sentence already has these numbers.
+        list.clear();
+    } else {
+        list.push("\n".to_string());
+    }
     format!(
-        "This permanently deletes everything in the Recycle Bin of {} ({}, {items} item(s)). That includes items that you or other apps put there, not only those of wgd.\n\n{}\n\nThis cannot be undone. Undo Last Cleanup cannot bring these items back.",
+        "This permanently deletes everything in the Recycle Bin of {} ({}, {items} item(s)). That includes items that you or other apps put there, not only those of wgd.\n\n{}This cannot be undone. Undo Last Cleanup cannot bring these items back.",
         drive_names(held),
         format_bytes(bytes),
-        list.join("\n")
+        list.concat()
     )
 }
 

@@ -24,7 +24,7 @@ process_check = []
 service_hook = []
 resolver = "glob_path"
 min_age_hours = 24
-summary = "Left behind by Windows and apps. Older than one day."
+summary = "Left behind by Windows and apps."
 notes = "Temporary files older than 24 hours, so that running installers keep theirs. Folders of other rules, such as the AI coding agents, are not included. Locked in-use files are skipped automatically."
 
 [[rules]]
@@ -610,7 +610,7 @@ process_check = []
 service_hook = []
 resolver = "glob_path"
 min_age_hours = 24
-summary = "Older than one day. Your chats and settings stay."
+summary = "Temporary files and logs. Your chats and settings stay."
 notes = "Temporary files, debug logs, and MCP server logs older than 24 hours. Open sessions keep theirs."
 
 [[rules]]
@@ -631,7 +631,7 @@ process_check = []
 service_hook = []
 resolver = "glob_path"
 min_age_hours = 24
-summary = "Older than one day. Your chats and settings stay."
+summary = "Temporary files and logs. Your chats and settings stay."
 notes = "Codex logs, sandbox logs, saved hook output, and pasted images older than 24 hours."
 
 [[rules]]
@@ -654,7 +654,7 @@ process_check = []
 service_hook = []
 resolver = "glob_path"
 min_age_hours = 24
-summary = "Older than one day. Your chats and settings stay."
+summary = "Temporary files and logs. Your chats and settings stay."
 notes = "Temporary folders and error reports older than 24 hours. The rest of .gemini\\tmp holds chats and is hard-blocked."
 
 [[rules]]
@@ -678,7 +678,7 @@ process_check = []
 service_hook = []
 resolver = "glob_path"
 min_age_hours = 24
-summary = "Older than one day. Your chats and settings stay."
+summary = "Temporary files and logs. Your chats and settings stay."
 notes = "Debug logs and temporary folders older than 24 hours."
 
 [[rules]]
@@ -716,7 +716,7 @@ process_check = []
 service_hook = []
 resolver = "glob_path"
 min_age_hours = 24
-summary = "Older than one day. Your chats and settings stay."
+summary = "Temporary files and logs. Your chats and settings stay."
 notes = "Saved command output and the debug log, older than 24 hours."
 
 [[rules]]
@@ -735,7 +735,7 @@ process_check = []
 service_hook = []
 resolver = "glob_path"
 min_age_hours = 24
-summary = "Older than one day. Your chats and settings stay."
+summary = "Temporary files and logs. Your chats and settings stay."
 notes = "Cline logs and temporary files older than 24 hours. The cache folder of Cline holds the input history, so it is not a target."
 
 [[rules]]
@@ -753,7 +753,7 @@ process_check = ["goose.exe"]
 service_hook = []
 resolver = "glob_path"
 min_age_hours = 24
-summary = "Older than one day. Your chats and settings stay."
+summary = "Temporary files and logs. Your chats and settings stay."
 notes = "Goose caches and logs older than 24 hours."
 
 [[rules]]
@@ -771,7 +771,7 @@ process_check = ["crush.exe"]
 service_hook = []
 resolver = "glob_path"
 min_age_hours = 24
-summary = "Older than one day. Your chats and settings stay."
+summary = "Temporary files and logs. Your chats and settings stay."
 notes = "Crush cache and server logs older than 24 hours."
 
 [[rules]]

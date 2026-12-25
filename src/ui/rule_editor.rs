@@ -14,21 +14,23 @@ use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateFontIndirectW, DeleteObject, GetObjectW, SetTextColor, HDC, HFONT, LOGFONTW,
+    CreateFontIndirectW, DeleteObject, GetObjectW, InvalidateRect, SetTextColor, HDC, HFONT,
+    LOGFONTW,
 };
 use windows_sys::Win32::System::SystemServices::SS_NOPREFIX;
 use windows_sys::Win32::UI::Controls::{
     SetScrollInfo, BST_CHECKED, DRAWITEMSTRUCT, EM_SETLIMITTEXT, NMCUSTOMDRAW, NMHDR, NM_CUSTOMDRAW,
 };
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, SetFocus};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use super::custom_draw::{self, look, ButtonKind, HeaderStyle};
 use super::dialogs::{edit_lines, pick_folder, show_text};
-use super::gfx::{Align, Rect, Scale};
+use super::gfx::{mix, Align, Rect, Scale};
 use super::modal::{self, title_font, Answer, CardPlace, Tone, WM_CARD_PLACE};
 use super::win::{
-    create_control, instance, measure_text, place, scale, set_text, to_wide, window_text,
+    create_control, instance, measure_text, place, place_quietly, scale, set_text, to_wide,
+    window_text,
 };
 use super::{dropdown, fill_combo, scroll, WindowState};
 use crate::core::engine::{format_bytes, test_rule, ScanItem};
@@ -342,8 +344,12 @@ struct Editor<'a> {
     strong: Cell<HFONT>,
     advanced: Cell<bool>,
     scroll: Cell<i32>,
-    /// Places of the frames around the text boxes, in the panel.
-    frames: RefCell<Vec<RECT>>,
+    /// Highest useful value of `scroll`.
+    scroll_end: Cell<i32>,
+    /// Height below the last question that is still free. The folders of a built-in rule use it.
+    spare: Cell<i32>,
+    /// Places of the frames around the text boxes in the panel, and the ids of the boxes.
+    frames: RefCell<Vec<(RECT, usize)>>,
     findings: RefCell<Vec<Finding>>,
     content: RefCell<Vec<Finding>>,
     check: Cell<u32>,
@@ -441,6 +447,8 @@ unsafe fn run(
         strong: Cell::new(null_mut()),
         advanced: Cell::new(false),
         scroll: Cell::new(0),
+        scroll_end: Cell::new(0),
+        spare: Cell::new(0),
         frames: RefCell::default(),
         findings: RefCell::default(),
         content: RefCell::default(),
@@ -769,7 +777,8 @@ impl Editor<'_> {
         custom_draw::redraw_all(self.hwnd.get());
     }
 
-    /// Places the questions below each other. The panel scrolls if they need more space.
+    /// Places the questions below each other. The panel scrolls if they need more space. The caller
+    /// must draw the panel again.
     unsafe fn layout_panel(&self) {
         let panel = self.panel.get();
         let mut rc: RECT = std::mem::zeroed();
@@ -777,18 +786,27 @@ impl Editor<'_> {
         if rc.right <= 0 || rc.bottom <= 0 {
             return;
         }
-        let height = self.place_parts(rc.right);
-        let scroll = self.scroll.get().min(height - rc.bottom).max(0);
-        if scroll != self.scroll.replace(scroll) {
-            self.place_parts(rc.right);
-        }
+        let mut height = 0;
+        place_quietly(|| {
+            self.spare.set(0);
+            height = self.place_parts(rc.right);
+            if height < rc.bottom && !self.is_own() {
+                self.spare.set(rc.bottom - height);
+                height = self.place_parts(rc.right);
+            }
+            self.scroll_end.set((height - rc.bottom).max(0));
+            let scroll = self.scroll.get().min(self.scroll_end.get());
+            if scroll != self.scroll.replace(scroll) {
+                self.place_parts(rc.right);
+            }
+        });
         let mut info: SCROLLINFO = std::mem::zeroed();
         info.cbSize = size_of::<SCROLLINFO>() as u32;
         // The bar must not disappear, because the width of the questions would change.
         info.fMask = SIF_ALL | SIF_DISABLENOSCROLL;
         info.nMax = height - 1;
         info.nPage = rc.bottom as u32;
-        info.nPos = scroll;
+        info.nPos = self.scroll.get();
         SetScrollInfo(panel, SB_VERT, &info, 1);
         scroll::follow(panel);
     }
@@ -836,7 +854,7 @@ impl Editor<'_> {
                     right: x + w,
                     bottom: y + h,
                 };
-                frames.push(frame);
+                frames.push((frame, ids[2]));
                 place(control, x + px(10), y + px(7), w - px(14), h - px(14));
                 h
             };
@@ -857,7 +875,7 @@ impl Editor<'_> {
                     }
                     framed(left, width - add_w, row(lines))
                 }
-                Kind::Info(lines) => framed(left, width, row(lines)),
+                Kind::Info(lines) => framed(left, width, row(lines) + self.spare.get()),
                 Kind::Choice => {
                     dropdown::place_combo(control, left, y, width.min(px(380)), px(30));
                     px(30)
@@ -877,9 +895,9 @@ impl Editor<'_> {
     }
 
     unsafe fn scroll_to(&self, y: i32) {
-        let old = self.scroll.replace(y.max(0));
-        self.layout_panel();
-        if self.scroll.get() != old {
+        let y = y.clamp(0, self.scroll_end.get());
+        if self.scroll.replace(y) != y {
+            self.layout_panel();
             custom_draw::redraw_all(self.panel.get());
         }
     }
@@ -1039,11 +1057,16 @@ impl Editor<'_> {
                 Kind::Check => BN_SETFOCUS,
                 _ => EN_SETFOCUS,
             };
+            let is_box = !matches!(part.kind(), Kind::Choice | Kind::Check);
+            if is_box && (code == EN_SETFOCUS || code == EN_KILLFOCUS) {
+                // The panel draws the frame of the box.
+                InvalidateRect(self.panel.get(), std::ptr::null(), 1);
+            }
             if code == focus {
                 return self.show_control(id);
             }
             let is_choice = part.kind() == Kind::Choice && code == CBN_SELCHANGE;
-            let is_text = !matches!(part.kind(), Kind::Choice | Kind::Check) && code == EN_CHANGE;
+            let is_text = is_box && code == EN_CHANGE;
             if is_choice {
                 if part == Part::Age {
                     self.layout_panel();
@@ -1100,7 +1123,6 @@ impl Editor<'_> {
         let rule = self.rule();
         let findings = self.problems(&rule);
         if let Some(first) = findings.iter().find(|f| f.level == Level::Error) {
-            let text = first.text.clone();
             self.findings.replace(findings.clone());
             self.show_findings();
             let mut parts = self.parts().into_iter();
@@ -1113,7 +1135,8 @@ impl Editor<'_> {
                 let part = if hours { Part::Hours } else { part };
                 SetFocus(self.item(part.control()));
             }
-            return self.set_status(&format!("Not saved. {text}"));
+            // The reason is next to the field, which has the focus now.
+            return self.set_status("Not saved. Correct the marked field.");
         }
         let result = match &self.mode {
             Mode::Own { opened } => {
@@ -1289,11 +1312,17 @@ impl Editor<'_> {
         let scale = Scale::of(self.state.dpi.get());
         let back = palette.window;
         let frames = self.frames.borrow();
+        let focused = GetDlgCtrlID(GetFocus()) as usize;
         self.state.gfx.paint(hdc, &rc, Some(back), back, &|p| {
-            for frame in frames.iter() {
+            for (frame, id) in frames.iter() {
                 let frame = Rect::of(frame);
+                let (width, color) = if *id == focused {
+                    (scale.px(2.0), palette.safe)
+                } else {
+                    (1.0, mix(palette.line, palette.muted, 0.5))
+                };
                 p.fill_round(frame, scale.px(4.0), palette.surface);
-                p.stroke_round(frame, scale.px(4.0), 1.0, palette.line);
+                p.stroke_round(frame, scale.px(4.0), width, color);
             }
         });
     }
@@ -1384,7 +1413,7 @@ fn test_text(result: &Result<Vec<ScanItem>, String>) -> (String, String) {
     }
     let mut body = String::new();
     for (size, path) in found.iter().take(MAX_PATHS) {
-        body.push_str(&format!("{:>10}   {path}\n", format_bytes(*size)));
+        body.push_str(&format!("{}\t{path}\n", format_bytes(*size)));
     }
     if found.len() > MAX_PATHS {
         body.push_str(&format!("(+{} more)\n", found.len() - MAX_PATHS));

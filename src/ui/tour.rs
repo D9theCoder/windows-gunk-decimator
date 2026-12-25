@@ -178,7 +178,7 @@ const STOPS: [Stop; 21] = [
         target: Controls(&[IDC_BTN_SELECT]),
         view: View::Clean,
         parts: &[
-            Text("Changes many check marks with one click. You can select all safe items, remove all check marks, or hide the current item in all later scans."),
+            Text("Changes many check marks with one click. You can select all safe items, remove all check marks, go back to the default, or hide the current item in all later scans."),
         ],
     },
     Stop {

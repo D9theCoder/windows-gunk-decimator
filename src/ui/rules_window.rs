@@ -134,7 +134,7 @@ fn detail(entry: &RuleEntry) -> String {
     }
     if rule.min_age_hours > 0 {
         let age = plain_age(rule.min_age_hours);
-        text = format!("Keeps files newer than {age}. {text}");
+        text = format!("{text} Files newer than {age} stay.");
     }
     text
 }
@@ -344,9 +344,14 @@ impl RulesWindow<'_> {
         SendMessageW(list, LB_SETTOPINDEX, top.max(0) as WPARAM, 0);
         if let Some(selected) = selected {
             SendMessageW(list, LB_SETCURSEL, selected, 0);
-            // The heading above the first rules stays visible.
+            // The heading above the first rule of a section stays visible.
+            let first = SendMessageW(list, LB_GETTOPINDEX, 0, 0) as usize;
+            let heading = selected.saturating_sub(1);
+            let is_heading = matches!(self.lines.borrow().get(heading), Some(Line::Heading(_)));
             if top <= 0 && selected < 6 {
                 SendMessageW(list, LB_SETTOPINDEX, 0, 0);
+            } else if first == selected && is_heading {
+                SendMessageW(list, LB_SETTOPINDEX, heading, 0);
             }
         }
         SendMessageW(list, WM_SETREDRAW, 1, 0);
@@ -594,7 +599,8 @@ impl RulesWindow<'_> {
                     let end = size.w - scale.px(18.0);
                     let tag_place = Rect::new(end - tag_w, scale.px(6.0), tag_w, scale.px(20.0));
                     p.text(tag, tag_place, scale.small(), Align::Left, muted);
-                    let strength = if on { 1.0 } else { 0.65 };
+                    let faint = !on && !self.state.theme.is_high_contrast();
+                    let strength = if faint { 0.65 } else { 1.0 };
                     let name_w = end - x - tag_w - scale.px(12.0);
                     let name = Rect::new(x, scale.px(5.0), name_w, scale.px(21.0));
                     p.text(
@@ -782,7 +788,7 @@ mod tests {
             panic!("{found:?}");
         };
         assert_eq!(entries[index].rule.id, "windows-user-temp");
-        assert!(spoken(&entries[index]).contains(", on. Keeps files newer than 24 hours."));
+        assert!(spoken(&entries[index]).contains(" Files newer than 24 hours stay."));
         assert!(matches!(lines_of(&entries, "zzzz")[..], [Line::Empty(_)]));
     }
 

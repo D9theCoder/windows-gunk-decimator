@@ -20,6 +20,7 @@ You can now change every rule in the window. You no longer need to edit a TOML f
 ### Fixes
 
 - The rule for Kiro CLI could delete a folder that also holds its chats and sign-in. It now cleans only the log folder.
+- A long folder name in the **Disk map** no longer runs into the arrow of its field.
 - Cleanups that end in the same second have the correct order in the history.
 - The Hard Blocklist now also protects the sessions, settings, sign-ins, skills, and memory of many AI coding agents.
 

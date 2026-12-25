@@ -20,7 +20,9 @@ use windows_sys::Win32::UI::Controls::{
     },
     DRAWITEMSTRUCT,
 };
-use windows_sys::Win32::UI::Controls::{EM_SETLIMITTEXT, NMCUSTOMDRAW, NMHDR, NM_CUSTOMDRAW};
+use windows_sys::Win32::UI::Controls::{
+    EM_SETLIMITTEXT, EM_SETTABSTOPS, NMCUSTOMDRAW, NMHDR, NM_CUSTOMDRAW,
+};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::UI::Shell::{
     SHBrowseForFolderW, SHGetPathFromIDListW, BIF_NEWDIALOGSTYLE, BIF_NONEWFOLDERBUTTON,
@@ -687,6 +689,14 @@ pub(super) unsafe fn show_text(state: &WindowState, title: &str, header: &str, b
         buttons: Vec::new(),
         on_init: Box::new(|d| {
             d.set_header(header);
+            // A tab after a size, so that all paths start at the same place.
+            let stop = 48u32;
+            SendMessageW(
+                d.item(IDD_BODY),
+                EM_SETTABSTOPS,
+                1,
+                &raw const stop as LPARAM,
+            );
             d.set_body(body);
         }),
         on_command: Box::new(|_, _| {}),

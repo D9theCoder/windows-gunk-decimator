@@ -885,6 +885,37 @@ unsafe fn edit_the_rules(state: &WindowState) {
     state.update_activity();
 }
 
+/// Pictures of My Rules and of both forms, for each theme and size.
+unsafe fn picture_the_rules(state: &WindowState, suffix: &'static str) {
+    use super::rule_editor::test_ids as form;
+    use super::rules_window::test_ids as list;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SB_PAGEDOWN, WM_VSCROLL};
+    let show = || super::rules_window::show(state);
+    with_dialog(state, "WgdRulesClass", show, move |main, card| {
+        let picture = |name: &str| snapshot(main, &format!("{name}-{suffix}"));
+        picture("rules");
+        stays_inside(card, main, "rules");
+        set_text(GetDlgItem(card, list::SEARCH as i32), "windows-user-temp");
+        for (button, name) in [(list::EDIT, "rule-built-in"), (list::NEW, "rule-new")] {
+            PostMessageW(card, WM_COMMAND, button, 0);
+            let editor = next_card(main, "WgdRuleEditorClass");
+            stays_inside(editor, main, name);
+            picture(name);
+            if button == list::NEW {
+                let panel = GetDlgItem(editor, form::PANEL as i32);
+                SendMessageW(panel, WM_COMMAND, form::ADVANCED, 0);
+                // More often than necessary: the frames must stay at the end.
+                for _ in 0..12 {
+                    SendMessageW(panel, WM_VSCROLL, SB_PAGEDOWN as WPARAM, 0);
+                }
+                picture("rule-end");
+            }
+            PostMessageW(editor, WM_CLOSE, 0, 0);
+            wait_closed(editor);
+        }
+    });
+}
+
 /// The list remembers what the user selects, until the rule changes. Uses the rule "my-test-cache"
 /// of `edit_the_rules`.
 unsafe fn remember_the_selection(state: &WindowState) {
@@ -1221,6 +1252,8 @@ fn the_bin_question_names_all_drives_and_the_items_of_others() {
         assert!(text.contains(part), "{part}: {text}");
     }
     assert_eq!(drive_names(&held[..1]), "drive C:");
+    let one = empty_bin_question(&held[..1]);
+    assert!(one.contains("drive C: (3.00 GB, 12 item(s))") && !one.contains("- Drive"));
 }
 
 #[test]
@@ -1426,6 +1459,7 @@ fn exercise_window(direct2d: bool) {
         state.show_tree(false);
         assert!(!state.tree.is_visible());
         snapshot(hwnd, "main-light-no-tree");
+        picture_the_rules(&state, "light");
         explore_the_map(&state, &fixture);
         state.choose_theme(Some(true));
 
@@ -1471,6 +1505,7 @@ fn exercise_window(direct2d: bool) {
         );
         snapshot(hwnd, "main-min-size");
         controls_do_not_overlap(&state, "smallest window");
+        picture_the_rules(&state, "min-size");
         state.show_view(View::Map);
         controls_do_not_overlap(&state, "smallest window with the map");
         // The icon and the margins need about 48 pixels.
@@ -1510,6 +1545,7 @@ fn exercise_window(direct2d: bool) {
         state.follow_windows_theme();
         assert!(state.theme.is_high_contrast());
         snapshot(hwnd, "main-high-contrast");
+        picture_the_rules(&state, "high-contrast");
         state.show_view(View::Map);
         snapshot(hwnd, "map-high-contrast");
         state.show_view(View::Clean);
@@ -1517,6 +1553,7 @@ fn exercise_window(direct2d: bool) {
         state.follow_windows_theme();
         assert!(!state.theme.is_high_contrast());
         snapshot(hwnd, "main-150-percent");
+        picture_the_rules(&state, "150-percent");
 
         open_the_filter(&state);
         change_without_a_flash(&state);
