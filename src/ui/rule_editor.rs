@@ -790,7 +790,7 @@ impl Editor<'_> {
         info.nPage = rc.bottom as u32;
         info.nPos = scroll;
         SetScrollInfo(panel, SB_VERT, &info, 1);
-        SendMessageW(panel, WM_STYLECHANGED, 0, 0);
+        scroll::follow(panel);
     }
 
     /// Returns the height of all questions.
