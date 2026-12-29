@@ -249,7 +249,9 @@ fn large_files_have_an_age_and_protected_ones_are_locked() {
         names,
         [("old.iso", false), ("film.mp4", true), ("pak.bin", true)]
     );
-    let now = found[1].mtime.max(found[1].ctime);
+    // File times can be some milliseconds behind the clock that `make_old` uses.
+    const HOUR: u64 = 3600 * 10_000_000;
+    let now = found[1].mtime.max(found[1].ctime) + HOUR;
     assert_eq!(found[0].idle_days(now), 400);
     assert_eq!(found[1].idle_days(now), 0);
 }
