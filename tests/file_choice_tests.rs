@@ -205,6 +205,45 @@ fn linked_files_count_only_the_space_that_comes_back() {
     assert_eq!((item.bytes, item.linked_bytes), (1000, 3000));
 }
 
+#[test]
+fn a_part_of_the_old_workspaces_counts_only_its_own_files() {
+    let folder = Folder::new("workspaces");
+    let ctx = folder.ctx();
+    let storage = ctx.app_data.join(r"Code\User\workspaceStorage");
+    for (name, chats) in [("one", 1), ("two", 5)] {
+        // A drive that is always there, and a project that is not.
+        let project = format!(r#"{{"folder":"file:///c%3A/wgd-missing-project-{name}"}}"#);
+        file(
+            &storage.join(name).join("workspace.json"),
+            project.as_bytes(),
+        );
+        for index in 0..chats {
+            let chat = storage.join(name).join(format!(r"chats\{index}\chat.json"));
+            file(&chat, &[1; 1000]);
+        }
+    }
+    let items = scan_all(&ctx, &[], &HashSet::new(), |_, _, _| {}).items;
+    let mut item = items.into_iter().find(|i| i.opt_in.is_some()).unwrap();
+    let all = (item.bytes, item.files, item.dirs);
+    assert_eq!((item.paths.len(), item.files), (2, 8));
+    assert!(can_choose(&item));
+
+    let blocklist = HardBlocklist::from_context(&ctx);
+    let go = AtomicBool::new(false);
+    let parts = list_parts(&item, &blocklist, &go);
+    let small = parts.iter().find(|p| p.path.ends_with("one")).unwrap();
+    assert!(narrow(
+        &mut item,
+        std::slice::from_ref(&small.path),
+        &blocklist,
+        &go
+    ));
+    assert_eq!((item.bytes, item.files), (small.bytes, 2));
+    assert!(item.dirs < all.2);
+    widen(&mut item);
+    assert_eq!((item.bytes, item.files, item.dirs), all);
+}
+
 fn search<T>(ctx: &UserContext, ignored: &[&Path], work: impl FnOnce(&Search) -> T) -> T {
     use windows_gunk_decimator::core::blocklist::normalize_for_match;
     let blocklist = HardBlocklist::from_context(ctx);

@@ -206,14 +206,18 @@ pub fn narrow(
         delete_root_dirs: item.delete_root_dirs,
         opt_in_labels: std::mem::replace(&mut item.opt_in_labels, labels),
     };
+    let limits = limits(item, cancel);
     if item.opt_in.is_some() {
         // The scan already measured these folders, with other protections than here.
         let sizes = whole.paths.iter().zip(&whole.path_bytes);
         let bytes = |path: &PathBuf| sizes.clone().find(|(p, _)| *p == path).map_or(0, |s| *s.1);
         item.path_bytes = paths.iter().map(bytes).collect();
         item.bytes = item.path_bytes.iter().sum();
+        let everything = HardBlocklist::measure_only();
+        let measured = measure_targets(&paths, &item.excludes, &everything, &limits);
+        item.files = measured.total.files;
+        item.dirs = measured.total.dirs;
     } else {
-        let limits = limits(item, cancel);
         let measured = measure_targets(&paths, &item.excludes, blocklist, &limits);
         item.path_bytes = measured.path_bytes;
         item.linked_bytes = measured.linked_bytes;
