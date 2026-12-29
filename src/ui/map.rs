@@ -737,6 +737,47 @@ impl DiskMapView {
         state.sync_map_buttons();
     }
 
+    /// Opens the folder that holds `path` and selects its box. Returns `false` if the map does not
+    /// have it.
+    pub unsafe fn show_path(&self, state: &WindowState, path: &Path) -> bool {
+        let steps = {
+            let map = self.map.borrow();
+            let Some(map) = map.as_ref() else {
+                return false;
+            };
+            let Ok(rest) = path.strip_prefix(&map.path) else {
+                return false;
+            };
+            let mut node = &map.root;
+            let mut steps = Vec::new();
+            for part in rest.components() {
+                let name = part.as_os_str().to_string_lossy().to_lowercase();
+                let mut children = node.children.iter();
+                let Some(index) = children.position(|c| c.name.to_lowercase() == name) else {
+                    break;
+                };
+                node = &node.children[index];
+                if node.children.is_empty() {
+                    break;
+                }
+                steps.push(Step::Child(index));
+            }
+            steps
+        };
+        self.steps.replace(steps);
+        self.selected.set(0);
+        self.rebuild(state);
+        let index = {
+            let level = self.level.borrow();
+            let mut tiles = level.tiles.iter();
+            tiles.position(|t| t.path.as_deref() == Some(path))
+        };
+        self.select(index.unwrap_or(0));
+        state.sync_map_buttons();
+        SetFocus(self.hwnd.get());
+        true
+    }
+
     pub unsafe fn go_up(&self, state: &WindowState) {
         let depth = self.steps.borrow().len();
         if depth > 0 {

@@ -1,4 +1,4 @@
-//! Dialogs with one large body: rule audit/import, ignore list, cleanup history, WSL disk shrinker.
+//! Dialogs with one large body: rule audit/import, ignore list, project folders, WSL disk shrinker.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
@@ -51,8 +51,7 @@ use super::win::{
 };
 use super::{create_name, dropdown, scroll, WindowState};
 use crate::core::diagnostics::{
-    audit_rules_toml, generate_wsl_repack_guide, load_cleanup_history, CleanupHistoryEntry,
-    RuleAuditReport, WslRepackGuide,
+    audit_rules_toml, generate_wsl_repack_guide, RuleAuditReport, WslRepackGuide,
 };
 use crate::core::engine::format_bytes;
 use crate::core::fs_win32::file_size_exact;
@@ -87,7 +86,6 @@ const PRIMARY_BUTTONS: [usize; 4] = [IDD_INSTALL, IDD_SAVE_RULE, IDD_SHRINK, IDD
 
 const TITLE_HEIGHT: i32 = 28;
 const MAX_RULE_PACK_BYTES: u64 = 1024 * 1024;
-const MAX_HISTORY_ENTRIES: usize = 200;
 const MAX_TEXT_LENGTH: WPARAM = 0x7FFF_FFFE;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1055,87 +1053,6 @@ fn external_rules_status(exe_dir: Option<&Path>, state_dir: &Path) -> String {
     }
 }
 
-pub unsafe fn show_history(state: &WindowState) {
-    let history = load_cleanup_history(&state.state_dir);
-    let live = history.iter().filter(|h| !h.dry_run);
-    let freed: u64 = live
-        .clone()
-        .fold(0u64, |acc, h| acc.saturating_add(h.total_bytes_freed));
-    let header = format!(
-        "Cleanups and previews: {} ({} cleanups)   Total freed: {}\nFolder of the logs: {}",
-        history.len(),
-        live.count(),
-        format_bytes(freed),
-        state.state_dir.display()
-    );
-    let body = history_text(&history);
-    let dialog = Dialog {
-        state,
-        title: "Cleanup History".to_string(),
-        size: (760, 500),
-        has_combo: false,
-        check_box: None,
-        body: Body::Text,
-        buttons: vec![button(IDD_OPEN_FOLDER, "Open Logs Folder", 130)],
-        on_init: Box::new(move |d| {
-            d.set_header(&header);
-            d.set_body(&body);
-        }),
-        on_command: Box::new(|d, _| d.open_state_folder()),
-        hwnd: Cell::new(null_mut()),
-        body_frame: Cell::default(),
-    };
-    dialog.run();
-}
-
-fn history_text(history: &[CleanupHistoryEntry]) -> String {
-    if history.is_empty() {
-        return "There was no cleanup yet.".to_string();
-    }
-    let mut out = String::new();
-    for h in history.iter().take(MAX_HISTORY_ENTRIES) {
-        out.push_str(&format!(
-            "{}   [{}]   {}\n    {} {} in {} files, {} item(s); {} in use, {} protected\n",
-            h.timestamp.replace('T', " "),
-            if h.dry_run { "Preview" } else { "Cleanup" },
-            if h.is_elevated {
-                "Administrator"
-            } else {
-                "Standard"
-            },
-            if h.dry_run { "Would free" } else { "Freed" },
-            format_bytes(h.total_bytes_freed),
-            group_digits(h.total_files_deleted),
-            h.rule_count,
-            group_digits(h.total_skipped_locked),
-            group_digits(h.total_skipped_blocked)
-        ));
-        if h.total_bytes_recycled > 0 {
-            let verb = if h.dry_run { "Would go" } else { "Moved" };
-            let size = format_bytes(h.total_bytes_recycled);
-            out.push_str(&format!("    {verb} to the Recycle Bin: {size}\n"));
-        }
-        for d in &h.drive_deltas {
-            let sign = if d.delta_bytes < 0 { '-' } else { '+' };
-            out.push_str(&format!(
-                "    {} free space {sign}{} ({} -> {})\n",
-                d.root,
-                format_bytes(d.delta_bytes.unsigned_abs()),
-                format_bytes(d.free_before),
-                format_bytes(d.free_after)
-            ));
-        }
-        out.push('\n');
-    }
-    if history.len() > MAX_HISTORY_ENTRIES {
-        out.push_str(&format!(
-            "... {} older run(s) are not shown.",
-            history.len() - MAX_HISTORY_ENTRIES
-        ));
-    }
-    out
-}
-
 pub unsafe fn show_wsl_assistant(state: &WindowState) {
     let distros = registered_wsl_distros();
     let mut known = state.wsl_reports.borrow().clone();
@@ -1323,7 +1240,6 @@ fn copy_ready_commands(guide: &WslRepackGuide) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::diagnostics::DriveSpaceDelta;
 
     #[test]
     fn copied_wsl_commands_never_contain_a_live_unregister() {
@@ -1334,32 +1250,5 @@ mod tests {
         for line in text.lines().filter(|l| l.contains("--unregister")) {
             assert!(line.starts_with('#'), "live destructive line: {line}");
         }
-    }
-
-    #[test]
-    fn history_text_shows_mode_and_signed_drive_delta() {
-        let entry = CleanupHistoryEntry {
-            path: PathBuf::from("wgd-log-x.json"),
-            timestamp: "2026-01-02T03:04:05".into(),
-            dry_run: false,
-            total_bytes_recycled: 0,
-            is_elevated: true,
-            total_bytes_freed: 2048,
-            total_files_deleted: 1500,
-            total_skipped_locked: 1,
-            total_skipped_blocked: 0,
-            rule_count: 2,
-            drive_deltas: vec![DriveSpaceDelta {
-                root: r"C:\".into(),
-                free_before: 4096,
-                free_after: 2048,
-                delta_bytes: -2048,
-            }],
-        };
-        let text = history_text(&[entry]);
-        assert!(text.contains("2026-01-02 03:04:05   [Cleanup]   Administrator"));
-        assert!(text.contains("Freed 2.0 KB in 1,500 files, 2 item(s); 1 in use, 0 protected"));
-        assert!(text.contains(r"C:\ free space -2.0 KB (4.0 KB -> 2.0 KB)"));
-        assert!(history_text(&[]).contains("no cleanup yet"));
     }
 }

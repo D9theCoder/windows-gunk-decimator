@@ -1,18 +1,24 @@
 //! Main window: menu bar, layout, filterable master-row model, worker queue, and actions.
 
 mod access;
+mod changes;
 mod cover;
 mod custom_draw;
 mod dialogs;
 mod dropdown;
+mod files;
 mod frames;
 mod gfx;
 mod groups;
+mod history;
 mod map;
 mod modal;
+mod parts;
+mod picker;
 mod rule_editor;
 mod rules_window;
 mod scroll;
+mod space;
 mod summary;
 #[cfg(test)]
 mod tests;
@@ -95,18 +101,22 @@ use crate::core::engine::{
     plan_recycling, running_hits, scan_all_with, split_by_drive, CleanupReport, RuleCleanResult,
     ScanItem, ScanReport,
 };
+use crate::core::finder::{same_content, FoundFile};
 use crate::core::folder_index::Store;
 use crate::core::fs_win32::{canonicalize_drive_root, read_dir_nt};
 use crate::core::last_scan::{plain_time, LastScan};
 use crate::core::opt_in::OptInKind;
+use crate::core::parts::{narrow, widen, Part};
 use crate::core::recycle::{
     empty_bins, filled_bins, last_undoable, look_into, restore, Bins, DriveBin, WindowsBins,
 };
 use crate::core::resolvers::{WslDiskReport, DEFAULT_RADAR_THRESHOLD_BYTES};
 use crate::core::rule_store::RuleStore;
 use crate::core::rules::{add_project_folders, load_rules_layered_all, ResolverKind};
+use crate::core::snapshots::{Kind, Snapshots};
 use crate::core::system::{list_running_processes, UiSettings, UserState, Win32ServiceController};
 use crate::core::update::{self, Update};
+use crate::core::windows_space::WindowsSpace;
 use crate::core::wsl::{
     build_wsl_commands, execute_wsl_cleanup, RealWslExecutor, WslCleanupOptions, WslCleanupSummary,
 };
@@ -163,6 +173,7 @@ const IDC_MAP: usize = 1029;
 const IDC_BTN_LOG: usize = 1030;
 const IDC_BTN_UPDATE: usize = 1031;
 const IDC_BTN_TUTORIAL: usize = 1032;
+const IDC_BTN_CHANGES: usize = 1033;
 const IDC_ESCAPE: usize = IDCANCEL as usize;
 
 const IDM_CTX_OPEN_EXPLORER: usize = 2001;
@@ -173,6 +184,7 @@ const IDM_CTX_INSPECT_TREE: usize = 2005;
 const IDM_CTX_PERSONAL_RULE: usize = 2006;
 const IDM_CTX_OPEN_LEVEL: usize = 2007;
 const IDM_CTX_NEVER_SCAN: usize = 2008;
+const IDM_CTX_CHOOSE: usize = 2009;
 
 const IDM_IMPORT_RULES: usize = 2101;
 const IDM_EXIT: usize = 2102;
@@ -195,6 +207,11 @@ const IDM_TUTORIAL: usize = 2118;
 const IDM_UNDO: usize = 2119;
 const IDM_MY_RULES: usize = 2120;
 const IDM_SELECT_DEFAULT: usize = 2121;
+const IDM_CHANGES: usize = 2122;
+const IDM_LARGE_FILES: usize = 2123;
+const IDM_DUPLICATES: usize = 2124;
+const IDM_WINDOWS_SPACE: usize = 2125;
+const IDM_CHOOSE_PARTS: usize = 2126;
 
 /// Part of the missing way that the progress line goes in one second, as a rate.
 const PROGRESS_RATE: f32 = 14.0;
@@ -250,6 +267,10 @@ enum UiEvent {
     ScanComplete(ScanReport),
     /// With the complete Recycle Bins of the drives where it moved something.
     CleanComplete(CleanupReport, Vec<DriveBin>),
+    /// No chosen duplicate has an equal copy any more, or the user stopped the comparison.
+    NoCopyLeft {
+        stopped: bool,
+    },
     /// The current sizes, before the question.
     BinsMeasured(Vec<DriveBin>),
     BinsEmptied {
@@ -266,6 +287,27 @@ enum UiEvent {
     UpdateFinished(Result<(), String>),
     TreeReady(TreeResult),
     Drives(Vec<DriveSpaceInfo>),
+    /// `None` if the user stopped it.
+    PartsListed {
+        uid: u64,
+        parts: Option<Vec<Part>>,
+    },
+    PartsMeasured {
+        uid: u64,
+        item: Box<ScanItem>,
+        checked: bool,
+    },
+    LargeFiles {
+        found: Vec<FoundFile>,
+        searched: u64,
+        canceled: bool,
+    },
+    Duplicates {
+        groups: Vec<Vec<FoundFile>>,
+        canceled: bool,
+    },
+    /// `None` if the user stopped it.
+    WindowsMeasured(Option<Vec<WindowsSpace>>),
     LogLine(String),
     WslCleanComplete(WslCleanupSummary),
     WslShrinkComplete {
@@ -562,6 +604,7 @@ struct WindowControls {
     btn_map_up: HWND,
     cmb_radar: HWND,
     btn_radar: HWND,
+    btn_changes: HWND,
     map: HWND,
     btn_log: HWND,
     activity: HWND,
@@ -968,11 +1011,17 @@ const MENUS: [(&str, &[(usize, &str)]); 5] = [
     (
         "&Tools",
         &[
+            (IDM_CHANGES, "What &Grew..."),
+            (IDM_LARGE_FILES, "&Large and Old Files..."),
+            (IDM_DUPLICATES, "&Duplicate Files..."),
+            (IDM_WINDOWS_SPACE, "Windows Spac&e..."),
+            (0, ""),
             (IDM_MY_RULES, "My &Rules..."),
             (IDM_IGNORE_LIST, "&Hidden Items..."),
             (IDM_PROJECT_FOLDERS, "&Project Folders..."),
             (IDM_UNDO, "&Undo Last Cleanup..."),
             (IDM_HISTORY, "Cleanup H&istory..."),
+            (0, ""),
             (IDM_WSL_ASSISTANT, "Shrink &WSL Disk..."),
             (IDC_BTN_WSL, "&Clean WSL Caches..."),
         ],
@@ -1008,11 +1057,12 @@ const MENUS: [(&str, &[(usize, &str)]); 5] = [
     ),
 ];
 
-const SELECT_MENU: [(usize, &str); 5] = [
+const SELECT_MENU: [(usize, &str); 6] = [
     (IDC_BTN_SEL_T1, "All &Safe Items"),
     (IDC_BTN_SEL_NONE, "&Nothing"),
     (IDM_SELECT_DEFAULT, "&Reset to Default"),
     (0, ""),
+    (IDM_CHOOSE_PARTS, "&Parts of the Current Item..."),
     (IDC_BTN_IGNORE, "&Hide the Current Item"),
 ];
 
@@ -1481,6 +1531,7 @@ impl WindowState {
             IDC_CMB_RADAR,
         );
         let btn_radar = push("Measure", IDC_BTN_RADAR);
+        let btn_changes = push("Changes...", IDC_BTN_CHANGES);
         let map = make(map::MAP_CLASS, "Disk Map", WS_TABSTOP, IDC_MAP);
         self.map.set_window(map);
         let btn_log = push("Log", IDC_BTN_LOG);
@@ -1515,6 +1566,7 @@ impl WindowState {
             btn_map_up,
             cmb_radar,
             btn_radar,
+            btn_changes,
             map,
             btn_log,
             activity,
@@ -1800,7 +1852,7 @@ impl WindowState {
         for control in [c.edt_filter, c.cmb_filter, c.btn_select, c.listview] {
             ShowWindow(control, show(clean_view));
         }
-        for control in [c.btn_map_up, c.cmb_radar, c.btn_radar, c.map] {
+        for control in [c.btn_map_up, c.cmb_radar, c.btn_radar, c.btn_changes, c.map] {
             ShowWindow(control, show(!clean_view));
         }
 
@@ -1810,12 +1862,14 @@ impl WindowState {
             let measure_w = px(104);
             place(c.btn_map_up, margin, tools_y, up_w, row_h);
             let combo_x = margin + up_w + gap;
-            let combo_w = (inner_w - up_w - measure_w - 2 * gap).clamp(px(120), px(460));
+            let combo_w = (inner_w - up_w - 2 * measure_w - 3 * gap).clamp(px(120), px(460));
             dropdown::place_combo(c.cmb_radar, combo_x, tools_y, combo_w, row_h);
             // Resizing an editable combo box selects its whole text.
             SendMessageW(c.cmb_radar, CB_SETEDITSEL, 0, 0);
             let measure_x = combo_x + combo_w + gap;
             place(c.btn_radar, measure_x, tools_y, measure_w, row_h);
+            let changes_x = measure_x + measure_w + gap;
+            place(c.btn_changes, changes_x, tools_y, measure_w, row_h);
             place(c.map, margin, content_y - px(4), inner_w, content_h + px(4));
             return;
         }
@@ -1948,6 +2002,7 @@ impl WindowState {
             custom_draw::redraw(c.btn_scan);
             custom_draw::redraw(c.btn_clean);
             custom_draw::redraw(c.btn_radar);
+            custom_draw::redraw(c.btn_changes);
             self.update_activity();
         }
         // The focus must not stay in a control that is now hidden.
@@ -2028,6 +2083,7 @@ impl WindowState {
             }
             IDC_BTN_MAP_UP => (look(ButtonKind::Normal, Some(icon::UP)), false),
             IDC_BTN_RADAR => (look(ButtonKind::Primary, Some(icon::REFRESH)), false),
+            IDC_BTN_CHANGES => (look(ButtonKind::Normal, None), false),
             IDC_BTN_LOG => (look(ButtonKind::Quiet, Some(log_icon)), false),
             IDC_BTN_UPDATE => (look(ButtonKind::Quiet, Some(icon::DOWNLOAD)), false),
             IDC_BTN_ADMIN => (look(ButtonKind::Quiet, Some(icon::SHIELD)), false),
@@ -2283,6 +2339,7 @@ impl WindowState {
             c.btn_scan,
             c.btn_clean,
             c.btn_radar,
+            c.btn_changes,
             c.chk_dry_run,
             c.btn_select,
             c.cmb_radar,
@@ -2317,6 +2374,11 @@ impl WindowState {
             IDM_PROJECT_FOLDERS,
             IDM_PERSONAL_RULE,
             IDM_MY_RULES,
+            IDM_CHANGES,
+            IDM_LARGE_FILES,
+            IDM_DUPLICATES,
+            IDM_WINDOWS_SPACE,
+            IDM_CHOOSE_PARTS,
         ] {
             let off = busy
                 || (id == IDC_BTN_ADMIN && self.ctx.is_elevated)
@@ -2622,9 +2684,15 @@ impl WindowState {
             let default = row.scan_item.as_ref().is_some_and(|i| i.checked_default);
             row.checked = default && !row.read_only;
             row.remembered = false;
+            if let Some(mut item) = row.scan_item.take_if(|i| i.whole.is_some()) {
+                widen(&mut item);
+                row.use_item(item, self.ctx.is_elevated);
+            }
         }
         self.save_choices();
-        self.sync_checks();
+        let selected = self.selected_uid();
+        self.rebuild_list(selected);
+        self.map.rebuild(self);
         self.log("The selection is back to the default. wgd forgot your earlier choices.");
     }
 
@@ -2695,7 +2763,24 @@ impl WindowState {
             IDM_IGNORE_LIST => dialogs::manage_ignore_list(self),
             IDM_PROJECT_FOLDERS => dialogs::manage_project_folders(self),
             IDM_UNDO => self.undo_last_cleanup(),
-            IDM_HISTORY => dialogs::show_history(self),
+            IDM_HISTORY => history::show(self),
+            IDC_BTN_CHANGES | IDM_CHANGES => self.show_changes(),
+            IDM_LARGE_FILES => self.ask_large_files(),
+            IDM_DUPLICATES => self.ask_duplicates(),
+            IDM_WINDOWS_SPACE => self.measure_windows(),
+            IDM_CHOOSE_PARTS => match self.selected_master_index() {
+                Some(index) if self.rows.borrow()[index].can_choose() => self.choose_parts(index),
+                Some(_) => self.tell(
+                    "Parts of the Current Item",
+                    "wgd can clean this item only as a whole.",
+                    Tone::Info,
+                ),
+                None => self.tell(
+                    "Parts of the Current Item",
+                    "Click an item in the list first, not a group.",
+                    Tone::Info,
+                ),
+            },
             IDM_WSL_ASSISTANT => dialogs::show_wsl_assistant(self),
             IDM_TOGGLE_TREE => self.show_tree(!self.tree.is_wanted()),
             IDM_REFRESH_DRIVES => {
@@ -3029,8 +3114,12 @@ impl WindowState {
                 if live && recycled > 0 {
                     self.nothing_to_undo.set(false);
                 }
+                let preview = report.dry_run.then(|| report.clone());
                 self.show_clean_report(report);
                 self.finish_operation();
+                if let Some(report) = preview {
+                    self.tell_file_preview(&report);
+                }
                 if live {
                     self.refresh_drives();
                     if let Some(index) = self.selected_master_index() {
@@ -3078,7 +3167,43 @@ impl WindowState {
                 // More drives can need another line.
                 self.layout();
             }
+            UiEvent::NoCopyLeft { stopped } => {
+                self.finish_operation();
+                if let Some(index) = self.selected_master_index() {
+                    self.inspect_row(index);
+                }
+                if stopped {
+                    self.log("Stopped. Nothing was changed.");
+                } else {
+                    let text = "The copies changed after the search, so wgd kept all files. Search again to see the current duplicates.";
+                    self.tell("Nothing was moved", text, Tone::Info);
+                }
+            }
             UiEvent::LogLine(line) => self.log(&line),
+            UiEvent::PartsListed { uid, parts } => {
+                self.finish_operation();
+                self.show_parts(uid, parts);
+            }
+            UiEvent::PartsMeasured { uid, item, checked } => {
+                self.finish_operation();
+                self.set_parts(uid, *item, checked);
+            }
+            UiEvent::LargeFiles {
+                found,
+                searched,
+                canceled,
+            } => {
+                self.finish_operation();
+                self.show_large_files(found, searched, canceled);
+            }
+            UiEvent::Duplicates { groups, canceled } => {
+                self.finish_operation();
+                self.show_duplicates(groups, canceled);
+            }
+            UiEvent::WindowsMeasured(found) => {
+                self.finish_operation();
+                self.show_windows_space(found);
+            }
             UiEvent::WslCleanComplete(summary) => {
                 self.log(&format!(
                     "WSL cleanup complete: {} step(s) succeeded, {} failed.",
@@ -3122,6 +3247,9 @@ impl WindowState {
         let state_dir = self.state_dir.clone();
         let ignore_list = self.ignore_list.borrow().clone();
         let project_folders = self.project_folders.borrow().clone();
+        let marks = self.rule_marks();
+        let choices = self.choices.borrow().clone();
+        let blocklist = self.blocklist().clone();
         let cancel = Arc::clone(&self.cancel.borrow());
         let queue = self.queue();
         let note = self.old_scan_note().map_or(String::new(), |n| n + " ");
@@ -3131,7 +3259,7 @@ impl WindowState {
                 Err(e) => return queue.push(UiEvent::Error(format!("Failed to load rules: {e}"))),
             };
             add_project_folders(&mut rules, &project_folders);
-            let report = scan_all_with(
+            let mut report = scan_all_with(
                 &ctx,
                 &rules,
                 &ignore_list,
@@ -3144,6 +3272,15 @@ impl WindowState {
                     });
                 },
             );
+            for item in &mut report.items {
+                let mark = rule_of(&item.rule_id, &marks).and_then(|id| marks.get(&id));
+                let part = mark.map_or(&[][..], |mark| choices.part(&item.rule_id, mark));
+                if !part.is_empty() {
+                    narrow(item, part, &blocklist, &cancel);
+                }
+            }
+            // A stop during the last step leaves sizes that are too small.
+            report.canceled |= cancel.load(Ordering::Relaxed);
             if !report.canceled {
                 LastScan::save(&state_dir, &ctx, &report);
             }
@@ -3223,6 +3360,7 @@ impl WindowState {
             self.save_choices();
         }
         let mut rows = Vec::new();
+        let mut parts_are_gone = Vec::new();
         // (count, bytes) of the cleanable rows per tier.
         let (mut tier1, mut tier2) = ((0usize, 0u64), (0usize, 0u64));
 
@@ -3250,6 +3388,16 @@ impl WindowState {
             let rule = rule_of(&item.rule_id, &marks)
                 .filter(|_| item.opt_in.is_none() && !item.read_only)
                 .map(|id| (id.clone(), marks[&id].clone()));
+            // The chosen part is gone, for example after its cleanup. The rest was not chosen, so it
+            // must not be selected.
+            if let (Some((_, mark)), None, None) = (&rule, &old, &item.whole) {
+                let mut choices = self.choices.borrow_mut();
+                if !choices.part(&item.rule_id, mark).is_empty() {
+                    let default = item.checked_default;
+                    choices.set_part(&item.rule_id, mark, false, default, Vec::new());
+                    parts_are_gone.push(item.name.clone());
+                }
+            }
             let choice = rule.as_ref().and_then(|(_, mark)| {
                 let choices = self.choices.borrow();
                 choices.get(&item.rule_id, mark)
@@ -3280,6 +3428,13 @@ impl WindowState {
                 empty: item.bytes == 0 && item.files == 0 && item.too_new_files == 0,
                 scan_item: Some(item),
             });
+        }
+        if !parts_are_gone.is_empty() {
+            self.save_choices();
+            self.log(&format!(
+                "The parts that you chose are gone, so these items are complete again and not selected: {}.",
+                parts_are_gone.join(", ")
+            ));
         }
         for disk in &report.wsl_reports {
             let file_name = disk.path.file_name().unwrap_or(disk.path.as_os_str());
@@ -3371,7 +3526,9 @@ impl WindowState {
             row.uid = old.uid;
             let changed = before.get(&row.rule_id).is_some_and(|b| *b != old.checked);
             // A rule that cleans other folders now needs a new decision.
-            if changed && !row.read_only && row.tier == old.tier && row.rule == old.rule {
+            let same =
+                row.tier == old.tier && row.rule == old.rule && row.is_part() == old.is_part();
+            if changed && !row.read_only && same {
                 row.checked = old.checked;
             }
         }
@@ -3488,15 +3645,26 @@ impl WindowState {
         SetFocus(self.controls().map);
         let allow_mft = self.ctx.is_elevated;
         let store = Store::new(&self.state_dir);
+        let state_dir = self.state_dir.clone();
         let cancel = Arc::clone(&self.cancel.borrow());
         let queue = self.queue();
         thread::spawn(move || {
             // An elevated session reads more folders, so its map would not fit to the saved one.
             let store = (!allow_mft).then_some(&store);
+            let snapshots = Snapshots::new(&state_dir);
             let map = measure_disk_map(&root, allow_mft, &cancel, &live, store, |saved| {
                 queue.push(UiEvent::SavedMap(saved));
             });
+            let changes = if map.canceled {
+                None
+            } else {
+                snapshots.save(&map, Kind::of(&map, allow_mft));
+                changes::summary(&snapshots, &map.path)
+            };
             queue.push(UiEvent::MapComplete(map));
+            if let Some(line) = changes {
+                queue.push(UiEvent::LogLine(line));
+            }
         });
     }
 
@@ -3631,7 +3799,7 @@ impl WindowState {
             return;
         }
         // Checked rows hidden by the search are included; the confirmation says so.
-        let mut items: Vec<ScanItem> = self
+        let items: Vec<ScanItem> = self
             .rows
             .borrow()
             .iter()
@@ -3647,7 +3815,15 @@ impl WindowState {
             self.tell("Nothing is selected", text, Tone::Info);
             return;
         }
+        self.clean_items(items, true, Vec::new());
+    }
 
+    /// `from_list` is false for files that are not in the list of the main window. `copies` has the
+    /// files that go only if their copy is still the same.
+    unsafe fn clean_items(&self, mut items: Vec<ScanItem>, from_list: bool, copies: files::Copies) {
+        if items.is_empty() || self.busy.get() {
+            return;
+        }
         // The scan can be old, so apply the current processes and ignore list.
         let running = list_running_processes();
         for item in &mut items {
@@ -3675,7 +3851,11 @@ impl WindowState {
                     })
                     .count()
             };
-            let hidden = items.len().saturating_sub(shown_remaining);
+            let hidden = if from_list {
+                items.len().saturating_sub(shown_remaining)
+            } else {
+                0
+            };
             if !self.confirm_delete(&items, hidden) || !self.confirm_personal_data(&items) {
                 return;
             }
@@ -3703,6 +3883,29 @@ impl WindowState {
         let cancel = Arc::clone(&self.cancel.borrow());
         let queue = self.queue();
         thread::spawn(move || {
+            if !dry_run && !copies.is_empty() {
+                let total = items.len();
+                let mut current = 0;
+                items.retain(|item| {
+                    current += 1;
+                    queue.push(UiEvent::Progress {
+                        current,
+                        total,
+                        activity: format!("Comparing {current} of {total}: {}", item.name),
+                    });
+                    let copy = copies.iter().find(|(path, _)| item.paths.contains(path));
+                    let same = copy.is_some_and(|(path, kept)| same_content(path, kept, &cancel));
+                    if !same && !cancel.load(Ordering::Relaxed) {
+                        let line = format!("Kept {}: its copy is not the same now.", item.name);
+                        queue.push(UiEvent::LogLine(line));
+                    }
+                    same
+                });
+                if items.is_empty() {
+                    let stopped = cancel.load(Ordering::Relaxed);
+                    return queue.push(UiEvent::NoCopyLeft { stopped });
+                }
+            }
             let ids: HashSet<String> = items.iter().map(|i| i.rule_id.clone()).collect();
             let report = clean_selected_with(
                 &ctx,
@@ -4271,7 +4474,7 @@ impl WindowState {
             let Some(row) = rows.get(index) else {
                 return;
             };
-            (row.name.clone(), row.paths.clone())
+            (row.name.clone(), row.all_paths().to_vec())
         };
         if paths.is_empty() {
             self.log("Selected row has no target paths to ignore.");
@@ -4356,6 +4559,9 @@ impl WindowState {
         append_menu_item(menu, IDM_CTX_COPY_PATHS, "Copy the Paths");
         append_menu_item(menu, IDM_CTX_INSPECT_LOG, "Show the Paths in the Log");
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        if self.rows.borrow()[index].can_choose() {
+            append_menu_item(menu, IDM_CTX_CHOOSE, "Choose What to Clean...");
+        }
         let is_radar = self.rows.borrow()[index].is_radar;
         if is_radar {
             append_menu_item(menu, IDM_CTX_PERSONAL_RULE, "Add as My Own Folder...");
@@ -4366,6 +4572,7 @@ impl WindowState {
         }
         if self.busy.get() {
             EnableMenuItem(menu, IDM_CTX_PERSONAL_RULE as u32, MF_GRAYED);
+            EnableMenuItem(menu, IDM_CTX_CHOOSE as u32, MF_GRAYED);
             EnableMenuItem(menu, IDM_CTX_IGNORE as u32, MF_GRAYED);
             EnableMenuItem(menu, IDM_CTX_NEVER_SCAN as u32, MF_GRAYED);
         }
@@ -4405,6 +4612,7 @@ impl WindowState {
                     self.rescan_if_rules_changed();
                 }
             }
+            IDM_CTX_CHOOSE => self.choose_parts(index),
             IDM_CTX_IGNORE => self.ignore_row(index),
             IDM_CTX_NEVER_SCAN => self.never_scan_row(index),
             _ => {}
@@ -4663,10 +4871,14 @@ fn plain_status(item: &ScanItem, elevated: bool) -> String {
     } else {
         String::new()
     };
+    let part = item.whole.as_ref().map(|whole| {
+        let stays = format_bytes(whole.bytes.saturating_sub(item.bytes));
+        format!("Only what you chose, {stays} stays.")
+    });
     let too_new = item.too_new_note().map(|note| format!("{note}."));
-    format!("{special} {}", too_new.unwrap_or_default())
-        .trim()
-        .to_string()
+    let texts = [part, Some(special), too_new].into_iter().flatten();
+    let texts: Vec<String> = texts.filter(|t| !t.is_empty()).collect();
+    texts.join(" ")
 }
 
 /// The painted text is different; these texts are for screen readers.

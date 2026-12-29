@@ -18,6 +18,7 @@ use crate::core::fs_win32::{
     LinkedFile, ScanStats, WalkLimits, MAX_ERROR_SAMPLES,
 };
 use crate::core::opt_in::{delete_opt_in, find_opt_in_targets, OptInKind, OptInTarget};
+use crate::core::parts::Whole;
 use crate::core::projects::{find_project_builds, project_root_problem, ProjectBuild};
 use crate::core::recycle::{Bins, Recycled, Trash, WindowsBins};
 use crate::core::resolvers::{
@@ -81,9 +82,51 @@ pub struct ScanItem {
     /// For opt-in items: the app or the missing project of each entry in `paths`.
     #[serde(default)]
     pub opt_in_labels: Vec<String>,
+    /// Set if the user chose only a part of the item. It holds what the scan found.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub whole: Option<Box<Whole>>,
 }
 
 impl ScanItem {
+    /// An item for one file that the user chose, for example in the list of large files. It needs a
+    /// review, so it goes to the Recycle Bin.
+    pub fn for_file(rule_id: &str, path: PathBuf, bytes: u64) -> Self {
+        let name = path.file_name().unwrap_or(path.as_os_str());
+        Self {
+            rule_id: rule_id.to_string(),
+            name: name.to_string_lossy().into_owned(),
+            tier: 2,
+            category: "User".to_string(),
+            resolver: ResolverKind::GlobPath,
+            paths: vec![path],
+            excludes: Vec::new(),
+            bytes,
+            files: 1,
+            dirs: 0,
+            requires_admin: false,
+            process_check: Vec::new(),
+            service_hook: Vec::new(),
+            running_processes: Vec::new(),
+            read_only: false,
+            checked_default: false,
+            status: String::new(),
+            notes: String::new(),
+            summary: String::new(),
+            recycle: false,
+            skipped_blocked: 0,
+            delete_root_dirs: true,
+            path_bytes: vec![bytes],
+            linked_bytes: 0,
+            shared_bytes: 0,
+            min_age_hours: 0,
+            too_new_bytes: 0,
+            too_new_files: 0,
+            opt_in: None,
+            opt_in_labels: Vec::new(),
+            whole: None,
+        }
+    }
+
     /// "80 MB can be cleaned, 2.6 GB is newer than 24 hours", or `None` if nothing is too new.
     pub fn too_new_note(&self) -> Option<String> {
         if self.too_new_files == 0 {
@@ -158,12 +201,12 @@ pub struct CleanupReport {
     pub total_files_recycled: u64,
 }
 
-fn is_ignored(norm: &str, ignore_list: &HashSet<String>) -> bool {
+pub(crate) fn is_ignored(norm: &str, ignore_list: &HashSet<String>) -> bool {
     ignore_list.contains(norm) || ignore_list.iter().any(|ign| is_same_or_inside(norm, ign))
 }
 
 /// Both paths must be normalized.
-fn is_same_or_inside(norm: &str, folder: &str) -> bool {
+pub(crate) fn is_same_or_inside(norm: &str, folder: &str) -> bool {
     norm.strip_prefix(folder)
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('\\'))
 }
@@ -690,6 +733,7 @@ impl ScanEnv<'_> {
             too_new_files: 0,
             opt_in: None,
             opt_in_labels: Vec::new(),
+            whole: None,
         }
     }
 
@@ -703,15 +747,11 @@ impl ScanEnv<'_> {
             count_links: rule.counts_links(),
             ..Default::default()
         };
-        let stats: Vec<ScanStats> = paths
-            .par_iter()
-            .map(|p| measure_path_with(p, &item.excludes, &self.blocklist, &limits))
-            .collect();
-        item.path_bytes = stats.iter().map(|s| s.bytes).collect();
-        let links = stats.iter().map(|s| s.linked.as_slice());
-        (item.linked_bytes, item.shared_bytes) = remove_linked(&mut item.path_bytes, links);
-        let mut total = ScanStats::default();
-        stats.into_iter().for_each(|s| total.merge(s));
+        let measured = measure_targets(&paths, &item.excludes, &self.blocklist, &limits);
+        let total = measured.total;
+        item.path_bytes = measured.path_bytes;
+        item.linked_bytes = measured.linked_bytes;
+        item.shared_bytes = measured.shared_bytes;
         item.paths = paths;
         item.bytes = total.bytes.saturating_sub(item.linked_bytes);
         item.files = total.files;
@@ -737,6 +777,36 @@ impl ScanEnv<'_> {
             && !rule.requires_admin
             && item.running_processes.is_empty()
             && (item.bytes > 0 || item.files > 0);
+    }
+}
+
+pub(crate) struct Measured {
+    pub path_bytes: Vec<u64>,
+    pub linked_bytes: u64,
+    pub shared_bytes: u64,
+    pub total: ScanStats,
+}
+
+pub(crate) fn measure_targets(
+    paths: &[PathBuf],
+    excludes: &[String],
+    blocklist: &HardBlocklist,
+    limits: &WalkLimits,
+) -> Measured {
+    let stats: Vec<ScanStats> = paths
+        .par_iter()
+        .map(|p| measure_path_with(p, excludes, blocklist, limits))
+        .collect();
+    let mut path_bytes: Vec<u64> = stats.iter().map(|s| s.bytes).collect();
+    let links = stats.iter().map(|s| s.linked.as_slice());
+    let (linked_bytes, shared_bytes) = remove_linked(&mut path_bytes, links);
+    let mut total = ScanStats::default();
+    stats.into_iter().for_each(|s| total.merge(s));
+    Measured {
+        path_bytes,
+        linked_bytes,
+        shared_bytes,
+        total,
     }
 }
 
@@ -807,6 +877,7 @@ fn opt_in_item(
         too_new_files: 0,
         opt_in: targets.first().map(|t| t.kind),
         opt_in_labels: targets.iter().map(|t| t.label.clone()).collect(),
+        whole: None,
         paths: targets.into_iter().map(|t| t.path).collect(),
     }
 }

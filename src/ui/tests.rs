@@ -1,6 +1,7 @@
 //! Model tests plus a GUI test on an off-screen window with a synthetic profile. The GUI test
 //! never activates the window, runs a cleanup, or touches real user folders.
 
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
@@ -260,6 +261,7 @@ fn scan_item(tier: u8, targets: &[(&str, u64)]) -> ScanItem {
         too_new_files: 0,
         opt_in: None,
         opt_in_labels: Vec::new(),
+        whole: None,
     }
 }
 
@@ -467,6 +469,7 @@ unsafe fn find_dialog(main: HWND, class: &str) -> HWND {
 }
 
 /// Runs `open`, which blocks in a dialog, while a helper thread looks at the dialog and closes it.
+/// A failed check also closes it, because `open` would wait forever.
 unsafe fn with_dialog(
     state: &WindowState,
     class: &'static str,
@@ -481,7 +484,16 @@ unsafe fn with_dialog(
         loop {
             let card = find_dialog(main, class);
             if !card.is_null() && IsWindowVisible(card) != 0 {
-                look(main, card);
+                let looked = catch_unwind(AssertUnwindSafe(|| look(main, card)));
+                if let Err(failure) = looked {
+                    while IsWindow(card) != 0 {
+                        for class in [class, "WgdPromptCard"] {
+                            PostMessageW(find_dialog(main, class), WM_CLOSE, 0, 0);
+                        }
+                        thread::sleep(Duration::from_millis(50));
+                    }
+                    resume_unwind(failure);
+                }
                 if IsWindow(card) != 0 {
                     PostMessageW(card, WM_CLOSE, 0, 0);
                 }
@@ -886,6 +898,398 @@ unsafe fn edit_the_rules(state: &WindowState) {
 }
 
 /// Pictures of My Rules and of both forms, for each theme and size.
+const PICKER: &str = "WgdPickerClass";
+
+unsafe fn press_button(card: HWND, button: usize) {
+    SendMessageW(card, WM_COMMAND, picker::IDK_BUTTON + button, 0);
+}
+
+unsafe fn press_space(card: HWND, row: usize) {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_SPACE;
+    use windows_sys::Win32::UI::WindowsAndMessaging::WM_VKEYTOITEM;
+    let list = GetDlgItem(card, picker::IDK_LIST as i32);
+    SendMessageW(
+        card,
+        WM_VKEYTOITEM,
+        VK_SPACE as usize | row << 16,
+        list as LPARAM,
+    );
+}
+
+/// The text of a row for a screen reader.
+unsafe fn row_text(card: HWND, row: usize) -> String {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{LB_GETTEXT, LB_GETTEXTLEN};
+    let list = GetDlgItem(card, picker::IDK_LIST as i32);
+    let length = SendMessageW(list, LB_GETTEXTLEN, row, 0);
+    assert!(length >= 0, "no row {row}");
+    let mut text = vec![0u16; length as usize + 1];
+    SendMessageW(list, LB_GETTEXT, row, text.as_mut_ptr() as LPARAM);
+    String::from_utf16_lossy(&text[..length as usize])
+}
+
+unsafe fn button_works(card: HWND, button: usize) -> bool {
+    IsWindowEnabled(GetDlgItem(card, (picker::IDK_BUTTON + button) as i32)) != 0
+}
+
+unsafe fn buttons_do_not_overlap(card: HWND) {
+    let mut end = i32::MIN;
+    let ids = (picker::IDK_BUTTON..picker::IDK_BUTTON + 4).chain([IDCANCEL as usize]);
+    for id in ids {
+        let button = GetDlgItem(card, id as i32);
+        if !button.is_null() {
+            let mut rc: RECT = std::mem::zeroed();
+            GetWindowRect(button, &mut rc);
+            assert!(rc.left > end, "{}", window_text(button));
+            end = rc.right;
+        }
+    }
+}
+
+/// Selects one of three folders. The choice stays for the next scan until the folder is gone.
+unsafe fn choose_a_part(state: &WindowState, fixture: &Fixture, prefix: &str) {
+    let before = state.rows.replace(Vec::new());
+    let models = fixture.0.join(r"profile\Models");
+    for (name, size) in [("large", 9000), ("middle", 5000), ("small", 2000)] {
+        std::fs::create_dir_all(models.join(name)).unwrap();
+        std::fs::write(models.join(name).join("x.bin"), vec![1u8; size]).unwrap();
+    }
+    // The rule must exist, or wgd forgets the choice.
+    let id = "huggingface-models";
+    let found = || ScanItem {
+        rule_id: id.into(),
+        name: "Models".into(),
+        category: "AI".into(),
+        delete_root_dirs: false,
+        files: 3,
+        ..scan_item(2, &[(models.to_str().unwrap(), 16_000)])
+    };
+    let show = |item: ScanItem| {
+        let report = ScanReport {
+            items: vec![item],
+            wsl_reports: Vec::new(),
+            covered_paths: HashSet::new(),
+            elapsed_ms: 1,
+            is_elevated: false,
+            profile_name: "test".into(),
+            warnings: Vec::new(),
+            canceled: false,
+        };
+        state.scan_rules.set(state.rule_store().fingerprint());
+        state.show_scan_report(report, None);
+    };
+    let first = || {
+        let rows = state.rows.borrow();
+        let row = &rows[0];
+        (row.checked, row.bytes, row.paths.clone(), row.note())
+    };
+    show(found());
+    assert!(!first().0);
+    let open = || {
+        state.choose_parts(0);
+        pump_until("parts", || !state.busy.get());
+    };
+    let name = format!("{prefix}parts");
+    with_dialog(state, PICKER, open, move |main, card| {
+        assert_eq!(window_text(card), "What to clean: Models");
+        assert!(row_text(card, 0).starts_with("large, selected, 8.8 KB"));
+        press_button(card, 2);
+        assert!(!button_works(card, 0), "nothing is selected");
+        press_space(card, 1);
+        assert!(row_text(card, 1).starts_with("middle, selected"));
+        buttons_do_not_overlap(card);
+        snapshot(main, &name);
+        press_button(card, 0);
+    });
+    let part = vec![models.join("middle")];
+    let (checked, bytes, paths, note) = first();
+    assert_eq!((checked, bytes, &paths), (true, 5000, &part));
+    assert!(
+        note.contains("Only what you chose, 10.7 KB stays."),
+        "{note}"
+    );
+    let stored = UserState::load_settings(&state.state_dir).choices;
+    let mark = state.rule_marks()[id].clone();
+    assert_eq!(stored.part(id, &mark), part);
+
+    // Closing the card without a click changes nothing.
+    with_dialog(state, PICKER, open, |_, card| {
+        assert!(row_text(card, 0).starts_with("large, not selected"));
+        press_button(card, 1);
+    });
+    assert_eq!(first().1, 5000);
+
+    // Hiding the item hides all of it, not only the part.
+    assert_eq!(
+        state.rows.borrow()[0].all_paths(),
+        std::slice::from_ref(&models)
+    );
+
+    // The next scan does not find the part, so the rest is not selected.
+    show(found());
+    assert_eq!((first().0, first().1), (false, 16_000));
+    assert!(state.choices.borrow().part(id, &mark).is_empty());
+
+    std::fs::remove_dir_all(&models).unwrap();
+    state.rows.replace(before);
+    state.fill_filter_list();
+    state.rebuild_list(None);
+}
+
+/// Moves one large file and the extra copy of another one to the bin of the test.
+unsafe fn clean_chosen_files(state: &WindowState, fixture: &Fixture, prefix: &str) {
+    let home = fixture.0.join("profile");
+    let folder = home.join("Downloads");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::create_dir_all(home.join("Documents")).unwrap();
+    std::fs::write(folder.join("setup.iso"), vec![1u8; 70_000]).unwrap();
+    std::fs::write(folder.join("film.mkv"), vec![2u8; 60_000]).unwrap();
+    std::fs::write(folder.join("film copy.mkv"), vec![2u8; 60_000]).unwrap();
+    std::fs::write(home.join(r"Documents\film.mkv"), vec![2u8; 60_000]).unwrap();
+    let dry_run = |on: bool| {
+        let check = if on { BST_CHECKED as WPARAM } else { 0 };
+        SendMessageW(state.controls().chk_dry_run, BM_SETCHECK, check, 0);
+        state.sync_dry_run();
+    };
+    let accept_next = |main: HWND, title: &str, accept: bool| {
+        let card = next_card(main, "WgdPromptCard");
+        assert_eq!(window_text(card), title);
+        if accept {
+            accept_prompt(card);
+        } else {
+            PostMessageW(card, WM_CLOSE, 0, 0);
+        }
+        wait_closed(card);
+    };
+    let wait = || pump_until("files", || !state.busy.get() && !state.has_modal());
+
+    let large = || {
+        state.find_large_files(vec![folder.clone()], 65_000);
+        wait();
+    };
+    let name = format!("{prefix}large-files");
+    with_dialog(state, PICKER, large, move |main, card| {
+        let text = row_text(card, 0);
+        let expected = "setup.iso, not selected, 68.4 KB, changed today";
+        assert!(text.starts_with(expected), "{text}");
+        assert!(!button_works(card, 0));
+        press_space(card, 0);
+        snapshot(main, &name);
+        buttons_do_not_overlap(card);
+        PostMessageW(card, WM_COMMAND, picker::IDK_BUTTON, 0);
+        accept_next(main, "Preview", false);
+    });
+    assert!(folder.join("setup.iso").exists(), "only a preview");
+
+    dry_run(false);
+    let same = || {
+        state.find_duplicates(vec![folder.clone(), home.join("Documents")], 50_000);
+        wait();
+    };
+    let name = format!("{prefix}duplicates");
+    with_dialog(state, PICKER, same, move |main, card| {
+        assert!(row_text(card, 0).contains(", 3 copies, 117.2 KB extra"));
+        assert!(
+            row_text(card, 1).contains(", protected"),
+            "{}",
+            row_text(card, 1)
+        );
+        press_space(card, 1);
+        assert!(!button_works(card, 0), "the protected copy cannot go");
+        press_button(card, 1);
+        assert!(
+            row_text(card, 2).contains(", selected") && row_text(card, 3).contains(", selected")
+        );
+        press_space(card, 3);
+        snapshot(main, &name);
+        buttons_do_not_overlap(card);
+        PostMessageW(card, WM_COMMAND, picker::IDK_BUTTON, 0);
+        accept_next(main, "Start the cleanup?", true);
+        accept_next(main, "Cleanup complete", false);
+    });
+    assert!(home.join(r"Documents\film.mkv").exists());
+    let left = ["film.mkv", "film copy.mkv"].map(|n| folder.join(n).exists());
+    assert_eq!(left.iter().filter(|exists| **exists).count(), 1);
+
+    // The copy changes after the search, so the file stays.
+    let large = [&folder.join("setup.iso"), &folder.join("film.mkv")];
+    std::fs::write(large[1], vec![3u8; 70_000]).unwrap();
+    let item = ScanItem::for_file("duplicate-file", large[0].clone(), 70_000);
+    let copies = vec![(large[0].clone(), large[1].clone())];
+    let clean = || {
+        state.clean_items(vec![item], false, copies);
+        wait();
+    };
+    let runs = load_cleanup_reports(&state.state_dir).len();
+    with_dialog(state, "WgdPromptCard", clean, move |main, card| {
+        accept_prompt(card);
+        wait_closed(card);
+        accept_next(main, "Nothing was moved", false);
+    });
+    assert!(large[0].exists());
+    assert_eq!(load_cleanup_reports(&state.state_dir).len(), runs);
+
+    let undo = || {
+        state.on_command(IDM_UNDO);
+        wait();
+    };
+    with_dialog(state, "WgdPromptCard", undo, move |main, card| {
+        accept_prompt(card);
+        wait_closed(card);
+        accept_next(main, "Undo complete", false);
+    });
+    assert!(folder.join("film copy.mkv").exists());
+    dry_run(true);
+    state.summary.set_outcome(None);
+    std::fs::remove_dir_all(&folder).unwrap();
+    std::fs::remove_dir_all(home.join("Documents")).unwrap();
+}
+
+/// Compares a changed copy of a measurement with the last one.
+unsafe fn see_what_grew(state: &WindowState, fixture: &Fixture, prefix: &str) {
+    let root = fixture.0.join("profile");
+    let files = |state: &WindowState| -> Vec<PathBuf> {
+        let entries = std::fs::read_dir(&state.state_dir).unwrap().flatten();
+        let is_size = |p: &PathBuf| {
+            let name = p.file_name().unwrap().to_string_lossy();
+            name.starts_with("wgd-size-")
+        };
+        entries.map(|e| e.path()).filter(is_size).collect()
+    };
+    for file in files(state) {
+        std::fs::remove_file(file).unwrap();
+    }
+    set_text(state.controls().cmb_radar, &root.to_string_lossy());
+    with_dialog(
+        state,
+        "WgdPromptCard",
+        || state.show_changes(),
+        |_, card| {
+            assert_eq!(window_text(card), "What Grew");
+        },
+    );
+    state.start_map();
+    pump_until("disk map", || !state.busy.get());
+    let saved = files(state);
+    assert_eq!(saved.len(), 1);
+    // An older measurement of the same folder, when it was smaller.
+    let name = saved[0].file_name().unwrap().to_string_lossy().into_owned();
+    let key = name.rsplitn(3, '-').nth(2).unwrap().to_string();
+    let path = serde_json::to_string(&root).unwrap();
+    const GB: u64 = 1 << 30;
+    let write = |stamp: &str, large: u64, gone: u64| {
+        let nodes = format!(
+            r#"["Cache",{},[["big",{large},[]]]],["Gone",{gone},[]]"#,
+            large + 1000
+        );
+        let text = format!(
+            r#"{{"path":{path},"root":["",{},[{nodes}]]}}"#,
+            large + gone + 1000
+        );
+        std::fs::write(state.state_dir.join(format!("{key}-{stamp}.json")), text).unwrap();
+    };
+    std::fs::remove_file(&saved[0]).unwrap();
+    write("20260101-080000", GB, 0);
+    write("20260110-080000", GB, 2 * GB);
+    write("20260120-080000", 4 * GB, 0);
+
+    let name = format!("{prefix}changes");
+    with_dialog(
+        state,
+        PICKER,
+        || state.show_changes(),
+        move |main, card| {
+            // About a week before the last one.
+            let text = row_text(card, 0);
+            assert!(
+                text.starts_with(r"Cache\big, +3.00 GB, 1.00 GB before"),
+                "{text}"
+            );
+            assert!(row_text(card, 1).starts_with("Gone, -2.00 GB"));
+            snapshot(main, &name);
+            let combo = GetDlgItem(card, picker::IDK_COMBO as i32);
+            SendMessageW(combo, CB_SETCURSEL, 1, 0);
+            let changed = picker::IDK_COMBO | (CBN_SELCHANGE as usize) << 16;
+            SendMessageW(card, WM_COMMAND, changed, combo as LPARAM);
+            buttons_do_not_overlap(card);
+            press_button(card, 0);
+        },
+    );
+    let map = state.controls().map;
+    let title = window_text(map);
+    assert!(title.starts_with("Disk Map of big,"), "{title}");
+    controls_do_not_overlap(state, "map after the changes");
+    for file in files(state) {
+        std::fs::remove_file(file).unwrap();
+    }
+    state.show_view(View::Clean);
+}
+
+unsafe fn look_at_windows_and_the_history(state: &WindowState, prefix: &str) {
+    use crate::core::windows_space::Kind as Part;
+    let space = |kind, bytes| WindowsSpace {
+        kind,
+        bytes,
+        at_least: false,
+    };
+    const GB: u64 = 1 << 30;
+    let found = vec![
+        space(Part::OldWindows, Some(21 * GB)),
+        space(Part::Hibernation, Some(12 * GB)),
+        space(Part::PageFile, Some(8 * GB)),
+        space(Part::ComponentStore, Some(5 * GB)),
+        space(Part::RestorePoints, None),
+    ];
+    let name = format!("{prefix}windows-space");
+    let open = || state.show_windows_space(Some(found));
+    with_dialog(state, PICKER, open, move |main, card| {
+        assert!(row_text(card, 4).contains("Needs administrator"));
+        let list = GetDlgItem(card, picker::IDK_LIST as i32);
+        SendMessageW(
+            list,
+            windows_sys::Win32::UI::WindowsAndMessaging::LB_SETCURSEL,
+            1,
+            0,
+        );
+        let changed = picker::IDK_LIST | 1 << 16;
+        SendMessageW(card, WM_COMMAND, changed, list as LPARAM);
+        let button = GetDlgItem(card, picker::IDK_BUTTON as i32);
+        assert_eq!(window_text(button), "Turn Off Hibernation");
+        snapshot(main, &name);
+        // With Preview only on, wgd only shows the command.
+        PostMessageW(card, WM_COMMAND, picker::IDK_BUTTON, 0);
+        let card = next_card(main, "WgdPromptCard");
+        assert_eq!(window_text(card), "Preview");
+        assert!(window_text(GetDlgItem(card, 100)).contains("powercfg.exe /hibernate off"));
+        PostMessageW(card, WM_CLOSE, 0, 0);
+        wait_closed(card);
+    });
+
+    let name = format!("{prefix}history");
+    let open = || state.on_command(IDM_HISTORY);
+    with_dialog(state, PICKER, open, move |main, card| {
+        let list = GetDlgItem(card, picker::IDK_LIST as i32);
+        let top = || {
+            use windows_sys::Win32::UI::WindowsAndMessaging::LB_GETTOPINDEX;
+            SendMessageW(list, LB_GETTOPINDEX, 0, 0)
+        };
+        assert_eq!(top(), 0, "the first row is visible");
+        let before = row_text(card, 1);
+        assert!(
+            row_text(card, 0).contains(", closed"),
+            "{}",
+            row_text(card, 0)
+        );
+        press_space(card, 0);
+        assert!(row_text(card, 0).contains(", open"));
+        assert_ne!(row_text(card, 1), before);
+        assert_eq!(top(), 0, "the opened run stays in its place");
+        stays_inside(card, main, "history");
+        snapshot(main, &name);
+        press_space(card, 0);
+        assert_eq!(row_text(card, 1), before);
+    });
+}
+
 unsafe fn picture_the_rules(state: &WindowState, suffix: &'static str) {
     use super::rule_editor::test_ids as form;
     use super::rules_window::test_ids as list;
@@ -1466,9 +1870,9 @@ fn exercise_window(direct2d: bool) {
         state
             .ignore_list
             .replace(HashSet::from([r"c:\synthetic\ignored".to_string()]));
+        let pictures = String::new();
         for (name, command) in [
             ("dialog-ignore", IDM_IGNORE_LIST),
-            ("dialog-history", IDM_HISTORY),
             ("dialog-wsl", IDM_WSL_ASSISTANT),
             ("dialog-audit", IDM_AUDIT_EMBEDDED),
         ] {
@@ -1486,6 +1890,10 @@ fn exercise_window(direct2d: bool) {
             });
         }
 
+        choose_a_part(&state, &fixture, &pictures);
+        clean_chosen_files(&state, &fixture, &pictures);
+        see_what_grew(&state, &fixture, &pictures);
+        look_at_windows_and_the_history(&state, &pictures);
         answer_questions(&state);
         edit_the_rules(&state);
         remember_the_selection(&state);
@@ -1525,6 +1933,11 @@ fn exercise_window(direct2d: bool) {
         exercise_dialog(&state, "dialog-wsl-small", None, || {
             state.on_command(IDM_WSL_ASSISTANT)
         });
+        let small = "small-".to_string();
+        choose_a_part(&state, &fixture, &small);
+        clean_chosen_files(&state, &fixture, &small);
+        see_what_grew(&state, &fixture, &small);
+        look_at_windows_and_the_history(&state, &small);
         take_the_tour(&state, "tour-small");
         let bounds = RECT {
             left: -20_000,

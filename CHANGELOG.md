@@ -2,6 +2,25 @@
 
 All important changes of `wgd`, newest first. The release page of a version shows its section from this file.
 
+## 1.3.0 (2026-12-29)
+
+You can now choose single files inside an item, and see why your disk is full again.
+
+### New features
+
+- **Choose What to Clean** in the right-click menu shows the files and folders inside an item, each with its own box. For example, delete one AI model and keep the others. All parts that you do not select stay, also files that come later.
+- **What Grew** compares two measurements of the Disk map and shows which folders and files grew. The button **Changes...** is next to **Measure**.
+- **Tools > Large and Old Files** lists files larger than 100 MB and how old they are.
+- **Tools > Duplicate Files** finds files with the same content. One copy always stays, and `wgd` compares the files again before it moves one.
+- **Tools > Windows Space** shows what Windows itself uses, for example a previous version of Windows or the hibernation file, and opens the right tool of Windows.
+- **Cleanup History** is now a list. Open a run to see its items. A chart shows the freed space of each month.
+- New rules: Opera, Vivaldi, Slack, vcpkg, Conda, Maven, and Ollama.
+
+### Fixes
+
+- **Playwright Test Browsers** now needs your review, the same as the browsers of Cypress and Puppeteer. You must install them again after a cleanup, so `wgd` no longer selects them by itself.
+- The logs of old cleanups no longer fill the folder. `wgd` keeps the last 300 runs.
+
 ## 1.2.0 (2026-12-25)
 
 You can now change every rule in the window. You no longer need to edit a TOML file.
