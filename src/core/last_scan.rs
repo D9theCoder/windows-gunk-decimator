@@ -69,11 +69,12 @@ impl LastScan {
     }
 }
 
+pub const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
 /// `2026-12-22T14:05:09` as `today, 14:05` or `22 Dec 2026, 14:05`.
 pub fn plain_time(time: &str, now: &str) -> String {
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
     let (Some((date, clock)), Some(minutes)) = (time.split_once('T'), time.get(11..16)) else {
         return time.to_string();
     };

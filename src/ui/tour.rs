@@ -27,9 +27,9 @@ use super::theme::Palette;
 use super::win::{create_control, load_system_dll, place, scale, set_text};
 use super::{
     create_name, scroll, View, WindowState, IDC_ACTIVITY, IDC_BTN_ADMIN, IDC_BTN_CANCEL,
-    IDC_BTN_CLEAN, IDC_BTN_LOG, IDC_BTN_MAP_UP, IDC_BTN_RADAR, IDC_BTN_SCAN, IDC_BTN_SELECT,
-    IDC_CHK_DRY_RUN, IDC_CMB_FILTER, IDC_CMB_RADAR, IDC_EDT_FILTER, IDC_LISTVIEW, IDC_LOG, IDC_MAP,
-    IDC_SUMMARY, IDC_TREE, IDC_TREE_HEADER, IDC_VIEW_CLEAN, IDC_VIEW_MAP,
+    IDC_BTN_CHANGES, IDC_BTN_CLEAN, IDC_BTN_LOG, IDC_BTN_MAP_UP, IDC_BTN_RADAR, IDC_BTN_SCAN,
+    IDC_BTN_SELECT, IDC_CHK_DRY_RUN, IDC_CMB_FILTER, IDC_CMB_RADAR, IDC_EDT_FILTER, IDC_LISTVIEW,
+    IDC_LOG, IDC_MAP, IDC_SUMMARY, IDC_TREE, IDC_TREE_HEADER, IDC_VIEW_CLEAN, IDC_VIEW_MAP,
 };
 
 // The bindings have no `Richedit.h`.
@@ -221,12 +221,13 @@ const STOPS: [Stop; 21] = [
     },
     Stop {
         title: "Choose what to measure",
-        target: Controls(&[IDC_CMB_RADAR, IDC_BTN_RADAR, IDC_BTN_MAP_UP]),
+        target: Controls(&[IDC_CMB_RADAR, IDC_BTN_RADAR, IDC_BTN_CHANGES, IDC_BTN_MAP_UP]),
         view: View::Map,
         parts: &[
             Step("Choose a drive or a folder. To check your full PC, choose C:\\."),
             Step("Click Measure. The first time, a full drive can take a few minutes. The next time takes only seconds, because wgd reads only what changed."),
             Step("Later, click Up to go back to the larger folder."),
+            Step("Measure again after some days and click Changes. It shows what grew since then."),
         ],
     },
     Stop {
@@ -267,6 +268,7 @@ const STOPS: [Stop; 21] = [
             Item("All Safe Items", "Selects all safe items and removes all other check marks. This is the best choice for most people."),
             Item("Nothing", "Removes all check marks."),
             Item("Reset to Default", "wgd remembers what you select and clear, also for the next start. This forgets it: the safe items are selected, and the items to review are not."),
+            Item("Parts of the Current Item", "Click an item first. Then you can choose the single files and folders inside it, for example two of your downloads. All others stay."),
             Item("Hide the Current Item", "Hides the item that you clicked, now and in all later scans. You can show it again with Hidden Items in the Tools menu."),
         ],
     },
@@ -275,11 +277,15 @@ const STOPS: [Stop; 21] = [
         target: Menu(2),
         view: View::Clean,
         parts: &[
+            Item("What Grew", "Compares the last two measurements of the Disk map, or older ones. It shows which folders grew. You need two measurements from different days."),
+            Item("Large and Old Files", "Lists files larger than 100 MB and how old they are. You select what you no longer need, and it goes to the Recycle Bin."),
+            Item("Duplicate Files", "Finds files with exactly the same content. One copy always stays."),
+            Item("Windows Space", "Shows what Windows itself uses, for example an old version of Windows. wgd does not delete it, but it opens the right tool of Windows for you."),
             Item("My Rules", "Shows everything that wgd looks for. Turn a rule off to leave its files alone, change how long new files stay, or make a rule for a folder of your own."),
             Item("Undo Last Cleanup", "Puts the items to review from the last cleanup back to their old places. It works until you empty the Recycle Bin."),
             Item("Hidden Items", "Shows everything that you told wgd to hide. Remove a line, and the next scan shows it again."),
             Item("Project Folders", "For people who write software. Choose where your projects are, and wgd finds large build folders in them. It never touches your own code."),
-            Item("Cleanup History", "Shows each earlier cleanup, and how much space you got back."),
+            Item("Cleanup History", "Shows each earlier cleanup, and how much space you got back. Click an arrow to see its items."),
             Heading("Only for Linux on Windows (WSL)"),
             Text("If you do not know what WSL is, you do not need the next two items."),
             Item("Shrink WSL Disk", "Linux keeps its files in one large file that never gets smaller by itself. This tool makes it smaller and keeps your Linux files."),

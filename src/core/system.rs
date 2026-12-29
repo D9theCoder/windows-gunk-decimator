@@ -359,6 +359,9 @@ pub(crate) fn write_atomic(path: &Path, content: &str) -> Result<(), String> {
         .map_err(|e| format!("Failed to write {}: {e}", path.display()))
 }
 
+/// Cleanups and previews in the history.
+pub const MAX_LOGS: usize = 300;
+
 pub struct UserState;
 
 impl UserState {
@@ -563,6 +566,39 @@ impl UserState {
         std::fs::write(&txt_path, txt)
             .map_err(|e| format!("Failed to write {}: {e}", txt_path.display()))?;
 
+        Self::remove_old_logs(dir);
         Ok((json_path, txt_path))
+    }
+
+    /// Keeps the newest runs, so that the folder does not grow forever.
+    fn remove_old_logs(dir: &Path) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut runs: Vec<(String, u32)> = entries
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                let stem = name.strip_prefix("wgd-log-")?.strip_suffix(".json")?;
+                let stamp = stem.get(..15)?;
+                let number = match stem[15..].strip_prefix('-') {
+                    Some(number) => number.parse().ok()?,
+                    None if stem.len() == 15 => 0,
+                    None => return None,
+                };
+                Some((stamp.to_string(), number))
+            })
+            .collect();
+        runs.sort_unstable_by(|a, b| b.cmp(a));
+        for (stamp, number) in runs.into_iter().skip(MAX_LOGS) {
+            let end = if number == 0 {
+                String::new()
+            } else {
+                format!("-{number}")
+            };
+            for extension in ["json", "txt"] {
+                let _ = std::fs::remove_file(dir.join(format!("wgd-log-{stamp}{end}.{extension}")));
+            }
+        }
     }
 }

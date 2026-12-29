@@ -63,7 +63,8 @@ Both `windows-sys` and `windows` are official crates from `microsoft/windows-rs`
 +-------------------------------------------------------------------+
 |                     Win32 Native GUI (src/ui)                     |
 |  Menu | Views | Summary | Filter | ListView | Folders | Disk map  |
-|  Dialogs: My Rules, Editor, Ignore List, History, WSL, Update     |
+|  Dialogs: My Rules, Editor, Ignore List, History, WSL, Update,    |
+|  Parts, What Grew, Large files, Duplicates, Windows Space         |
 |  (Posts commands to background std::thread; receives WM_APP msgs) |
 +---------------------------------+---------------------------------+
                                   |
@@ -118,6 +119,10 @@ Both `windows-sys` and `windows` are official crates from `microsoft/windows-rs`
 | `src/core/fs_win32.rs` | Directory enumeration, measurement, deletion |
 | `src/core/folder_index.rs` | Saves all folders of a Disk map and reads only the changed ones the next time. It gets the changes from the NTFS change journal with `FSCTL_READ_UNPRIVILEGED_USN_JOURNAL`, which needs no administrator rights |
 | `src/core/last_scan.rs` | Saves the last scan for the next start. Only for display: a cleanup needs a new scan |
+| `src/core/parts.rs` | Limits an item to the files and folders that the user chose. They replace the targets of the item, so a cleanup cannot reach the rest |
+| `src/core/snapshots.rs` | Small dated copies of each measurement, and the comparison of two of them |
+| `src/core/finder.rs` | Search for large files and duplicates; only reads |
+| `src/core/windows_space.rs` | Sizes of the parts that Windows uses itself, and the tool of Windows for each one; only reads |
 | `src/core/recycle.rs` | Moves tier 2 items to the Recycle Bin and back; the only code that uses `IFileOperation`. It checks the free space of the bin first. It also measures and empties the bins behind the `Bins` trait, which tests replace with a folder |
 | `src/core/system.rs` | Process list, `ServiceGuard`, ignore list, cleanup logs |
 | `src/core/wsl.rs` | Opt-in WSL cache cleanup behind the `WslExecutor` trait |
@@ -138,13 +143,15 @@ Both `windows-sys` and `windows` are official crates from `microsoft/windows-rs`
 | `src/ui/{map,treemap}.rs` | Disk map window and its layout |
 | `src/ui/rules_window.rs` | My Rules: the list with search and switches |
 | `src/ui/rule_editor.rs` | Rule editor: the form, live checks, and **Test** |
+| `src/ui/picker.rs` | Card with a list of two-line rows, check boxes, a filter, and a bar chart. The next five files use it |
+| `src/ui/{parts,changes,files,space,history}.rs` | Choose What to Clean, What Grew, large files and duplicates, Windows Space, Cleanup History |
 | `src/ui/access.rs` | UI Automation elements for the boxes of the Disk map |
 | `src/ui/updater.rs` | Update notice, dialog, and installation |
 | `src/ui/modal.rs` | Dialogs inside the main window: dim layer, round card, and all questions and messages |
 | `src/ui/tour.rs` | Tutorial: a tour that marks each control and explains it. A test fails if a menu item has no explanation |
 | `src/ui/{scroll,dropdown}.rs` | Thin scroll bars over the native ones, and the look of combo boxes and list boxes |
 | `src/ui/{custom_draw,dialogs,tree,win}.rs` | Drawing of buttons and list rows, dialogs with one large body, folder panel, Win32 helpers |
-| `src/ui/tests.rs`, `tests/core_tests.rs`, `tests/rule_store_tests.rs`, `tests/rule_check_tests.rs`, `tests/scan_rules_tests.rs` | UI tests (with and without Direct2D) and core tests on temporary fixtures |
+| `src/ui/tests.rs`, `tests/core_tests.rs`, `tests/rule_store_tests.rs`, `tests/rule_check_tests.rs`, `tests/scan_rules_tests.rs`, `tests/file_choice_tests.rs` | UI tests (with and without Direct2D) and core tests on temporary fixtures |
 | `tests/window_tests.rs` | Starts the real `wgd.exe` with a synthetic profile and reads it with UI Automation, as a screen reader does |
 | `rules/default_rules.toml` | Embedded rule bank |
 | `build.rs`, `app.manifest`, `wgd.rc`, `assets/wgd.ico` | Application manifest, icon, and the linker flag that loads DLLs only from the system folder |
@@ -202,14 +209,19 @@ notes = "Stops Windows Update & BITS briefly, clears downloaded update cache, re
 
 Stored next to the executable (or in `%LOCALAPPDATA%\wgd` if exe directory is not writable):
 1. `wgd-ignore.json`: List of normalized folder paths the user chose to always skip.
-2. `wgd-log-YYYYMMDD-HHMMSS.json` & `.txt`: Cleanup execution report containing timestamp, admin status, dry-run flag, per-rule deleted paths, bytes freed, files deleted, locked/skipped counts, and error samples.
+2. `wgd-log-YYYYMMDD-HHMMSS.json` & `.txt`: Cleanup execution report containing timestamp, admin status, dry-run flag, per-rule deleted paths, bytes freed, files deleted, locked/skipped counts, and error samples. The newest 300 runs are kept.
 
 3. `wgd-settings.json`: Theme, window size, sort order, project folders, the remembered selection, and the update setting with the time of the last check.
 4. `wgd-last-scan.json`: The last complete scan. The window shows it at the start and scans again. All cleanups are locked until the new scan is complete.
 5. `wgd-map-<key>.cache`: The folders of a measured root with their NTFS ids, and the position in the change journal from before the measurement. `wgd` measures everything again if the journal does not go back so far, if the root or the volume is another one, or if the checksum is wrong. An elevated session does not use these files, because it can read more folders. Folders with files of 64 MB or more, and folders that could not be read, are always read again.
-6. `wgd-rules.toml` and `wgd-overrides.toml`: The rules of the user and the changes to embedded rules (section 4.1).
+6. `wgd-size-<key>-<time>.json`: All folders and files from 8 MB of one measurement, for **What Grew**. The last letter of the key is the way of reading (standard, elevated, or `$MFT`), because each way sees other folders. Of one root, 20 are kept: the oldest, the newest, and the ones between them with the largest distance.
+7. `wgd-rules.toml` and `wgd-overrides.toml`: The rules of the user and the changes to embedded rules (section 4.1).
 
 **Remembered selection:** only choices that differ from the default are saved, with a key from the rule and the paths of the item, and a fingerprint of the folders and the tier of the rule. If the fingerprint changes, the choice is dropped. A remembered item to review is marked in the list and still needs the normal confirmation. Opt-in personal data is never remembered.
+
+**Chosen parts:** the choice of an item can also hold the paths that the user chose inside it. They are only used after a new scan found the same item, only if they are direct children of its targets, and after a new Hard Blocklist check. If none of them exists any more, the item is complete again and not selected. So a remembered selection never grows to files that the user did not see.
+
+**Files from the finders:** each chosen file becomes a normal tier 2 item and uses the same cleanup code: Preview only, the confirmation, the Recycle Bin, the history, and undo. For a duplicate, the worker first compares the file with the copy that stays, byte by byte. An error or a difference keeps the file.
 
 The last scan and the map files are only for display and speed. No cleanup uses a path from them: every cleanup needs a new scan in the same session.
 
@@ -394,3 +406,9 @@ All phases are complete.
 - Never Scan This Rule, a remembered selection, and the amount that is too new.
 - One row for each AI coding agent, and one owner for each folder.
 - Empty Recycle Bin after a cleanup.
+
+### Phase 7: Choose exactly, and explain the growth (Completed)
+- Parts of an item, large and old files, and duplicate files.
+- What Grew, from small copies of each measurement.
+- Windows Space, which only shows sizes and opens the tools of Windows.
+- Cleanup History as a list with a chart, and a limit for the logs.

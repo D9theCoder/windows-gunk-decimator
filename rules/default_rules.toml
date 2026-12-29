@@ -384,6 +384,23 @@ summary = "Downloaded build files. They come back when needed."
 notes = "Node.js headers for native modules. Downloaded again on the next native build."
 
 [[rules]]
+id = "vcpkg-cache"
+name = "vcpkg Build Cache"
+tier = 1
+category = "Dev"
+targets = [
+    "%LOCALAPPDATA%\\vcpkg\\archives",
+    "%LOCALAPPDATA%\\vcpkg\\registries",
+]
+exclude = []
+requires_admin = false
+process_check = ["vcpkg.exe"]
+service_hook = []
+resolver = "glob_path"
+summary = "Built C++ packages. vcpkg can build them again."
+notes = "Binary cache and registry copies of vcpkg. The vcpkg folder itself is kept."
+
+[[rules]]
 id = "yarn-cache"
 name = "Yarn Classic Cache"
 tier = 1
@@ -419,7 +436,7 @@ notes = "ReSharper and Rider solution caches. The solution is analyzed again whe
 [[rules]]
 id = "playwright-browsers"
 name = "Playwright Test Browsers"
-tier = 1
+tier = 2
 category = "Dev"
 targets = [
     "%LOCALAPPDATA%\\ms-playwright",
@@ -429,8 +446,8 @@ requires_admin = false
 process_check = []
 service_hook = []
 resolver = "glob_path"
-summary = "Browsers for tests. Install them again when needed."
-notes = "Downloaded headless browser binaries; re-downloadable via playwright install."
+summary = "Browsers for tests. You must install them again."
+notes = "Downloaded headless browser binaries; tests fail until you run playwright install again."
 
 [[rules]]
 id = "electron-download-cache"
@@ -1116,6 +1133,50 @@ summary = "Copies of websites. Passwords and bookmarks stay."
 notes = "Safe cache subdirectories only. Cookies, logins, bookmarks, IndexedDB, and Local Storage are hard-blocked."
 
 [[rules]]
+id = "opera-cache"
+name = "Opera Browser Cache"
+tier = 1
+category = "Browser"
+targets = [
+    "%LOCALAPPDATA%\\Opera Software\\Opera*\\Cache",
+    "%LOCALAPPDATA%\\Opera Software\\Opera*\\Default\\Cache",
+    "%APPDATA%\\Opera Software\\Opera*\\Code Cache",
+    "%APPDATA%\\Opera Software\\Opera*\\GPUCache",
+    "%APPDATA%\\Opera Software\\Opera*\\Service Worker\\CacheStorage",
+    "%APPDATA%\\Opera Software\\Opera*\\Default\\Code Cache",
+    "%APPDATA%\\Opera Software\\Opera*\\Default\\GPUCache",
+    "%APPDATA%\\Opera Software\\Opera*\\Default\\Service Worker\\CacheStorage",
+]
+exclude = []
+requires_admin = false
+process_check = ["opera.exe"]
+service_hook = []
+resolver = "glob_path"
+summary = "Copies of websites. Passwords and bookmarks stay."
+notes = "Safe cache subdirectories only. Cookies, logins, bookmarks, IndexedDB, and Local Storage are hard-blocked. Covers Opera and Opera GX."
+
+[[rules]]
+id = "vivaldi-cache"
+name = "Vivaldi Browser Cache"
+tier = 1
+category = "Browser"
+targets = [
+    "%LOCALAPPDATA%\\Vivaldi\\User Data\\*\\Cache",
+    "%LOCALAPPDATA%\\Vivaldi\\User Data\\*\\Code Cache",
+    "%LOCALAPPDATA%\\Vivaldi\\User Data\\*\\GPUCache",
+    "%LOCALAPPDATA%\\Vivaldi\\User Data\\*\\Service Worker\\CacheStorage",
+    "%LOCALAPPDATA%\\Vivaldi\\User Data\\component_crx_cache",
+    "%LOCALAPPDATA%\\Vivaldi\\User Data\\extensions_crx_cache",
+]
+exclude = []
+requires_admin = false
+process_check = ["vivaldi.exe"]
+service_hook = []
+resolver = "glob_path"
+summary = "Copies of websites. Passwords and bookmarks stay."
+notes = "Safe cache subdirectories only. Cookies, logins, bookmarks, IndexedDB, and Local Storage are hard-blocked."
+
+[[rules]]
 id = "firefox-cache"
 name = "Firefox Cache"
 tier = 1
@@ -1352,6 +1413,27 @@ summary = "Copies of pictures and web content. You stay signed in."
 notes = "Discord Electron cache, code cache, GPU cache, and crash dumps."
 
 [[rules]]
+id = "slack-caches"
+name = "Slack Cache"
+tier = 1
+category = "Chat"
+targets = [
+    "%APPDATA%\\Slack\\Cache",
+    "%APPDATA%\\Slack\\Code Cache",
+    "%APPDATA%\\Slack\\GPUCache",
+    "%APPDATA%\\Slack\\Service Worker\\CacheStorage",
+    "%APPDATA%\\Slack\\Crashpad",
+    "%APPDATA%\\Slack\\logs",
+]
+exclude = []
+requires_admin = false
+process_check = ["slack.exe"]
+service_hook = []
+resolver = "glob_path"
+summary = "Copies of pictures and web content. You stay signed in."
+notes = "Slack Electron cache, code cache, GPU cache, crash reports, and logs."
+
+[[rules]]
 id = "spotify-caches"
 name = "Spotify Cache & Updates"
 tier = 1
@@ -1517,6 +1599,59 @@ service_hook = []
 resolver = "glob_path"
 summary = "Downloaded packages. The next build needs internet."
 notes = "Downloaded module sources. The next build needs internet."
+
+[[rules]]
+id = "conda-packages"
+name = "Conda Package Cache"
+tier = 2
+category = "Dev"
+targets = [
+    "%USERPROFILE%\\.conda\\pkgs",
+    "%USERPROFILE%\\anaconda3\\pkgs",
+    "%USERPROFILE%\\miniconda3\\pkgs",
+    "%USERPROFILE%\\miniforge3\\pkgs",
+    "%USERPROFILE%\\mambaforge\\pkgs",
+]
+exclude = []
+requires_admin = false
+process_check = ["conda.exe", "mamba.exe", "python.exe"]
+service_hook = []
+resolver = "glob_path"
+summary = "Downloaded packages. Your environments stay."
+notes = "Downloaded Conda packages, the same as conda clean --all. Files that an environment still uses free no space."
+shared_files = true
+
+[[rules]]
+id = "maven-repository"
+name = "Maven Local Repository"
+tier = 2
+category = "Dev"
+targets = [
+    "%USERPROFILE%\\.m2\\repository",
+]
+exclude = []
+requires_admin = false
+process_check = ["java.exe"]
+service_hook = []
+resolver = "glob_path"
+summary = "Java packages. Your own local builds in it are lost."
+notes = "Maven downloads packages again. Artifacts from mvn install exist only here, so build them again."
+
+[[rules]]
+id = "ollama-models"
+name = "Ollama Models"
+tier = 2
+category = "AI"
+targets = [
+    "%USERPROFILE%\\.ollama\\models",
+]
+exclude = []
+requires_admin = false
+process_check = ["ollama.exe", "ollama app.exe"]
+service_hook = []
+resolver = "glob_path"
+summary = "Large AI models. Downloading them again takes long."
+notes = "All downloaded models of Ollama. To remove only one model, run: ollama rm <name>."
 
 [[rules]]
 id = "pnpm-store"

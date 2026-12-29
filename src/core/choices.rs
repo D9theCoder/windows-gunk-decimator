@@ -2,6 +2,7 @@
 //! new items and new defaults still work.
 
 use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
@@ -12,6 +13,9 @@ pub struct Choice {
     pub on: bool,
     /// The folders and the safety level that the user saw, see [`mark_of`].
     pub rule: String,
+    /// The files and folders inside the item that the user chose. Empty means everything.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub part: Vec<PathBuf>,
 }
 
 /// The key is the id of the item, which is the same in each scan.
@@ -65,12 +69,37 @@ impl Choices {
     }
 
     pub fn set(&mut self, item_id: &str, mark: &str, on: bool, default: bool) {
-        if on == default {
+        let part = self.part(item_id, mark).to_vec();
+        self.put(item_id, mark, on, default, part);
+    }
+
+    fn put(&mut self, item_id: &str, mark: &str, on: bool, default: bool, part: Vec<PathBuf>) {
+        if on == default && part.is_empty() {
             self.0.remove(item_id);
             return;
         }
         let rule = mark.to_string();
-        self.0.insert(item_id.to_string(), Choice { on, rule });
+        self.0
+            .insert(item_id.to_string(), Choice { on, rule, part });
+    }
+
+    /// The chosen part of the item. Empty means everything.
+    pub fn part(&self, item_id: &str, mark: &str) -> &[PathBuf] {
+        match self.0.get(item_id) {
+            Some(choice) if choice.rule == mark => &choice.part,
+            _ => &[],
+        }
+    }
+
+    pub fn set_part(
+        &mut self,
+        item_id: &str,
+        mark: &str,
+        on: bool,
+        default: bool,
+        part: Vec<PathBuf>,
+    ) {
+        self.put(item_id, mark, on, default, part);
     }
 
     /// Forgets the choices for rules that are gone or have changed. `marks` has all rules, also those
@@ -110,6 +139,21 @@ mod tests {
         let text = serde_json::to_string(&choices).unwrap();
         assert_eq!(text, r#"{"b":{"on":false,"rule":"m"}}"#);
         assert_eq!(serde_json::from_str::<Choices>(&text).unwrap(), choices);
+    }
+
+    #[test]
+    fn a_chosen_part_survives_a_change_of_the_check() {
+        let part = vec![PathBuf::from(r"C:\models\one")];
+        let mut choices = Choices::default();
+        choices.set_part("a", "m", true, false, part.clone());
+        choices.set("a", "m", false, false);
+        assert_eq!(choices.get("a", "m"), Some(false));
+        assert_eq!(choices.part("a", "m"), part);
+        assert!(choices.part("a", "other").is_empty());
+        let text = serde_json::to_string(&choices).unwrap();
+        assert_eq!(serde_json::from_str::<Choices>(&text).unwrap(), choices);
+        choices.set_part("a", "m", false, false, Vec::new());
+        assert!(choices.is_empty());
     }
 
     #[test]

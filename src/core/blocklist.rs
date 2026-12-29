@@ -876,7 +876,7 @@ impl HardBlocklist {
         // 4. SubtreeAndAncestors concrete paths.
         for protected in &self.subtree_and_ancestors {
             if is_same_or_descendant(norm, protected) {
-                return Some("Protected subtree");
+                return Some("Protected folder");
             }
             if recursive && is_strict_ancestor(norm, protected) {
                 return Some("Ancestor of protected subtree");
