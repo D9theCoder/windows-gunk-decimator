@@ -27,6 +27,8 @@ const AGES: [(&str, u64); 5] = [
     ("Not changed for 1 year", 365),
     ("Not changed for 2 years", 730),
 ];
+/// A longer list is slow and hard to read.
+const MAX_SHOWN: usize = 1000;
 const TICKS_PER_HOUR: u64 = 3600 * 10_000_000;
 
 /// A file to delete, and the copy of it that stays.
@@ -64,6 +66,16 @@ fn file_row(file: &FoundFile, title: String, on: bool, now: u64) -> Row {
         mark,
         ..Row::new(title, detail, format_bytes(file.bytes))
     }
+}
+
+/// The largest files that did not change for `days`, and how many there are without the limit.
+/// `found` starts with the largest one.
+fn files_to_show(found: &[FoundFile], days: u64, now: u64) -> (Vec<usize>, usize) {
+    let fits = |i: &usize| found[*i].idle_days(now) >= days;
+    let mut shown: Vec<usize> = (0..found.len()).filter(fits).collect();
+    let count = shown.len();
+    shown.truncate(MAX_SHOWN);
+    (shown, count)
 }
 
 fn file_name(path: &Path) -> String {
@@ -207,8 +219,9 @@ impl WindowState {
         }
         let now = now_ticks();
         let on: RefCell<HashSet<usize>> = RefCell::default();
-        let all = || (0..found.len()).collect::<Vec<usize>>();
-        let shown = RefCell::new(all());
+        let (first, count) = files_to_show(&found, 0, now);
+        let shown = RefCell::new(first);
+        let matching = Cell::new(count);
         let accepted = Cell::new(false);
         let rows = || -> Vec<Row> {
             let on = on.borrow();
@@ -219,9 +232,16 @@ impl WindowState {
         let refresh = |p: &Picker| {
             let on = on.borrow();
             let bytes: u64 = on.iter().map(|&i| found[i].bytes).sum();
+            let listed = shown.borrow().len();
+            let list = if matching.get() > listed {
+                let (listed, all) = (listed as u64, matching.get() as u64);
+                let (listed, all) = (group_digits(listed), group_digits(all));
+                format!("Only the {listed} largest of {all} files are in the list")
+            } else {
+                format!("{listed} file(s) in the list")
+            };
             p.set_footer(&format!(
-                "{} file(s) in the list, {} selected ({})",
-                shown.borrow().len(),
+                "{list}, {} selected ({})",
                 on.len(),
                 format_bytes(bytes)
             ));
@@ -250,11 +270,12 @@ impl WindowState {
                     }
                 }
                 Event::Filter(age) => {
-                    let days = AGES[age].1;
-                    let fits = |i: &usize| found[*i].idle_days(now) >= days;
-                    shown.replace(all().into_iter().filter(fits).collect());
+                    let (files, count) = files_to_show(&found, AGES[age].1, now);
                     // A file that the list does not show must not be deleted.
-                    on.borrow_mut().retain(fits);
+                    let listed: HashSet<usize> = files.iter().copied().collect();
+                    on.borrow_mut().retain(|i| listed.contains(i));
+                    shown.replace(files);
+                    matching.set(count);
                 }
                 Event::Button(0) => {
                     accepted.set(true);
@@ -480,6 +501,16 @@ impl WindowState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_age_filter_also_finds_files_below_the_limit_of_the_list() {
+        let now = 1000 * 24 * TICKS_PER_HOUR;
+        let mut found = vec![FoundFile::for_test("new.bin", now); MAX_SHOWN + 5];
+        found.push(FoundFile::for_test("old.bin", 0));
+        let (shown, count) = files_to_show(&found, 0, now);
+        assert_eq!((shown.len(), count), (MAX_SHOWN, MAX_SHOWN + 6));
+        assert_eq!(files_to_show(&found, 730, now), (vec![MAX_SHOWN + 5], 1));
+    }
 
     #[test]
     fn ages_are_easy_to_read() {

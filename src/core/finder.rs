@@ -20,7 +20,6 @@ use crate::core::fs_win32::{blocked_reason, read_dir_with_ids, with_disk_threads
 
 pub const LARGE_FILE_BYTES: u64 = 100 * 1024 * 1024;
 pub const DUPLICATE_BYTES: u64 = 1024 * 1024;
-const MAX_LARGE_FILES: usize = 1000;
 const TICKS_PER_DAY: u64 = 24 * 3600 * 10_000_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,6 +40,19 @@ impl FoundFile {
     /// change, so the creation time counts too.
     pub fn idle_days(&self, now: u64) -> u64 {
         now.saturating_sub(self.mtime.max(self.ctime)) / TICKS_PER_DAY
+    }
+
+    #[cfg(test)]
+    pub fn for_test(path: &str, time: u64) -> Self {
+        Self {
+            path: path.into(),
+            bytes: 1,
+            len: 1,
+            mtime: time,
+            ctime: time,
+            id: 0,
+            locked: None,
+        }
     }
 }
 
@@ -153,7 +165,6 @@ impl Search<'_> {
         };
         let mut found = self.walk_all(roots, min_bytes, &enter);
         found.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.path.cmp(&b.path)));
-        found.truncate(MAX_LARGE_FILES);
         for file in &mut found {
             file.locked = locked_reason(&file.path, self.blocklist);
         }
