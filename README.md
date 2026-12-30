@@ -1,6 +1,6 @@
 # windows-gunk-decimator (`wgd`)
 
-A native Windows disk cleaner in one small `.exe` (limit: 5 MB, current build: about 1.4 MB). It is written in **Rust** with the raw Win32 API and Direct2D. It has no Electron, Tauri, or WebView.
+A native Windows disk cleaner in one small `.exe` (limit: 5 MB, current build: about 1.8 MB). It is written in **Rust** with the raw Win32 API and Direct2D. It has no Electron, Tauri, or WebView.
 
 - **Preview first:** **Preview only** is on by default. A real cleanup always needs your confirmation.
 - **Undo:** items that need your review go to the Recycle Bin, and one click puts them back.
@@ -31,6 +31,8 @@ cargo build --release   # creates target\release\wgd.exe
 
 Start `wgd.exe` without options. At the first start, `wgd` offers a tour. You can also click **Tutorial** at the top at any time. It shows what each button and menu does, in the real window.
 
+The **Scan:** boxes above the list choose what a scan looks at: every drive of the PC, each WSL distro, and Docker. Fixed drives, distros, and Docker are on at first, and removable drives are off. `wgd` remembers your choice. See [What a scan looks at](#what-a-scan-looks-at).
+
 1. Click **Scan**. The result is a short list of groups, for example **Browsers** or **Games**. Click a group to see its items. **Safe** items (made again automatically) are selected. **Review** items are not selected. The next time, `wgd` shows the last result at once and scans again by itself. You can clean when the new scan is complete.
 2. Click **Preview cleanup** with **Preview only** on, and read the result at the top.
 3. Turn **Preview only** off and click **Clean selected**. Safe items are deleted directly. Review items go to the Recycle Bin, so their space is free when you empty the bin. **Tools > Undo Last Cleanup** puts them back.
@@ -39,6 +41,28 @@ Start `wgd.exe` without options. At the first start, `wgd` offers a tour. You ca
 If a rule has a time limit, its item shows both amounts, for example "80 MB can be cleaned, 2.6 GB is newer than 24 hours". The newer part stays on the disk and is not in any total.
 
 The top of the window shows all drives at the same scale. The part of a drive that rules can clean opens into a second bar with one segment for each group. Green is safe and brass is to review. A solid color is selected, and a pale color is not selected. Click a segment to show only its group.
+
+### What a scan looks at
+
+| Box | What the scan finds |
+| :--- | :--- |
+| Drive with Windows | The items of the rules, also caches that you moved with a setting such as `UV_CACHE_DIR`, `PIP_CACHE_DIR`, `CARGO_HOME`, or `HF_HOME`, and the Steam shader caches of every library. |
+| Other drives | The same, and the build folders of projects on the whole drive. Folders of installed programs and games are not searched. |
+| WSL distro | See [Inside Linux](#inside-linux). A scan starts a distro that is stopped. |
+| Docker | The build cache and the images that no container uses. Docker Desktop must run. Containers and volumes are never touched. |
+
+Items inside Linux and Docker are deleted permanently, because there is no Recycle Bin there. The space that you free inside a distro returns to Windows after **Tools > Shrink WSL Disk**. Network drives are not scanned.
+
+### Inside Linux
+
+`wgd` works with Ubuntu, Debian, Fedora, Arch, openSUSE, Alpine, and other distros that have `find`.
+
+| Safety | What |
+| :--- | :--- |
+| **Safe**, selected | Package caches of npm, Yarn, Bun, Deno, uv, pip, Poetry, Pipenv, Cargo, Gradle, NuGet, Composer, and Bundler. Compiler caches of Go, ccache, sccache, Zig, and vcpkg. Downloaded system packages of apt, dnf, zypper, and apk. Old versions of tools that no program uses. Logs and temporary files of AI coding agents and editors. `__pycache__` and similar folders in your projects. Old system logs, and the build cache of Docker. |
+| **Review**, not selected | Build folders of your projects, AI models (Hugging Face, PyTorch, Whisper, Ollama), test browsers, the stores of pnpm, Maven, Go, Conda, Dart, and Bazel, pacman packages, apt package lists, rotated logs, crash dumps, old snap versions, unused Docker images, and the Linux trash. |
+
+`wgd` never offers chats, settings, sign-ins, tokens, databases, Docker volumes, installed programs, or all of `~/.cache`, because some tools keep live data there. A file that a project still shares through a hard link does not count, and a cache waits while its program runs.
 
 | Feature | Description |
 | :--- | :--- |
@@ -59,13 +83,13 @@ The top of the window shows all drives at the same scale. The part of a drive th
 | **File > Import Rules** | Shows the check of a rule pack against the Hard Blocklist, asks before it replaces a rule with the same `id`, and adds the rules to `wgd-rules.toml`. |
 | **Tools > Large and Old Files** | Lists files larger than 100 MB with their age, on all drives or in one folder. The list shows up to 1,000 files, the largest ones first, and the age filter searches all files. The files that you select go to the Recycle Bin. Protected files and the files of installed games have a lock. |
 | **Tools > Duplicate Files** | Finds files from 1 MB with exactly the same content (SHA-256). One copy of each file always stays, and `wgd` compares the files again byte by byte before it moves a copy to the Recycle Bin. It skips the folders of programs and projects, and files that are only online in OneDrive. |
-| **Tools > Windows Space** | Shows what Windows itself uses: a previous version of Windows, setup files, the hibernation and paging files, the component store, restore points, and memory dumps. `wgd` never deletes them. It opens the tool of Windows that can. |
+| **Tools > Windows Space** | Shows what Windows itself uses: a previous version of Windows, setup files, the hibernation and paging files, the component store, restore points, and memory dumps. When `wgd` runs as Administrator, **Count old packages** asks Windows how many old packages the component store can clean. This can take more than 5 minutes. `wgd` never deletes them. It opens the tool of Windows that can. |
 | **Tools > Undo Last Cleanup** | Moves the items of the last cleanup from the Recycle Bin back to their old places. It never replaces something new. |
 | **Tools > Hidden Items** | Shows the paths that you hid, makes them visible again, and shows which external rule files are active. |
-| **Tools > Project Folders** | Chooses the folders to search for projects. Scan lists their build folders (`node_modules`, `.venv`, `target`, and more) with one row per project, its size, and its idle time. They always need your review. A build folder counts only if the file that can rebuild it (for example `package.json`) is next to it. |
+| **Tools > Project Folders** | Chooses the folders to search for projects. Scan lists their build folders (`node_modules`, `.venv`, `target`, PHP `vendor` with a `composer.lock`, and more) with one row per project, its size, and its idle time. They always need your review. A build folder counts only if the file that can rebuild it (for example `package.json`) is next to it. |
 | **Tools > Cleanup History** | Lists the last 300 runs with the change in free space, and the freed space of each month. Open a run to see its items. |
 | **Tools > Shrink WSL Disk** | Returns the empty space in the disk file of a WSL distro to Windows. It keeps your Linux files, needs no Administrator rights, and supports **Preview only**. It runs `fstrim` in the distro, then `wsl --shutdown`, which stops all distros and Docker Desktop, and then compacts the file. For a Docker disk, it shows only the manual commands. |
-| **Tools > Clean WSL Caches** | Cleans caches inside WSL after two confirmations. It supports **Preview only** and never deletes a `.vhdx` file. The disk file keeps its size until you shrink it. |
+| **Tools > Clean WSL Caches** | A fixed cleanup without a scan, for the default distro. The list shows the same caches with their sizes. Cleans caches inside WSL after two confirmations. It supports **Preview only** and never deletes a `.vhdx` file. The disk file keeps its size until you shrink it. |
 | **View** | Shows or hides the folder panel, the log, and the empty items, changes the theme, and refreshes the drives. |
 | **Help > Check the Built-in Rules** | Checks the built-in rules against the Hard Blocklist. |
 

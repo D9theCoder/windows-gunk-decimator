@@ -59,7 +59,7 @@ pub fn can_choose(item: &ScanItem) -> bool {
     let mut whole = item.clone();
     widen(&mut whole);
     !item.read_only
-        && item.resolver != ResolverKind::WslReport
+        && !matches!(item.resolver, ResolverKind::WslReport | ResolverKind::Linux)
         && !WHOLE_ONLY.contains(&item.rule_id.as_str())
         && !whole.paths.is_empty()
         && (opens(&whole) || whole.paths.len() > 1)

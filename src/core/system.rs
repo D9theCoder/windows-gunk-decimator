@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -319,6 +319,8 @@ pub struct UiSettings {
     pub show_empty: bool,
     /// Search folders for project build folders.
     pub project_folders: Vec<PathBuf>,
+    /// Drives, WSL distros, and Docker that the user turned on or off. See `locations`.
+    pub scan_locations: BTreeMap<String, bool>,
     pub show_log: bool,
     pub show_folders: bool,
     /// The window asks only once if the user wants the tutorial.
@@ -341,6 +343,7 @@ impl Default for UiSettings {
             sort_ascending: false,
             show_empty: false,
             project_folders: Vec::new(),
+            scan_locations: BTreeMap::new(),
             show_log: false,
             show_folders: false,
             tutorial_offered: false,

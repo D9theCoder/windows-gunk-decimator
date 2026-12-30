@@ -31,6 +31,8 @@ pub enum ResolverKind {
     WslReport,
     /// `targets` are folders to search for projects with rebuildable build folders.
     ProjectBuilds,
+    /// Set only by the scan of WSL and Docker. A rule with it matches nothing.
+    Linux,
 }
 
 /// Adds the search folders that the user chose in the app to the embedded project rule.
@@ -157,6 +159,30 @@ pub fn rule_pack_toml(rules: Vec<Rule>) -> Result<String, String> {
         .map_err(|e| format!("Failed to serialize rules: {e}"))
 }
 
+/// A target that starts with it stands for every Steam library, on every drive.
+const STEAM_LIBRARIES: &str = "%STEAMLIBRARIES%";
+
+fn steam_libraries(ctx: &UserContext) -> Vec<PathBuf> {
+    let steam = ctx.program_files_x86.join("Steam");
+    let list = std::fs::read_to_string(steam.join("steamapps").join("libraryfolders.vdf"));
+    let mut libraries = vec![steam];
+    for line in list.unwrap_or_default().lines() {
+        let mut quoted = line.split('"');
+        if let (Some(_), Some("path"), Some(_), Some(path)) =
+            (quoted.next(), quoted.next(), quoted.next(), quoted.next())
+        {
+            let path = PathBuf::from(path.replace(r"\\", r"\"));
+            if !libraries
+                .iter()
+                .any(|known| known.as_os_str().eq_ignore_ascii_case(path.as_os_str()))
+            {
+                libraries.push(path);
+            }
+        }
+    }
+    libraries
+}
+
 /// Writes a real path as a rule target. Folder names can contain `%`.
 pub fn escape_env(path: &str) -> String {
     path.replace('%', "%%")
@@ -238,6 +264,15 @@ pub fn expand_exclude(pattern: &str, ctx: &UserContext) -> Result<String, String
 /// Refuses relative paths and `..` traversal segments, and never descends through intermediate
 /// reparse points (junctions or symlinks) during wildcard expansion.
 pub fn expand_env_and_globs(pattern: &str, ctx: &UserContext) -> Vec<PathBuf> {
+    if let Some(rest) = pattern.strip_prefix(STEAM_LIBRARIES) {
+        return steam_libraries(ctx)
+            .iter()
+            .flat_map(|library| {
+                let library = escape_env(&library.to_string_lossy());
+                expand_env_and_globs(&format!("{library}{rest}"), ctx)
+            })
+            .collect();
+    }
     let Some(expanded) = expand_env(pattern, ctx) else {
         return Vec::new();
     };

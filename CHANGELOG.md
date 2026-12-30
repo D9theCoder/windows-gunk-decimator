@@ -2,6 +2,24 @@
 
 All important changes of `wgd`, newest first. The release page of a version shows its section from this file.
 
+## 1.4.0 (2026-12-30)
+
+A scan now looks at all your drives, and inside Linux and Docker.
+
+### New features
+
+- **Scan:** boxes in **Clean up** choose the drives, WSL distros, and Docker that a scan looks at.
+- On a drive without Windows, the scan finds the build folders of projects.
+- The `vendor` folders of PHP projects with a `composer.lock` are build folders too, and the scan also searches the `Herd` folder for projects.
+- A new group **Linux and Docker** shows what can be cleaned inside each WSL distro, with sizes: package and compiler caches, old tool versions, old logs, build folders, and AI models. It also shows the build cache and unused images of Docker. See [Inside Linux](README.md#inside-linux).
+
+### Fixes
+
+- Caches that you moved to another folder with a setting such as `UV_CACHE_DIR` are found.
+- Steam shader caches are found in every Steam library, not only in the main one.
+- **Tools > Windows Space** has **Count old packages** when `wgd` runs as Administrator. It shows how many old packages a cleanup of the component store can remove.
+- WSL and Docker disks that you moved to another drive are in the report and in **Shrink WSL Disk**.
+
 ## 1.3.0 (2026-12-29)
 
 You can now choose single files inside an item, and see why your disk is full again.

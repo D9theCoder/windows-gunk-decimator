@@ -29,7 +29,8 @@ use super::{
     create_name, scroll, View, WindowState, IDC_ACTIVITY, IDC_BTN_ADMIN, IDC_BTN_CANCEL,
     IDC_BTN_CHANGES, IDC_BTN_CLEAN, IDC_BTN_LOG, IDC_BTN_MAP_UP, IDC_BTN_RADAR, IDC_BTN_SCAN,
     IDC_BTN_SELECT, IDC_CHK_DRY_RUN, IDC_CMB_FILTER, IDC_CMB_RADAR, IDC_EDT_FILTER, IDC_LISTVIEW,
-    IDC_LOG, IDC_MAP, IDC_SUMMARY, IDC_TREE, IDC_TREE_HEADER, IDC_VIEW_CLEAN, IDC_VIEW_MAP,
+    IDC_LOG, IDC_MAP, IDC_SCAN_LABEL, IDC_SUMMARY, IDC_TREE, IDC_TREE_HEADER, IDC_VIEW_CLEAN,
+    IDC_VIEW_MAP,
 };
 
 // The bindings have no `Richedit.h`.
@@ -94,7 +95,7 @@ struct Stop {
     parts: &'static [Part],
 }
 
-const STOPS: [Stop; 21] = [
+const STOPS: [Stop; 22] = [
     Stop {
         title: "Welcome to wgd",
         target: Window,
@@ -152,6 +153,16 @@ const STOPS: [Stop; 21] = [
             Text("With the switch on, wgd only shows what it would do."),
             Text("Turn it off when you really want to delete the files."),
             Safe("Preview only is on each time you open wgd."),
+        ],
+    },
+    Stop {
+        title: "What to scan",
+        target: Controls(&[IDC_SCAN_LABEL]),
+        view: View::Clean,
+        parts: &[
+            Text("Each box is a drive, a Linux system of WSL, or Docker. A scan looks only at the boxes with a check mark."),
+            Text("On a drive without Windows, the scan also finds the build folders of your projects."),
+            Careful("Linux and Docker have no Recycle Bin here. What you clean there is gone."),
         ],
     },
     Stop {

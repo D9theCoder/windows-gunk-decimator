@@ -17,9 +17,11 @@ use crate::core::fs_win32::{
     measure_path_with, recycle_path_with, strip_extended_prefix, with_disk_threads, DeleteStats,
     LinkedFile, ScanStats, WalkLimits, MAX_ERROR_SAMPLES,
 };
+use crate::core::linux::{self, RealRunner};
+use crate::core::locations::{registered_virtual_disks, Scope};
 use crate::core::opt_in::{delete_opt_in, find_opt_in_targets, OptInKind, OptInTarget};
 use crate::core::parts::Whole;
-use crate::core::projects::{find_project_builds, project_root_problem, ProjectBuild};
+use crate::core::projects::{drive_search_roots, find_builds, project_root_problem, ProjectBuild};
 use crate::core::recycle::{Bins, Recycled, Trash, WindowsBins};
 use crate::core::resolvers::{
     chromium_cache_dirs, discover_signatures, inspect_wsl_vhdx, is_chromium_profile_root,
@@ -318,6 +320,7 @@ struct ScanEnv<'a> {
     running: HashSet<String>,
     cancel: &'a AtomicBool,
     claims: Vec<Claim>,
+    scope: &'a Scope,
 }
 
 /// A target of a rule, with its wildcards. See [`ScanEnv::claimed_inside`].
@@ -455,11 +458,16 @@ impl ScanEnv<'_> {
         }
 
         if rule.resolver == ResolverKind::WslReport {
-            let candidates: Vec<PathBuf> = rule
+            let mut candidates: Vec<PathBuf> = rule
                 .targets
                 .iter()
                 .flat_map(|pat| expand_env_and_globs(pat, self.ctx))
                 .collect();
+            // The rule of the cleanup commands has no targets and lists no disks.
+            if !rule.targets.is_empty() {
+                candidates.extend(registered_virtual_disks(self.ctx));
+            }
+            candidates.retain(|disk| self.scope.has_drive_of(disk));
             let disks = inspect_wsl_vhdx(&candidates);
             outcome.items.push(ScanItem {
                 paths: disks.iter().map(|d| d.path.clone()).collect(),
@@ -499,6 +507,9 @@ impl ScanEnv<'_> {
                     continue;
                 }
                 outcome.covered.push(norm);
+                if !self.scope.has_drive_of(&path) {
+                    continue;
+                }
                 if rule.resolver == ResolverKind::GlobPath && is_chromium_profile_root(&path) {
                     for cache in chromium_cache_dirs(&path) {
                         let norm = normalize_for_match(&cache);
@@ -598,6 +609,7 @@ impl ScanEnv<'_> {
             .targets
             .iter()
             .flat_map(|pat| expand_env_and_globs(pat, self.ctx))
+            .filter(|root| self.scope.has_drive_of(root))
         {
             match project_root_problem(&root, self.ctx) {
                 None => roots.push(root),
@@ -610,8 +622,14 @@ impl ScanEnv<'_> {
             }
         }
 
+        let found_roots: Vec<PathBuf> = self
+            .scope
+            .search_drives
+            .iter()
+            .flat_map(|&letter| drive_search_roots(letter, self.ctx))
+            .collect();
         let (large, small): (Vec<ScanItem>, Vec<ScanItem>) =
-            find_project_builds(&roots, &self.blocklist, self.cancel)
+            find_builds(&roots, &found_roots, &self.blocklist, self.cancel)
                 .into_par_iter()
                 .filter_map(|found| self.project_item(rule, &excludes, &roots, found))
                 .partition(|item| item.bytes >= DISCOVERY_ROW_BYTES);
@@ -670,7 +688,8 @@ impl ScanEnv<'_> {
             cancel: Some(self.cancel),
             ..Default::default()
         };
-        let targets = find_opt_in_targets(self.ctx, self.ignore_list, &self.blocklist, &limits);
+        let mut targets = find_opt_in_targets(self.ctx, self.ignore_list, &self.blocklist, &limits);
+        targets.retain(|t| self.scope.has_drive_of(&t.path));
         let (apps, workspaces): (Vec<_>, Vec<_>) = targets
             .into_iter()
             .partition(|t| t.kind == OptInKind::WebViewProfile);
@@ -922,6 +941,7 @@ pub fn test_rule(
         running: list_running_processes(),
         cancel,
         claims: claims(ctx, rules),
+        scope: &Scope::default(),
     };
     let rule = Rule {
         enabled: true,
@@ -943,6 +963,19 @@ pub fn scan_all_with(
     rules: &[Rule],
     ignore_list: &HashSet<String>,
     cancel: &AtomicBool,
+    on_progress: impl FnMut(usize, usize, &str),
+) -> ScanReport {
+    let scope = Scope::default();
+    scan_scoped(ctx, rules, ignore_list, &scope, cancel, on_progress)
+}
+
+/// Like [`scan_all_with`], but looks only at the drives, distros, and Docker of `scope`.
+pub fn scan_scoped(
+    ctx: &UserContext,
+    rules: &[Rule],
+    ignore_list: &HashSet<String>,
+    scope: &Scope,
+    cancel: &AtomicBool,
     mut on_progress: impl FnMut(usize, usize, &str),
 ) -> ScanReport {
     let start = Instant::now();
@@ -953,6 +986,7 @@ pub fn scan_all_with(
         running: list_running_processes(),
         cancel,
         claims: claims(ctx, rules),
+        scope,
     };
     let project_rule = merge_project_rules(rules);
     let (discovery_rules, path_rules): (Vec<&Rule>, Vec<&Rule>) = rules
@@ -962,12 +996,17 @@ pub fn scan_all_with(
         .filter(|r| r.enabled || r.resolver != ResolverKind::SignatureDiscovery)
         .partition(|r| r.resolver == ResolverKind::SignatureDiscovery);
     const PERSONAL_DATA_STEP: &str = "Personal app data (opt-in)";
-    let total = discovery_rules.len() + path_rules.len() + 1;
+    let linux_steps = scope.distros.len() + usize::from(scope.docker);
+    let total = discovery_rules.len() + path_rules.len() + 1 + linux_steps;
     let mut done = 0;
 
     let (sender, finished) = mpsc::channel::<String>();
-    let (mut outcomes, personal) = thread::scope(|scope| {
+    let (mut outcomes, personal, linux) = thread::scope(|scope| {
         let env = &env;
+        // One after the other: all distros share one virtual machine and one disk.
+        let linux_sender = sender.clone();
+        let linux =
+            scope.spawn(move || scan_linux(env.scope, env.ignore_list, cancel, &linux_sender));
         let personal_sender = sender.clone();
         let personal = scope.spawn(move || {
             let items = with_disk_threads(|| env.opt_in_items());
@@ -1002,6 +1041,9 @@ pub fn scan_all_with(
             personal
                 .join()
                 .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+            linux
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
         )
     });
 
@@ -1023,6 +1065,7 @@ pub fn scan_all_with(
         items: personal,
         ..Default::default()
     });
+    outcomes.extend(linux);
 
     let mut report = ScanReport {
         items: Vec::new(),
@@ -1041,6 +1084,52 @@ pub fn scan_all_with(
     }
     report.elapsed_ms = start.elapsed().as_millis() as u64;
     report
+}
+
+fn scan_linux(
+    scope: &Scope,
+    ignore_list: &HashSet<String>,
+    cancel: &AtomicBool,
+    done: &mpsc::Sender<String>,
+) -> Vec<RuleOutcome> {
+    let runner = RealRunner {
+        cancel: Some(cancel),
+    };
+    let distros = scope.distros.iter().map(|name| Some(name.as_str()));
+    let docker = scope.docker.then_some(None);
+    distros
+        .chain(docker)
+        .map(|distro| {
+            let name = distro.map_or_else(|| "Docker".to_string(), |d| format!("{d} (WSL)"));
+            let found = match distro {
+                _ if cancel.load(Ordering::Relaxed) => Ok(Vec::new()),
+                Some(distro) => linux::scan_distro(&runner, distro),
+                None => linux::scan_docker(&runner),
+            };
+            let outcome = match found {
+                Ok(mut items) => {
+                    for item in &mut items {
+                        apply_ignore_list(item, ignore_list);
+                    }
+                    items.retain(|i| !i.paths.is_empty());
+                    RuleOutcome {
+                        items,
+                        ..Default::default()
+                    }
+                }
+                Err(e) => RuleOutcome {
+                    warning: Some(if distro.is_none() {
+                        "Docker was not scanned. Start Docker Desktop and scan again.".to_string()
+                    } else {
+                        format!("{name} was not scanned: {e}")
+                    }),
+                    ..Default::default()
+                },
+            };
+            let _ = done.send(name);
+            outcome
+        })
+        .collect()
 }
 
 fn build_status(rule: &Rule, is_elevated: bool, running_hits: &[String], bytes: u64) -> String {
@@ -1064,7 +1153,9 @@ fn build_status(rule: &Rule, is_elevated: bool, running_hits: &[String], bytes: 
 /// the free space of the bin on a drive. Returns the positions of the items without enough space:
 /// they stay unmarked, and only the user can decide to delete them permanently.
 pub fn plan_recycling(items: &mut [ScanItem], room: impl Fn(char) -> u64) -> Vec<usize> {
-    let mut review: Vec<usize> = (0..items.len()).filter(|&i| items[i].tier != 1).collect();
+    let mut review: Vec<usize> = (0..items.len())
+        .filter(|&i| items[i].tier != 1 && items[i].resolver != ResolverKind::Linux)
+        .collect();
     // Personal data has no other copy, so it goes first. Then as many items as possible.
     review.sort_by_key(|&i| (items[i].opt_in.is_none(), items[i].bytes));
     let mut left: HashMap<char, u64> = HashMap::new();
@@ -1192,6 +1283,20 @@ pub fn clean_selected_with<C: ServiceController>(
         }
 
         let mut agg = DeleteStats::default();
+        // Linux and Docker have their own commands.
+        let paths: &[PathBuf] = if item.resolver == ResolverKind::Linux {
+            if dry_run {
+                agg.bytes_freed = item.bytes;
+            } else {
+                match linux::clean_item(&RealRunner { cancel: None }, item) {
+                    Ok(freed) => agg.bytes_freed = freed,
+                    Err(e) => agg.push_error(e),
+                }
+            }
+            &[]
+        } else {
+            &item.paths
+        };
         let trash: Option<&dyn Trash> = match &trash {
             Some(Ok(bin)) if item.recycle => Some(bin.as_ref()),
             _ => None,
@@ -1213,7 +1318,7 @@ pub fn clean_selected_with<C: ServiceController>(
             agg.push_error("Kept: the Recycle Bin is not available".to_string());
         // A service that still runs would write to the folder during the deletion.
         } else if guard.as_ref().is_none_or(|g| g.errors.is_empty()) {
-            for p in &item.paths {
+            for p in paths {
                 if let Some(kind) = item.opt_in {
                     // A folder that was started is finished, so stop only between folders.
                     if cancel.load(Ordering::Relaxed) {

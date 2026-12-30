@@ -1,13 +1,15 @@
 #![windows_subsystem = "windows"]
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use windows_gunk_decimator::core::blocklist::HardBlocklist;
 use windows_gunk_decimator::core::context::UserContext;
 use windows_gunk_decimator::core::diagnostics::audit_rules_toml;
-use windows_gunk_decimator::core::engine::{counted_twice, format_bytes, scan_all};
+use windows_gunk_decimator::core::engine::{counted_twice, format_bytes, scan_scoped};
 use windows_gunk_decimator::core::fs_win32::canonicalize_drive_root;
+use windows_gunk_decimator::core::locations::Scope;
 use windows_gunk_decimator::core::resolvers::{
     scan_large_folder_radar_ex, DEFAULT_RADAR_THRESHOLD_BYTES,
 };
@@ -225,7 +227,9 @@ fn main() {
         }
     };
 
-    let report = scan_all(&ctx, &rules, &ignore_list, |_, _, _| {});
+    let scope = Scope::detect(&ctx, &settings.scan_locations);
+    let cancel = AtomicBool::new(false);
+    let report = scan_scoped(&ctx, &rules, &ignore_list, &scope, &cancel, |_, _, _| {});
     for warning in &report.warnings {
         eprintln!("WARNING: {warning}");
     }

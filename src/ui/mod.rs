@@ -30,7 +30,7 @@ mod updater;
 mod win;
 
 use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
@@ -90,21 +90,23 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_THEMECHANGED, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_GROUP, WS_OVERLAPPEDWINDOW,
     WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
+use windows_sys::Win32::UI::WindowsAndMessaging::{SWP_NOMOVE, SWP_NOSIZE};
 
 use crate::core::blocklist::{normalize_for_match, HardBlocklist};
-use crate::core::choices::{mark_of, rule_of, Choices};
+use crate::core::choices::{mark_of, rule_of, Choices, LINUX_MARK};
 use crate::core::context::UserContext;
 use crate::core::diagnostics::{query_fixed_drives, DriveSpaceInfo};
 use crate::core::disk_map::{measure_disk_map, radar_entries, DiskMap, LiveMap};
 use crate::core::engine::{
     apply_ignore_list, clean_selected_with, counted_twice, drive_letter, format_bytes,
-    plan_recycling, running_hits, scan_all_with, split_by_drive, CleanupReport, RuleCleanResult,
+    plan_recycling, running_hits, scan_scoped, split_by_drive, CleanupReport, RuleCleanResult,
     ScanItem, ScanReport,
 };
 use crate::core::finder::{same_content, FoundFile};
 use crate::core::folder_index::Store;
 use crate::core::fs_win32::{canonicalize_drive_root, read_dir_nt};
 use crate::core::last_scan::{plain_time, LastScan};
+use crate::core::locations::{detect_locations, Location, Scope};
 use crate::core::opt_in::OptInKind;
 use crate::core::parts::{narrow, widen, Part};
 use crate::core::recycle::{
@@ -174,6 +176,11 @@ const IDC_BTN_LOG: usize = 1030;
 const IDC_BTN_UPDATE: usize = 1031;
 const IDC_BTN_TUTORIAL: usize = 1032;
 const IDC_BTN_CHANGES: usize = 1033;
+const IDC_SCAN_LABEL: usize = 1034;
+const BST_UNCHECKED: u32 = 0;
+/// The check boxes of the drives, distros, and Docker have the IDs from here on.
+const IDC_LOCATION: usize = 1300;
+const MAX_LOCATIONS: usize = 40;
 const IDC_ESCAPE: usize = IDCANCEL as usize;
 
 const IDM_CTX_OPEN_EXPLORER: usize = 2001;
@@ -287,6 +294,7 @@ enum UiEvent {
     UpdateFinished(Result<(), String>),
     TreeReady(TreeResult),
     Drives(Vec<DriveSpaceInfo>),
+    Locations(Vec<Location>),
     /// `None` if the user stopped it.
     PartsListed {
         uid: u64,
@@ -597,6 +605,7 @@ struct WindowControls {
     btn_clean: HWND,
     summary: HWND,
     progress: HWND,
+    lbl_scan: HWND,
     edt_filter: HWND,
     cmb_filter: HWND,
     btn_select: HWND,
@@ -674,6 +683,9 @@ struct WindowState {
     ignore_list: RefCell<HashSet<String>>,
     covered_paths: RefCell<HashSet<String>>,
     wsl_reports: RefCell<Vec<WslDiskReport>>,
+    /// What a scan can look at, with the check box of each.
+    locations: RefCell<Vec<(HWND, Location)>>,
+    scan_locations: RefCell<BTreeMap<String, bool>>,
     rows: RefCell<Vec<UiRow>>,
     /// Rows that the filter shows, also those in closed groups.
     visible_indices: RefCell<Vec<usize>>,
@@ -905,6 +917,8 @@ unsafe fn create_main_window(
         ignore_list: RefCell::new(ignore_list),
         covered_paths: RefCell::default(),
         wsl_reports: RefCell::default(),
+        locations: RefCell::default(),
+        scan_locations: RefCell::new(settings.scan_locations.clone()),
         rows: RefCell::default(),
         visible_indices: RefCell::default(),
         lines: RefCell::default(),
@@ -1352,6 +1366,7 @@ impl WindowState {
             sort_ascending: sort.ascending,
             show_empty: self.filter.borrow().show_empty,
             project_folders: self.project_folders.borrow().clone(),
+            scan_locations: self.scan_locations.borrow().clone(),
             show_log: self.show_log.get(),
             show_folders: self.tree.is_wanted(),
             tutorial_offered: self.tutorial_offered.get(),
@@ -1498,6 +1513,8 @@ impl WindowState {
         let btn_clean = push("", IDC_BTN_CLEAN);
         let summary = make("STATIC", "", SS_OWNERDRAW | SS_NOTIFY, IDC_SUMMARY);
         let progress = owner_drawn(IDC_PROGRESS);
+        let lbl_scan = owner_drawn(IDC_SCAN_LABEL);
+        set_text(lbl_scan, "Scan:");
         // The name of an EDIT or COMBOBOX control is the text of the STATIC control before it.
         create_name(hwnd, "Search");
         let edt_filter = make(
@@ -1559,6 +1576,7 @@ impl WindowState {
             btn_clean,
             summary,
             progress,
+            lbl_scan,
             edt_filter,
             cmb_filter,
             btn_select,
@@ -1833,7 +1851,9 @@ impl WindowState {
         place(c.progress, 0, header_h, width, px(3));
 
         let row_h = px(28);
-        let tools_y = header_h + px(3) + gap;
+        let mut tools_y = header_h + px(3) + gap;
+        let clean_view = self.view.get() == View::Clean;
+        tools_y += self.layout_locations(&c, tools_y, inner_w, clean_view);
         let content_y = tools_y + row_h + gap;
         let status_h = px(30);
         let log_h = if self.show_log.get() {
@@ -1847,7 +1867,6 @@ impl WindowState {
         let content_h = (status_y - px(4) - content_y).max(px(40));
 
         self.layout_status(&c, status_y, status_h, inner_w);
-        let clean_view = self.view.get() == View::Clean;
         let show = |visible: bool| if visible { SW_SHOWNA } else { SW_HIDE };
         for control in [c.edt_filter, c.cmb_filter, c.btn_select, c.listview] {
             ShowWindow(control, show(clean_view));
@@ -1906,6 +1925,118 @@ impl WindowState {
         place(self.tree.header(), tree_x, tools_y, tree_w, row_h);
         place(self.tree.tree(), tree_x, content_y, tree_w, content_h);
         self.layout_columns(list_w);
+    }
+
+    /// Puts the check boxes in as many lines as they need. Returns the height that they take.
+    unsafe fn layout_locations(&self, c: &WindowControls, y: i32, width: i32, shown: bool) -> i32 {
+        let px = |v: i32| scale(v, self.dpi.get());
+        let locations = self.locations.borrow();
+        let shown = shown && !locations.is_empty();
+        let visible = if shown { SW_SHOWNA } else { SW_HIDE };
+        ShowWindow(c.lbl_scan, visible);
+        let (margin, row_h, label_w) = (px(16), px(24), px(44));
+        place(c.lbl_scan, margin, y, label_w, row_h);
+        let (mut x, mut line) = (margin + label_w, 0);
+        for (check_box, location) in locations.iter() {
+            let w = px(44 + 7 * location.label().chars().count() as i32);
+            if x + w > margin + width && x > margin + label_w {
+                (x, line) = (margin + label_w, line + 1);
+            }
+            ShowWindow(*check_box, visible);
+            place(*check_box, x, y + line * row_h, w, row_h);
+            x += w + px(8);
+        }
+        if shown {
+            (line + 1) * row_h + px(8)
+        } else {
+            0
+        }
+    }
+
+    /// Makes one check box for each location. A drive that was plugged in gets a new one.
+    unsafe fn show_locations(&self, mut found: Vec<Location>) {
+        found.truncate(MAX_LOCATIONS);
+        let same = {
+            let locations = self.locations.borrow();
+            locations.len() == found.len()
+                && locations
+                    .iter()
+                    .zip(&found)
+                    .all(|(a, b)| a.1.key() == b.key())
+        };
+        if same {
+            let mut locations = self.locations.borrow_mut();
+            for ((check_box, location), new) in locations.iter_mut().zip(found) {
+                *location = new;
+                set_text(*check_box, &location.label());
+                custom_draw::redraw(*check_box);
+            }
+        } else {
+            let old = self.locations.take();
+            for (check_box, _) in old {
+                DestroyWindow(check_box);
+            }
+            // The place in this order is also the place in the keyboard tab order.
+            let mut after = self.controls().lbl_scan;
+            let choices = self.scan_locations.borrow().clone();
+            let boxes: Vec<(HWND, Location)> = found
+                .into_iter()
+                .enumerate()
+                .map(|(index, location)| {
+                    let style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX as u32;
+                    let check_box = create_control(
+                        "BUTTON",
+                        &location.label(),
+                        style,
+                        self.hwnd.get(),
+                        IDC_LOCATION + index,
+                        self.font.get(),
+                    );
+                    let state = if location.is_on(&choices) {
+                        BST_CHECKED
+                    } else {
+                        BST_UNCHECKED
+                    };
+                    SendMessageW(check_box, BM_SETCHECK, state as WPARAM, 0);
+                    SetWindowPos(
+                        check_box,
+                        after,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                    after = check_box;
+                    EnableWindow(check_box, i32::from(!self.busy.get()));
+                    (check_box, location)
+                })
+                .collect();
+            self.locations.replace(boxes);
+        }
+        self.layout();
+    }
+
+    unsafe fn toggle_location(&self, index: usize) {
+        let Some((check_box, key, label)) = self
+            .locations
+            .borrow()
+            .get(index)
+            .map(|(check_box, l)| (*check_box, l.key(), l.label()))
+        else {
+            return;
+        };
+        let on = SendMessageW(check_box, BM_GETCHECK, 0, 0) == BST_CHECKED as LRESULT;
+        self.scan_locations.borrow_mut().insert(key, on);
+        let settings = self.current_settings();
+        if let Err(e) = UserState::save_settings(&self.state_dir, &settings) {
+            self.log(&format!("WARNING: {e}"));
+        }
+        let state = if on { "on" } else { "off" };
+        self.log(&format!("Scan {label}: {state}. Click Scan to use it."));
+        if self.has_scan.get() && self.old_scan.borrow().is_none() {
+            self.mark_results_old();
+        }
     }
 
     /// A narrow list hides the less important columns, so that names and sizes stay readable.
@@ -2067,6 +2198,9 @@ impl WindowState {
             IDC_VIEW_CLEAN | IDC_VIEW_MAP => (look(ButtonKind::Tab, None), true),
             IDC_BTN_TUTORIAL => (look(ButtonKind::Quiet, Some(icon::HELP)), true),
             IDC_CHK_DRY_RUN => (look(ButtonKind::Switch, None), true),
+            id if (IDC_LOCATION..IDC_LOCATION + MAX_LOCATIONS).contains(&id) => {
+                (look(ButtonKind::CheckBox, None), false)
+            }
             IDC_BTN_SCAN => {
                 let kind = primary(clean_view && !scanned);
                 (look(kind, Some(icon::SEARCH)), true)
@@ -2225,7 +2359,7 @@ impl WindowState {
             }
             IDC_PROGRESS => self.draw_progress(dis),
             IDC_CMB_FILTER | IDC_CMB_RADAR => dropdown::draw_row(dis, &self.gfx, &self.theme),
-            IDC_ACTIVITY => label(None, Align::Left),
+            IDC_SCAN_LABEL | IDC_ACTIVITY => label(None, Align::Left),
             IDC_BLOCKLIST => label(Some(icon::LOCK), Align::Left),
             _ => {}
         }
@@ -2350,6 +2484,9 @@ impl WindowState {
         if !self.ctx.is_elevated {
             EnableWindow(c.btn_admin, enabled);
         }
+        for (check_box, _) in self.locations.borrow().iter() {
+            EnableWindow(*check_box, enabled);
+        }
         // The keyboard does not work while a disabled control has the focus.
         if busy && !focus.is_null() && IsWindowEnabled(focus) == 0 {
             SetFocus(c.btn_cancel);
@@ -2431,7 +2568,11 @@ impl WindowState {
     unsafe fn refresh_drives(&self) {
         let queue = self.queue();
         // A sleeping hard disk can take seconds to answer.
-        thread::spawn(move || queue.push(UiEvent::Drives(query_fixed_drives())));
+        let ctx = self.ctx.clone();
+        thread::spawn(move || {
+            queue.push(UiEvent::Drives(query_fixed_drives()));
+            queue.push(UiEvent::Locations(detect_locations(&ctx)));
+        });
     }
 
     unsafe fn on_filter_changed(&self) {
@@ -2717,6 +2858,9 @@ impl WindowState {
             IDC_VIEW_CLEAN => self.show_view(View::Clean),
             IDC_VIEW_MAP => self.show_view(View::Map),
             IDC_CHK_DRY_RUN => self.sync_dry_run(),
+            id if (IDC_LOCATION..IDC_LOCATION + MAX_LOCATIONS).contains(&id) => {
+                self.toggle_location(id - IDC_LOCATION)
+            }
             IDC_BTN_SELECT => self.show_select_menu(),
             IDC_BTN_MAP_UP => {
                 self.map.go_up(self);
@@ -3049,6 +3193,15 @@ impl WindowState {
         let (name, paths, opt_in) = {
             let rows = self.rows.borrow();
             let row = &rows[index];
+            // Reading the folders of Linux from Windows is very slow.
+            if row
+                .scan_item
+                .as_ref()
+                .is_some_and(|i| i.resolver == ResolverKind::Linux)
+            {
+                self.tree.clear("not available for Linux and Docker");
+                return;
+            }
             let opt_in = row.scan_item.as_ref().is_some_and(|i| i.opt_in.is_some());
             (row.name.clone(), row.paths.clone(), opt_in)
         };
@@ -3167,6 +3320,7 @@ impl WindowState {
                 // More drives can need another line.
                 self.layout();
             }
+            UiEvent::Locations(locations) => self.show_locations(locations),
             UiEvent::NoCopyLeft { stopped } => {
                 self.finish_operation();
                 if let Some(index) = self.selected_master_index() {
@@ -3249,6 +3403,7 @@ impl WindowState {
         let project_folders = self.project_folders.borrow().clone();
         let marks = self.rule_marks();
         let choices = self.choices.borrow().clone();
+        let locations = self.scan_locations.borrow().clone();
         let blocklist = self.blocklist().clone();
         let cancel = Arc::clone(&self.cancel.borrow());
         let queue = self.queue();
@@ -3259,10 +3414,12 @@ impl WindowState {
                 Err(e) => return queue.push(UiEvent::Error(format!("Failed to load rules: {e}"))),
             };
             add_project_folders(&mut rules, &project_folders);
-            let mut report = scan_all_with(
+            let scope = Scope::detect(&ctx, &locations);
+            let mut report = scan_scoped(
                 &ctx,
                 &rules,
                 &ignore_list,
+                &scope,
                 &cancel,
                 |current, total, name| {
                     queue.push(UiEvent::Progress {
@@ -3301,6 +3458,12 @@ impl WindowState {
         if self.rule_store().fingerprint() == self.scan_rules.get() {
             return false;
         }
+        self.mark_results_old();
+        true
+    }
+
+    /// A cleanup then needs a new scan.
+    unsafe fn mark_results_old(&self) {
         let checks = self
             .rows
             .borrow()
@@ -3314,7 +3477,6 @@ impl WindowState {
         self.old_scan
             .replace(Some(UserState::local_timestamp_iso()));
         self.update_activity();
-        true
     }
 
     /// Call it after each window that can change rules.
@@ -3388,6 +3550,11 @@ impl WindowState {
             let rule = rule_of(&item.rule_id, &marks)
                 .filter(|_| item.opt_in.is_none() && !item.read_only)
                 .map(|id| (id.clone(), marks[&id].clone()));
+            // An item of Linux has no rule, but the user's choice must stay: it has no undo.
+            let rule = rule.or_else(|| {
+                (item.resolver == ResolverKind::Linux)
+                    .then(|| (item.rule_id.clone(), LINUX_MARK.to_string()))
+            });
             // The chosen part is gone, for example after its cleanup. The rest was not chosen, so it
             // must not be selected.
             if let (Some((_, mark)), None, None) = (&rule, &old, &item.whole) {
@@ -4121,6 +4288,16 @@ impl WindowState {
                 samples.join(" | ")
             ));
         }
+        let linux_freed = !report.dry_run
+            && report
+                .results
+                .iter()
+                .any(|r| r.rule_id.starts_with("linux:") && r.bytes_freed > 0);
+        if linux_freed {
+            self.log(
+                "Space that was freed in Linux returns to Windows after Tools > Shrink WSL Disk.",
+            );
+        }
         if report.log_json_path.is_none() {
             self.log("WARNING: the cleanup log could not be saved.");
         }
@@ -4554,8 +4731,12 @@ impl WindowState {
         if menu.is_null() {
             return;
         }
-        append_menu_item(menu, IDM_CTX_OPEN_EXPLORER, "Open in Explorer");
-        append_menu_item(menu, IDM_CTX_INSPECT_TREE, "Show Folders");
+        // Docker has no folder that Explorer can show.
+        let docker = self.rows.borrow()[index].rule_id.starts_with("docker:");
+        if !docker {
+            append_menu_item(menu, IDM_CTX_OPEN_EXPLORER, "Open in Explorer");
+            append_menu_item(menu, IDM_CTX_INSPECT_TREE, "Show Folders");
+        }
         append_menu_item(menu, IDM_CTX_COPY_PATHS, "Copy the Paths");
         append_menu_item(menu, IDM_CTX_INSPECT_LOG, "Show the Paths in the Log");
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
@@ -4567,7 +4748,11 @@ impl WindowState {
             append_menu_item(menu, IDM_CTX_PERSONAL_RULE, "Add as My Own Folder...");
         }
         append_menu_item(menu, IDM_CTX_IGNORE, "Hide This Item");
-        if self.rows.borrow()[index].rule.is_some() {
+        let has_rule = self.rows.borrow()[index]
+            .rule
+            .as_ref()
+            .is_some_and(|(_, mark)| mark != LINUX_MARK);
+        if has_rule {
             append_menu_item(menu, IDM_CTX_NEVER_SCAN, "Never Scan This Rule...");
         }
         if self.busy.get() {
@@ -4811,11 +4996,15 @@ fn cleanup_question(items: &[ScanItem]) -> (String, &'static str) {
         );
         (count > 0).then_some(text)
     };
-    let safe = sum(&|i| i.tier == 1);
+    let linux = |i: &ScanItem| i.resolver == ResolverKind::Linux;
+    let safe = sum(&|i| i.tier == 1 && !linux(i));
     let recycled = sum(&|i| i.tier != 1 && i.recycle);
-    let permanent = sum(&|i| i.tier != 1 && !i.recycle);
+    let permanent = sum(&|i| i.tier != 1 && !i.recycle && !linux(i));
+    let in_linux = sum(&linux);
+    let linux_review = items.iter().any(|i| linux(i) && i.tier != 1);
     let accept = match (&safe, &recycled, &permanent) {
-        (None, Some(_), None) => "Move to Recycle Bin",
+        (None, Some(_), None) if in_linux.is_none() => "Move to Recycle Bin",
+        _ if linux_review => "Delete permanently",
         (_, _, Some(_)) => "Delete permanently",
         _ => "Clean now",
     };
@@ -4830,6 +5019,9 @@ fn cleanup_question(items: &[ScanItem]) -> (String, &'static str) {
     }
     if let Some(text) = permanent {
         parts.push(format!("Too large for the Recycle Bin: {text}\nDeleted permanently. You cannot get these files back."));
+    }
+    if let Some(text) = in_linux {
+        parts.push(format!("In Linux and Docker: {text}\nDeleted permanently. There is no Recycle Bin and no undo there."));
     }
     (parts.join("\n\n"), accept)
 }
@@ -4861,7 +5053,11 @@ fn plain_status(item: &ScanItem, elevated: bool) -> String {
     } else if !item.running_processes.is_empty() {
         let names = item.running_processes.join(", ");
         format!("Open now: {}.", names.replace(".exe", ""))
-    } else if item.resolver == ResolverKind::ProjectBuilds && item.status.contains("day") {
+    } else if matches!(
+        item.resolver,
+        ResolverKind::ProjectBuilds | ResolverKind::Linux
+    ) && item.status.contains("day")
+    {
         format!("{}.", item.status)
     } else if item.shared_bytes >= SHARED_NOTE_BYTES {
         format!(

@@ -55,6 +55,17 @@ fn wide(text: &str) -> Vec<u16> {
 /// Lists the WSL 2 distros of the current user. Docker Desktop is left out, because it manages its
 /// own disks.
 pub fn registered_wsl_distros() -> Vec<WslDistro> {
+    let mut distros = distros(true);
+    distros.retain(|d| !d.name.to_ascii_lowercase().starts_with("docker-desktop"));
+    distros
+}
+
+/// Also WSL 1 distros and the distro of Docker Desktop.
+pub fn all_wsl_distros() -> Vec<WslDistro> {
+    distros(false)
+}
+
+fn distros(version_2_only: bool) -> Vec<WslDistro> {
     let mut distros = Vec::new();
     unsafe {
         let mut key: HKEY = null_mut();
@@ -84,7 +95,9 @@ pub fn registered_wsl_distros() -> Vec<WslDistro> {
             if status != 0 {
                 break;
             }
-            distros.extend(read_distro(key, &name));
+            if !version_2_only || read_dword(key, &name, "Version") == Some(2) {
+                distros.extend(read_distro(key, &name));
+            }
         }
         RegCloseKey(key);
     }
@@ -92,13 +105,7 @@ pub fn registered_wsl_distros() -> Vec<WslDistro> {
 }
 
 unsafe fn read_distro(parent: HKEY, subkey: &[u16]) -> Option<WslDistro> {
-    if read_dword(parent, subkey, "Version") != Some(2) {
-        return None;
-    }
     let name = read_string(parent, subkey, "DistributionName")?;
-    if name.to_ascii_lowercase().starts_with("docker-desktop") {
-        return None;
-    }
     let base = read_string(parent, subkey, "BasePath")?;
     let file =
         read_string(parent, subkey, "VhdFileName").unwrap_or_else(|| "ext4.vhdx".to_string());

@@ -1230,6 +1230,7 @@ unsafe fn look_at_windows_and_the_history(state: &WindowState, prefix: &str) {
         kind,
         bytes,
         at_least: false,
+        packages: (kind == Part::ComponentStore).then_some(5),
     };
     const GB: u64 = 1 << 30;
     let found = vec![

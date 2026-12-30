@@ -23,6 +23,9 @@ pub struct Choice {
 #[serde(transparent)]
 pub struct Choices(BTreeMap<String, Choice>);
 
+/// The mark of an item inside Linux or Docker. No rule file can change what it cleans.
+pub const LINUX_MARK: &str = "linux";
+
 /// Changes if the rule cleans other folders or has another safety level.
 pub fn mark_of(rule: &Rule) -> String {
     // FNV-1a. The hasher of the standard library can change with each version of Rust.
@@ -107,7 +110,8 @@ impl Choices {
     pub fn drop_outdated(&mut self, marks: &HashMap<String, String>) -> bool {
         let before = self.0.len();
         self.0.retain(|id, choice| {
-            rule_of(id, marks).is_some_and(|rule| marks.get(&rule) == Some(&choice.rule))
+            choice.rule == LINUX_MARK
+                || rule_of(id, marks).is_some_and(|rule| marks.get(&rule) == Some(&choice.rule))
         });
         self.0.len() != before
     }
@@ -133,6 +137,12 @@ mod tests {
         assert_eq!(choices.get("b", "m"), Some(false));
         assert_eq!(choices.get("c", "m"), Some(true));
         assert_eq!(choices.get("c", "other"), None);
+        choices.set("linux:Ubuntu:npm", LINUX_MARK, false, true);
+        assert!(!choices.drop_outdated(&HashMap::from([
+            ("b".to_string(), "m".to_string()),
+            ("c".to_string(), "m".to_string()),
+        ])));
+        choices.set("linux:Ubuntu:npm", LINUX_MARK, true, true);
         choices.set("c", "m", false, false);
         assert_eq!(choices.0.len(), 1);
 

@@ -127,6 +127,9 @@ Both `windows-sys` and `windows` are official crates from `microsoft/windows-rs`
 | `src/core/system.rs` | Process list, `ServiceGuard`, ignore list, cleanup logs |
 | `src/core/wsl.rs` | Opt-in WSL cache cleanup behind the `WslExecutor` trait |
 | `src/core/wsl_disk.rs` | Compacts the disk of a registered WSL distro in place (`fstrim`, `wsl --shutdown`, `CompactVirtualDisk`); the only code that changes a `.vhdx` file |
+| `src/core/locations.rs` | Finds the drives, the WSL distros, and Docker of this PC, and keeps what a scan looks at |
+| `src/core/linux.rs` | Scans and cleans inside a distro and in Docker with `sh` scripts, behind the `Runner` trait. Linux has no Recycle Bin here, so it deletes permanently. Docker volumes are never touched |
+| `src/core/linux_rules.rs` | The table of Linux caches and of the folders with tool versions |
 | `src/core/personal_rule.rs` | Drafts a tier 2 rule for one folder and checks what the folder holds |
 | `src/core/projects.rs` | Project finder: build folders with a manifest, and the idle time of each project |
 | `src/core/opt_in.rs` | Opt-in deletion of WebView2 profiles and orphaned VS Code workspaces; the only code that may relax the browser-data rules, for one verified folder |

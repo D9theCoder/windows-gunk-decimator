@@ -82,16 +82,66 @@ fn real_location(path: &Path) -> PathBuf {
     resolve_reparse_target(path).unwrap_or_else(|| canonical_path(path))
 }
 
+/// Folders at the top of a drive that hold installed programs, games, or system data.
+const PROGRAM_FOLDERS: [&str; 16] = [
+    "program files",
+    "program files (x86)",
+    "programdata",
+    "windows",
+    "windows.old",
+    "windowsapps",
+    "wpsystem",
+    "xboxgames",
+    "riot games",
+    "epic games",
+    "games",
+    "steam",
+    "steamlibrary",
+    "system volume information",
+    "recovery",
+    "users",
+];
+
+/// The folders at the top of a drive that can hold projects of the user.
+pub fn drive_search_roots(letter: char, ctx: &UserContext) -> Vec<PathBuf> {
+    read_dir_win32(Path::new(&format!("{letter}:\\")))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|entry| entry.is_dir && !entry.is_reparse)
+        .filter(|entry| {
+            let name = entry.name.to_ascii_lowercase();
+            !name.starts_with('$')
+                && !name.starts_with('.')
+                && !PROGRAM_FOLDERS.contains(&name.as_str())
+        })
+        .map(|entry| entry.path)
+        .filter(|path| project_root_problem(path, ctx).is_none())
+        .collect()
+}
+
 pub fn find_project_builds(
     roots: &[PathBuf],
     blocklist: &HardBlocklist,
     cancel: &AtomicBool,
 ) -> Vec<ProjectBuild> {
+    find_builds(roots, &[], blocklist, cancel)
+}
+
+/// Like [`find_project_builds`]. `found_roots` are folders that the user did not choose, so a folder
+/// with a program in it is not searched.
+pub fn find_builds(
+    roots: &[PathBuf],
+    found_roots: &[PathBuf],
+    blocklist: &HardBlocklist,
+    cancel: &AtomicBool,
+) -> Vec<ProjectBuild> {
     let mut seen = HashSet::new();
     let mut projects: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
-    for (project, build_dir) in roots
-        .iter()
-        .flat_map(|root| walk(root, None, 0, blocklist, cancel))
+    let chosen = roots.iter().map(|root| (root, false));
+    let found = found_roots.iter().map(|root| (root, true));
+    for (project, build_dir) in chosen
+        .chain(found)
+        .flat_map(|(root, skip_programs)| walk(root, None, 0, skip_programs, blocklist, cancel))
     {
         // Search folders can overlap.
         if seen.insert(normalize_for_match(&build_dir)) {
@@ -114,6 +164,7 @@ fn walk(
     dir: &Path,
     project: Option<&Path>,
     depth: usize,
+    skip_programs: bool,
     blocklist: &HardBlocklist,
     cancel: &AtomicBool,
 ) -> Vec<(PathBuf, PathBuf)> {
@@ -125,6 +176,9 @@ fn walk(
         .iter()
         .map(|e| e.name.to_ascii_lowercase())
         .collect();
+    if skip_programs && is_installed_program(&names) {
+        return Vec::new();
+    }
     // The search folder itself often has a `.git` or a shared `package.json`.
     let project = project.or((depth > 0 && is_project(&names)).then_some(dir));
 
@@ -145,9 +199,21 @@ fn walk(
         subdirs
             .into_par_iter()
             .filter(|path| blocklist.is_blocked(path).is_none())
-            .flat_map_iter(|path| walk(&path, project, depth + 1, blocklist, cancel)),
+            .flat_map_iter(|path| {
+                walk(&path, project, depth + 1, skip_programs, blocklist, cancel)
+            }),
     );
     found
+}
+
+/// A program has its libraries or its uninstaller next to the `.exe`. One loose `.exe` in a folder
+/// of projects does not make it a program. `names` are lowercase.
+fn is_installed_program(names: &HashSet<String>) -> bool {
+    !is_project(names)
+        && names.iter().any(|n| n.ends_with(".exe"))
+        && names
+            .iter()
+            .any(|n| n.ends_with(".dll") || (n.starts_with("unins") && n.ends_with(".exe")))
 }
 
 fn has_python_manifest(names: &HashSet<String>) -> bool {
@@ -187,6 +253,8 @@ fn is_rebuildable(name: &str, path: &Path, siblings: &HashSet<String>) -> bool {
         // Without a list of the packages, the environment cannot be restored.
         ".venv" | "venv" => path.join("pyvenv.cfg").is_file() && has_python_manifest(siblings),
         "target" => siblings.contains("cargo.toml") || siblings.contains("pom.xml"),
+        // Without the lock file, an install can get other versions.
+        "vendor" => siblings.contains("composer.json") && siblings.contains("composer.lock"),
         ".gradle" | ".cxx" => has_gradle_manifest(siblings),
         "build" => has_gradle_manifest(siblings) || siblings.contains("pubspec.yaml"),
         ".dart_tool" => siblings.contains("pubspec.yaml"),
@@ -251,4 +319,30 @@ fn idle_days(project: &Path) -> Option<u64> {
     const TICKS_PER_DAY: u64 = 24 * 3600 * 10_000_000;
     let an_hour_ago = WalkLimits::min_age_cutoff(1)?;
     (newest > 0).then(|| an_hour_ago.saturating_sub(newest) / TICKS_PER_DAY)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(list: &[&str]) -> HashSet<String> {
+        list.iter().map(|n| n.to_string()).collect()
+    }
+
+    #[test]
+    fn a_vendor_folder_needs_the_lock_file_of_composer() {
+        let rebuildable =
+            |list: &[&str]| is_rebuildable("vendor", Path::new("vendor"), &names(list));
+        assert!(rebuildable(&["composer.json", "composer.lock"]));
+        assert!(!rebuildable(&["composer.json"]));
+        assert!(!rebuildable(&["go.mod"]));
+    }
+
+    #[test]
+    fn only_a_folder_with_a_complete_program_counts_as_one() {
+        assert!(is_installed_program(&names(&["app.exe", "ffmpeg.dll"])));
+        assert!(is_installed_program(&names(&["app.exe", "unins000.exe"])));
+        assert!(!is_installed_program(&names(&["tool.exe", "app"])));
+        assert!(!is_installed_program(&names(&["app.exe", "x.dll", ".git"])));
+    }
 }

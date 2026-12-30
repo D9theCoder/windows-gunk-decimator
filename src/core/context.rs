@@ -141,6 +141,8 @@ impl UserContext {
             "PROGRAMFILES" => Some(self.program_files.clone()),
             "PROGRAMFILES(X86)" => Some(self.program_files_x86.clone()),
             "PROGRAMDATA" => Some(self.program_data.clone()),
+            // The default library. `expand_env_and_globs` also finds the others.
+            "STEAMLIBRARIES" => Some(self.program_files_x86.join("Steam")),
             _ => {
                 if self.is_synthetic {
                     None

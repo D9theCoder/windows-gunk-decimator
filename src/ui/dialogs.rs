@@ -999,7 +999,7 @@ unsafe fn refresh_project_dialog(dialog: &Dialog) {
         .collect();
     dialog.set_header(
         "Scan searches these folders and all folders inside them for projects.\n\
-         It lists node_modules, .venv, target, and similar folders to review. It never selects them by itself.\n\
+         It lists node_modules, .venv, target, vendor, and similar folders to review. It never selects them by itself.\n\
          Your source code is never a target.",
     );
     dialog.set_list(&folders);

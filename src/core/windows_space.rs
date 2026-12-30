@@ -1,10 +1,13 @@
 //! Space that Windows itself uses. wgd only shows it, because only the tools of Windows can free it
 //! in a safe way.
 
+use std::io::Read;
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
@@ -32,6 +35,8 @@ pub struct WindowsSpace {
     pub bytes: Option<u64>,
     /// Some folders could not be read.
     pub at_least: bool,
+    /// Packages that a cleanup of the component store can remove, see [`reclaimable_packages`].
+    pub packages: Option<u32>,
 }
 
 /// A program of Windows in `System32`.
@@ -137,6 +142,58 @@ pub fn restore_point_bytes(ctx: &UserContext) -> Option<u64> {
     }
 }
 
+/// Asks DISM what a cleanup of the component store can remove. It only reads, but it can take many
+/// minutes. Only an administrator can ask.
+pub fn reclaimable_packages(ctx: &UserContext, cancel: &AtomicBool) -> Option<u32> {
+    if !ctx.is_elevated || ctx.is_synthetic {
+        return None;
+    }
+    // `/English` gives the same text on each PC.
+    let arguments = [
+        "/Online",
+        "/English",
+        "/Cleanup-Image",
+        "/AnalyzeComponentStore",
+    ];
+    let mut child = Command::new(ctx.windir.join(r"System32\Dism.exe"))
+        .args(arguments)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    // A full pipe would block DISM.
+    let reader = thread::spawn(move || {
+        let mut text = Vec::new();
+        let _ = stdout.read_to_end(&mut text);
+        String::from_utf8_lossy(&text).into_owned()
+    });
+    let start = Instant::now();
+    let success = loop {
+        if let Some(status) = child.try_wait().ok()? {
+            break status.success();
+        }
+        if cancel.load(Ordering::Relaxed) || start.elapsed() > ANALYZE_LIMIT {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        thread::sleep(Duration::from_millis(100));
+    };
+    let text = reader.join().ok()?;
+    success.then(|| parse_reclaimable(&text)).flatten()
+}
+
+const ANALYZE_LIMIT: Duration = Duration::from_secs(30 * 60);
+
+fn parse_reclaimable(text: &str) -> Option<u32> {
+    text.lines()
+        .find_map(|line| line.split_once("Number of Reclaimable Packages"))
+        .and_then(|(_, rest)| rest.trim_start_matches([' ', ':']).trim().parse().ok())
+}
+
 /// Largest first. `on_step` gets the name of the part that is measured now.
 pub fn measure(
     ctx: &UserContext,
@@ -167,6 +224,7 @@ pub fn measure(
             kind,
             bytes,
             at_least,
+            packages: None,
         });
     };
 
@@ -210,4 +268,25 @@ pub fn measure(
     }
     found.sort_by_key(|s| std::cmp::Reverse(s.bytes));
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "needs Administrator rights"]
+    fn dism_answers_on_this_pc() {
+        let ctx = UserContext::from_env();
+        let packages = reclaimable_packages(&ctx, &AtomicBool::new(false));
+        println!("elevated: {}, packages: {packages:?}", ctx.is_elevated);
+        assert!(packages.is_some());
+    }
+
+    #[test]
+    fn the_number_of_packages_comes_from_the_report_of_dism() {
+        let report = "Component Store (WinSxS) information:\r\n\r\nNumber of Reclaimable Packages : 5\r\nComponent Store Cleanup Recommended : Yes\r\n";
+        assert_eq!(parse_reclaimable(report), Some(5));
+        assert_eq!(parse_reclaimable("Error: 740"), None);
+    }
 }

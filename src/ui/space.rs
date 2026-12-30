@@ -10,11 +10,13 @@ use windows_sys::Win32::Foundation::GetLastError;
 use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SHELLEXECUTEINFOW};
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-use super::picker::{primary, Event, Picker, Row};
+use super::picker::{button, primary, Event, Picker, Row};
 use super::win::to_wide;
 use super::{Progress, Tone, UiEvent, WindowState};
 use crate::core::engine::{drive_letter, format_bytes};
-use crate::core::windows_space::{measure, restore_point_bytes, Tool, WindowsSpace};
+use crate::core::windows_space::{
+    measure, reclaimable_packages, restore_point_bytes, Kind, Tool, WindowsSpace,
+};
 
 fn row(space: &WindowsSpace) -> Row {
     let amount = match space.bytes {
@@ -22,7 +24,13 @@ fn row(space: &WindowsSpace) -> Row {
         Some(bytes) if space.at_least => format!("at least {}", format_bytes(bytes)),
         Some(bytes) => format_bytes(bytes),
     };
-    Row::new(space.kind.name(), space.kind.summary(), amount)
+    let summary = match (space.kind, space.packages) {
+        (Kind::ComponentStore, Some(0)) => "Nothing to clean now.".to_string(),
+        (Kind::ComponentStore, Some(1)) => "1 old package can be cleaned.".to_string(),
+        (Kind::ComponentStore, Some(count)) => format!("{count} old packages can be cleaned."),
+        _ => space.kind.summary().to_string(),
+    };
+    Row::new(space.kind.name(), &summary, amount)
 }
 
 impl WindowState {
@@ -49,6 +57,29 @@ impl WindowState {
         });
     }
 
+    /// Apart from the measurement, because DISM can need more than five minutes for its answer.
+    unsafe fn count_old_packages(&self, mut found: Vec<WindowsSpace>) {
+        let activity = "Asking Windows what it can clean. This can take more than 5 minutes";
+        self.begin_operation(activity.to_string(), Progress::Unknown);
+        self.log(&format!("{activity} (read-only)..."));
+        let ctx = self.ctx.clone();
+        let cancel = Arc::clone(&self.cancel.borrow());
+        let queue = self.queue();
+        thread::spawn(move || {
+            let packages = reclaimable_packages(&ctx, &cancel);
+            let canceled = cancel.load(Ordering::Relaxed);
+            if packages.is_none() && !canceled {
+                queue.push(UiEvent::LogLine("Windows gave no answer.".to_string()));
+            }
+            for space in &mut found {
+                if space.kind == Kind::ComponentStore {
+                    space.packages = packages;
+                }
+            }
+            queue.push(UiEvent::WindowsMeasured((!canceled).then_some(found)));
+        });
+    }
+
     pub(super) unsafe fn show_windows_space(&self, found: Option<Vec<WindowsSpace>>) {
         let Some(found) = found else {
             return self.log("The measurement was stopped.");
@@ -56,6 +87,9 @@ impl WindowState {
         for space in &found {
             let row = row(space);
             self.log(&format!("  {}: {}", row.title, row.amount));
+            if space.packages.is_some() {
+                self.log(&format!("    {}", row.detail));
+            }
         }
         if found.is_empty() {
             let text = "wgd found nothing that it can show.";
@@ -69,7 +103,15 @@ impl WindowState {
         let chosen: Cell<Option<Tool>> = Cell::new(None);
         let tool = |p: &Picker| p.selected().map(|i| found[i].kind.tool());
         let header = "Windows uses this space for itself. wgd never deletes it, but it can open the tool of Windows for the selected line.";
-        let buttons = vec![primary("Open Performance Options", 200)];
+        let mut buttons = vec![primary("Open Performance Options", 200)];
+        let can_count = self.ctx.is_elevated
+            && found
+                .iter()
+                .any(|s| s.kind == Kind::ComponentStore && s.packages.is_none());
+        if can_count {
+            buttons.push(button("Count old packages", 170));
+        }
+        let count = Cell::new(false);
         let rows = found.iter().map(row).collect();
         let title = "Windows Space";
         Picker::new(self, title, header, rows, buttons, |p, event| match event {
@@ -77,6 +119,10 @@ impl WindowState {
                 if let Some(tool) = tool(p) {
                     p.set_label(0, tool.button);
                 }
+            }
+            Event::Button(1) => {
+                count.set(true);
+                p.close();
             }
             Event::Button(_) | Event::Open(_) => {
                 chosen.set(tool(p));
@@ -86,7 +132,9 @@ impl WindowState {
         })
         .with_footer(footer)
         .run();
-        if let Some(tool) = chosen.get() {
+        if count.get() {
+            self.count_old_packages(found);
+        } else if let Some(tool) = chosen.get() {
             self.run_windows_tool(tool);
         }
     }

@@ -202,6 +202,7 @@ tier = 1
 category = "Dev"
 targets = [
     "%USERPROFILE%\\.bun\\install\\cache",
+    "%BUN_INSTALL_CACHE_DIR%",
 ]
 exclude = []
 requires_admin = false
@@ -220,6 +221,8 @@ category = "Dev"
 targets = [
     "%LOCALAPPDATA%\\npm-cache",
     "%APPDATA%\\npm-cache",
+    "%NPM_CONFIG_CACHE%\\_cacache",
+    "%NPM_CONFIG_CACHE%\\_npx",
 ]
 exclude = []
 requires_admin = false
@@ -237,6 +240,8 @@ category = "Dev"
 targets = [
     "%USERPROFILE%\\.gradle\\caches",
     "%USERPROFILE%\\.gradle\\wrapper\\dists",
+    "%GRADLE_USER_HOME%\\caches",
+    "%GRADLE_USER_HOME%\\wrapper\\dists",
 ]
 exclude = []
 requires_admin = false
@@ -256,6 +261,10 @@ targets = [
     "%USERPROFILE%\\.cargo\\registry\\src",
     "%USERPROFILE%\\.cargo\\git\\db",
     "%USERPROFILE%\\.cargo\\git\\checkouts",
+    "%CARGO_HOME%\\registry\\cache",
+    "%CARGO_HOME%\\registry\\src",
+    "%CARGO_HOME%\\git\\db",
+    "%CARGO_HOME%\\git\\checkouts",
 ]
 exclude = [
     "%USERPROFILE%\\.cargo\\bin",
@@ -274,6 +283,7 @@ tier = 1
 category = "Dev"
 targets = [
     "%LOCALAPPDATA%\\uv\\cache",
+    "%UV_CACHE_DIR%",
 ]
 exclude = []
 requires_admin = false
@@ -293,6 +303,7 @@ targets = [
     "%USERPROFILE%\\.nuget\\packages",
     "%LOCALAPPDATA%\\NuGet\\v3-cache",
     "%LOCALAPPDATA%\\NuGet\\http-cache",
+    "%NUGET_PACKAGES%",
 ]
 exclude = []
 requires_admin = false
@@ -309,6 +320,9 @@ tier = 1
 category = "Dev"
 targets = [
     "%LOCALAPPDATA%\\pip\\Cache",
+    "%PIP_CACHE_DIR%\\http",
+    "%PIP_CACHE_DIR%\\http-v2",
+    "%PIP_CACHE_DIR%\\wheels",
 ]
 exclude = []
 requires_admin = false
@@ -326,6 +340,7 @@ category = "Dev"
 targets = [
     "%LOCALAPPDATA%\\Composer\\cache",
     "%LOCALAPPDATA%\\Composer\\files",
+    "%COMPOSER_CACHE_DIR%",
 ]
 exclude = []
 requires_admin = false
@@ -358,6 +373,7 @@ tier = 1
 category = "Dev"
 targets = [
     "%LOCALAPPDATA%\\go-build",
+    "%GOCACHE%",
 ]
 exclude = []
 requires_admin = false
@@ -407,6 +423,7 @@ tier = 1
 category = "Dev"
 targets = [
     "%LOCALAPPDATA%\\Yarn\\Cache",
+    "%YARN_CACHE_FOLDER%",
 ]
 exclude = []
 requires_admin = false
@@ -440,6 +457,7 @@ tier = 2
 category = "Dev"
 targets = [
     "%LOCALAPPDATA%\\ms-playwright",
+    "%PLAYWRIGHT_BROWSERS_PATH%",
 ]
 exclude = []
 requires_admin = false
@@ -1558,7 +1576,7 @@ name = "Steam Graphics Cache"
 tier = 2
 category = "GPU"
 targets = [
-    "%PROGRAMFILES(X86)%\\Steam\\steamapps\\shadercache",
+    "%STEAMLIBRARIES%\\steamapps\\shadercache",
 ]
 exclude = []
 requires_admin = false
@@ -1566,7 +1584,7 @@ process_check = ["steam.exe"]
 service_hook = []
 resolver = "glob_path"
 summary = "Games can stutter for a short time after you delete it."
-notes = "Games can stutter until the shaders are downloaded or compiled again. Covers the main library folder only."
+notes = "Games can stutter until the shaders are downloaded or compiled again. Covers every Steam library, on every drive."
 
 [[rules]]
 id = "huggingface-models"
@@ -1575,6 +1593,7 @@ tier = 2
 category = "AI"
 targets = [
     "%USERPROFILE%\\.cache\\huggingface\\hub",
+    "%HF_HOME%\\hub",
 ]
 exclude = []
 requires_admin = false
@@ -1591,6 +1610,7 @@ tier = 2
 category = "Dev"
 targets = [
     "%USERPROFILE%\\go\\pkg\\mod",
+    "%GOMODCACHE%",
 ]
 exclude = []
 requires_admin = false
@@ -1644,6 +1664,7 @@ tier = 2
 category = "AI"
 targets = [
     "%USERPROFILE%\\.ollama\\models",
+    "%OLLAMA_MODELS%",
 ]
 exclude = []
 requires_admin = false
@@ -1885,6 +1906,7 @@ targets = [
     "%USERPROFILE%\\git",
     "%USERPROFILE%\\GitHub",
     "%USERPROFILE%\\workspace",
+    "%USERPROFILE%\\Herd",
 ]
 exclude = []
 requires_admin = false
