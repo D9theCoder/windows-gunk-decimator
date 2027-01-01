@@ -454,6 +454,7 @@ pub const CACHES: &[Cache] = &[
 /// and everything that a running program or a link uses stay.
 pub const VERSION_FOLDERS: &[&str] = &[
     ".local/share/claude/versions",
+    ".claude/remote/ccd-cli",
     ".vscode-server/bin",
     ".vscode-server/cli/servers",
     ".cursor-server/bin",

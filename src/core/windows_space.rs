@@ -9,6 +9,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
+use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_MULTI_SZ};
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 use crate::core::blocklist::HardBlocklist;
@@ -23,6 +25,7 @@ pub enum Kind {
     SetupFiles,
     Hibernation,
     PageFile,
+    UnusedPageFile,
     ComponentStore,
     RestorePoints,
     MemoryDump,
@@ -57,6 +60,7 @@ impl Kind {
             Self::SetupFiles => "Setup files of a Windows upgrade",
             Self::Hibernation => "Hibernation file",
             Self::PageFile => "Paging files",
+            Self::UnusedPageFile => "Paging files that Windows does not use",
             Self::ComponentStore => "Component store (WinSxS)",
             Self::RestorePoints => "Restore points",
             Self::MemoryDump => "Memory dump of a Windows crash",
@@ -73,6 +77,9 @@ impl Kind {
                 "Holds the memory while the PC hibernates, and makes the start faster."
             }
             Self::PageFile => "Windows moves memory here when the RAM is full. Leave them on.",
+            Self::UnusedPageFile => {
+                "On another drive. An administrator can delete them if no other Windows uses that drive."
+            }
             Self::ComponentStore => {
                 "Parts of Windows and its updates. Only Windows can remove old ones."
             }
@@ -105,7 +112,9 @@ impl Kind {
                 as_admin: true,
                 question: Some("Windows deletes the hibernation file. The PC can then no longer hibernate, and it can start slower, because Fast Startup needs this file too.\n\nTo turn it on again, run this command as an administrator: powercfg /hibernate on"),
             },
-            Self::PageFile => settings("Open Performance Options", "SystemPropertiesPerformance.exe"),
+            Self::PageFile | Self::UnusedPageFile => {
+                settings("Open Performance Options", "SystemPropertiesPerformance.exe")
+            }
             Self::ComponentStore => Tool {
                 button: "Start Windows Cleanup",
                 program: "cmd.exe",
@@ -194,6 +203,49 @@ fn parse_reclaimable(text: &str) -> Option<u32> {
         .and_then(|(_, rest)| rest.trim_start_matches([' ', ':']).trim().parse().ok())
 }
 
+/// The paging files that Windows has open now, such as `\\??\\C:\\pagefile.sys`.
+fn active_page_files() -> Option<Vec<String>> {
+    let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let mut data = [0u16; 2048];
+    let mut size = size_of_val(&data) as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            wide(r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management").as_ptr(),
+            wide("ExistingPageFiles").as_ptr(),
+            RRF_RT_REG_MULTI_SZ,
+            std::ptr::null_mut(),
+            data.as_mut_ptr().cast(),
+            &mut size,
+        )
+    };
+    (status == 0).then(|| {
+        String::from_utf16_lossy(&data[..size as usize / 2])
+            .split('\0')
+            .filter(|entry| !entry.is_empty())
+            .map(str::to_string)
+            .collect()
+    })
+}
+
+/// Only fixed drives: another PC can still need the paging file of a removable drive.
+fn fixed_drives() -> impl Iterator<Item = char> {
+    const DRIVE_FIXED: u32 = 3;
+    let mask = unsafe { GetLogicalDrives() };
+    ('A'..='Z').enumerate().filter_map(move |(index, letter)| {
+        let root: Vec<u16> = format!("{letter}:\\\0").encode_utf16().collect();
+        (mask & (1 << index) != 0 && unsafe { GetDriveTypeW(root.as_ptr()) } == DRIVE_FIXED)
+            .then_some(letter)
+    })
+}
+
+fn is_unused_page_file(path: &str, active: &[String]) -> bool {
+    let path = path.to_ascii_lowercase();
+    !active
+        .iter()
+        .any(|entry| entry.to_ascii_lowercase().ends_with(&path))
+}
+
 /// Largest first. `on_step` gets the name of the part that is measured now.
 pub fn measure(
     ctx: &UserContext,
@@ -257,6 +309,19 @@ pub fn measure(
             add(kind, Some(bytes), false);
         }
     }
+    // Without the list of Windows, no paging file is known to be unused.
+    if let Some(active) = active_page_files().filter(|_| !ctx.is_synthetic) {
+        let bytes: u64 = fixed_drives()
+            .map(|letter| format!(r"{letter}:\pagefile.sys"))
+            .filter(|path| is_unused_page_file(path, &active))
+            // The paging file on the drive of Windows is in the row above.
+            .filter(|path| !Path::new(path).starts_with(drive))
+            .filter_map(|path| file_size_exact(Path::new(&path)))
+            .sum();
+        if bytes > 0 {
+            add(Kind::UnusedPageFile, Some(bytes), false);
+        }
+    }
     on_step(Kind::ComponentStore.name());
     if let Some((bytes, hidden)) = folder(&ctx.windir.join("WinSxS"), true) {
         add(Kind::ComponentStore, Some(bytes), hidden);
@@ -281,6 +346,13 @@ mod tests {
         let packages = reclaimable_packages(&ctx, &AtomicBool::new(false));
         println!("elevated: {}, packages: {packages:?}", ctx.is_elevated);
         assert!(packages.is_some());
+    }
+
+    #[test]
+    fn a_paging_file_is_unused_only_if_windows_does_not_list_it() {
+        let active = [r"\??\C:\pagefile.sys".to_string()];
+        assert!(!is_unused_page_file(r"c:\pagefile.sys", &active));
+        assert!(is_unused_page_file(r"D:\pagefile.sys", &active));
     }
 
     #[test]

@@ -1059,15 +1059,50 @@ category = "Versions"
 targets = [
     "%LOCALAPPDATA%\\Programs\\Antigravity\\agy.*.old",
     "%LOCALAPPDATA%\\antigravity\\agy.*.old",
+    "%LOCALAPPDATA%\\agy\\bin\\agy.*.old",
     "%USERPROFILE%\\.local\\bin\\agy.*.old",
 ]
 exclude = []
 requires_admin = false
 process_check = []
 service_hook = []
-resolver = "keep_newest"
-summary = "Old versions. The newest one stays."
-notes = "Keeps the newest agy backup entry if multiple exist; clears older .old binaries."
+resolver = "glob_path"
+summary = "Left by old updates. The current version stays."
+notes = "Removes the agy.*.old files that the updater leaves next to agy.exe."
+
+[[rules]]
+id = "google-updater-cache"
+name = "Google Update Packages"
+tier = 2
+category = "Apps"
+targets = [
+    "%LOCALAPPDATA%\\Google\\GoogleUpdater\\crx_cache",
+    "%PROGRAMFILES(X86)%\\Google\\GoogleUpdater\\crx_cache",
+]
+exclude = []
+requires_admin = true
+process_check = ["updater.exe"]
+service_hook = []
+resolver = "glob_path"
+summary = "Update packages. Google downloads them again if needed."
+notes = "The next Google update can be a larger download."
+
+[[rules]]
+id = "antigravity-browser-recordings"
+name = "Antigravity Browser Recordings"
+tier = 2
+category = "AI agents"
+targets = [
+    "%USERPROFILE%\\.gemini\\antigravity\\browser_recordings",
+]
+exclude = []
+requires_admin = false
+process_check = ["Antigravity.exe"]
+service_hook = []
+resolver = "glob_path"
+min_age_hours = 24
+summary = "Browser recordings of old sessions. They do not come back."
+notes = "You lose the recordings of old agent sessions. Chats stay."
 
 [[rules]]
 id = "rustup-old-toolchains"

@@ -2,6 +2,20 @@
 
 All important changes of `wgd`, newest first. The release page of a version shows its section from this file.
 
+## 1.5.0 (2027-01-02)
+
+Finds more old files: update packages of Google, browser recordings of Antigravity, and paging files that Windows does not use.
+
+### New features
+
+- New rules for Google update packages and for the browser recordings of Antigravity. Both need your review.
+- Old versions of the Claude Code program that Claude Desktop installs in Linux (`~/.claude/remote/ccd-cli`) are found.
+- **Tools > Windows Space** shows paging files on other drives that Windows does not use.
+
+### Fixes
+
+- The `agy.*.old` files in `%LOCALAPPDATA%\agy\bin` are found. A single old file is cleaned too.
+
 ## 1.4.0 (2026-12-30)
 
 A scan now looks at all your drives, and inside Linux and Docker.
